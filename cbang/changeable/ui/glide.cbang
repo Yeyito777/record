@@ -1,0 +1,196 @@
+// Smooth scrolling: st draws the chat's rows a fraction of a row off while they
+// move, and times that itself (its mode 2032, docs/app-smooth-scroll.md in st).
+// We lay the chat out at whole rows, a little ahead of where the glide is.
+//
+// The place is counted in rows up from the bottom: 0 follows the newest message, and
+// older ones arriving above change nothing.
+//
+//     Glide::intend();                                    // the user scrolled: the next change of place glides
+//     int at = try Glide::layout(up, most, kept, h, key); // each frame: where to lay the rows out
+//
+// Any other change of place jumps. `kept` is how far keeping the same rows in view moved
+// the place since the last frame (rows that came in below), which is no movement at all.
+// `key` is what the pane shows and its size; another key starts over.
+
+struct Ease { double rows; double start; bool sent; }
+
+module Glide : Layers(90) {
+    const int TIME = 100;                       // ms a glide takes, as st's own
+    const double AHEAD = 30.0d;                 // ms by which rows are laid out before they are needed
+
+    pub bool on;                                // st can do it, and it is wanted
+    pub bool clips;                             // st cuts pictures off at the pane's edge (mode 2033)
+    int target; int grid; bool known; long shown;
+    // where st draws the rows, as rows below where they are laid out: base and what is left of each ease
+    double base; pub Ease eases[64]; int neases;
+    int expect;                                 // rows up the frame being drawn should move
+    int tall; int most_up; int most_step = 1000000;
+    bool asked; bool still; bool following;     // still: this frame was laid out anew, so nothing glides
+    int kept_top; int kept_bottom; bool kept_any;   // the rows of the last move: st kept what went out of them
+    pub bool reset; double moved; double eased;     // not yet sent
+    bool away;                                  // st draws the rows off their place
+    Band sent_rect; bool sent_any; Band sent_clip; bool clip_any;
+
+    double now() { return (double)time_us() / 1000.0d; }
+    double left(double part) { if (part >= 1.0d) { return 0.0d; } double r = part < 0.0d ? 1.0d : 1.0d - part; return r * r * r; }
+
+    double offset(double t) {
+        double o = base;
+        for (int i = 0; i < neases; i++) { o += try eases[i].rows * try left((t - try eases[i].start) / 100.0d); }
+        return o;
+    }
+
+    void prune(double t) {
+        int n = 0;
+        for (int i = 0; i < neases; i++) { if (t - try eases[i].start < 100.0d) { try eases[n] = try eases[i]; n++; } }
+        neases = n;
+    }
+
+    void ease(double rows, double t) {
+        if (rows == 0.0d) { return; }
+        if (neases == len(eases)) { base += eases[0].rows; for (int i = 1; i < neases; i++) { try eases[i - 1] = try eases[i]; } neases--; }
+        Ease e; e.rows = rows; e.start = t;
+        try eases[neases] = e; neases++;
+        eased += rows;
+    }
+
+    // From here on: laid out at grid, on the way to target, seen first `from`.
+    void restart(double from, double t) {
+        neases = 0; base = (double)(target - grid);
+        reset = true; moved = 0.0d; eased = 0.0d;
+        try ease(from - (double)target, t);
+    }
+
+    pub void intend() { asked = true; }
+    pub void jump() { still = true; }           // what comes next is a new layout, even if it looks like content moving
+    pub bool moving() { try prune(try now()); return on && known && (neases > 0 || grid != target); }
+
+    int grid_at(double t) {
+        double at = (double)grid + try offset(t);
+        if (neases == 0 && at == (double)target) { return target; }
+        double ahead = (double)grid + try offset(t + AHEAD);
+        int g;
+        if ((double)target > at) {
+            int near = (int)floor(at + 0.25d) + 1; int far = (int)ceil(ahead);
+            g = (int)ceil(at); int step = far < near ? far : near;
+            if (step > g) { g = step; }
+            if (g > target) { g = target; }
+            // as far on as moving the rows on screen can take it: what that pushes out is what st draws the glide from
+            if (g - grid <= most_step) { int reach = grid + most_step < target ? grid + most_step : target; if (reach > g) { g = reach; } }
+        } else if ((double)target < at) {
+            int near = (int)ceil(at - 0.25d) - 1; int far = (int)floor(ahead);
+            g = (int)floor(at); int step = far > near ? far : near;
+            if (step < g) { g = step; }
+            if (g < target) { g = target; }
+            if (grid - g <= most_step) { int reach = grid - most_step > target ? grid - most_step : target; if (reach < g) { g = reach; } }
+        } else { g = (int)floor(at + 0.5d); }
+        return g < 0 ? 0 : g > most_up ? most_up : g;
+    }
+
+    void snap(int to) {
+        target = to; grid = to; neases = 0; base = 0.0d; expect = 0; following = false; kept_any = false;
+        reset = away; moved = 0.0d; eased = 0.0d; still = true;
+    }
+
+    pub int layout(int up, int most, int kept, int h, long key) {
+        if (!on) { return up; }
+        double t = try now();
+        tall = h; most_up = most;
+        if (most_step > h - 3) { most_step = h > 4 ? h - 3 : 1; }
+        if (key != shown) { shown = key; known = false; }
+        target += kept; grid += kept;
+        if (!known) { try snap(up); known = true; asked = false; try allow(); return up; }
+        try prune(t);
+        int before = grid; bool followed = target == 0;
+        if (up != target && !asked) {                       // not the user's doing: the rows go there with it
+            grid += up - target; target = up;
+            grid = grid < 0 ? 0 : grid > most ? most : grid;
+        }
+        asked = false;
+        if (up != target) {
+            double at = (double)grid + try offset(t);
+            int step = up - target;
+            target = up;
+            double far = (double)up - at;
+            if (far > (double)h) { try restart((double)(up - h), t); }              // from further off than a screen it comes in from one screen away
+            else if (far < -(double)h) { try restart((double)(up + h), t); }
+            else { base += (double)step; moved += (double)step; try ease(-(double)step, t); }
+        }
+        int g = try grid_at(t);
+        expect = before - g;
+        base -= (double)(g - grid); moved -= (double)(g - grid);
+        grid = g;
+        following = followed && target == 0;
+        try allow();
+        return grid;
+    }
+
+    // st draws a glide over the rows that went out on one side. Moving the other way drops
+    // them, so content that moves against the glide by itself is drawn again instead.
+    void allow() {
+        double o = try offset(try now());
+        Screen::must = expect; Screen::may_up = o >= -0.01d; Screen::may_down = o <= 0.01d;
+    }
+
+    // ---- sending ----
+
+    void thousandths(double rows) { try Screen::number((long)floor(rows * 1000.0d + 0.5d)); }
+
+    void rect(Band b) {
+        try Screen::code(";"); try Screen::number(b.top + 1); try Screen::code(","); try Screen::number(b.left + 1);
+        try Screen::code(","); try Screen::number(b.bottom); try Screen::code(","); try Screen::number(b.right);
+    }
+    bool same(Band a, Band b) { return a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right; }
+
+    void add() {
+        if (!on) { return; }
+        if (Screen::lost) { sent_any = false; clip_any = false; away = false; reset = true; moved = 0.0d; eased = 0.0d; }
+        double t = try now();
+        Band b = Screen::band;
+        bool any = b.bottom - b.top >= 4;
+        int by = Screen::moved;
+        most_step = any && b.bottom - b.top > 4 ? b.bottom - b.top - 3 : 1;
+        if (by != 0) { kept_top = Screen::moved_band.top; kept_bottom = Screen::moved_band.bottom; kept_any = true; }
+        if (expect != 0 && by == 0) { kept_any = false; try restart((double)grid, t); }     // drawn anew: go on from here
+        else if (by != expect && Screen::intact && following && !still) { try ease((double)(by - expect), t); }     // something came in at the bottom
+        still = false; expect = 0;
+        double o = try offset(t);
+        // Rows that went out are kept at the edge of the rows that moved. If the edge is elsewhere now, there is nothing to draw the glide over.
+        bool edge = (o > 1.0d || o < -1.0d) && kept_any && any && (o < 0.0d ? b.bottom != kept_bottom : b.top != kept_top);
+        if (!any || edge || o >= (double)(tall - 1) || o <= (double)(1 - tall)) { try restart((double)grid, t); neases = 0; eased = 0.0d; }
+        if (base == 0.0d && neases == 0) { kept_any = false; }
+
+        if (!sent_any || !(try same(b, sent_rect))) { try Screen::code("\e]2032;r"); if (any) { try rect(b); } try Screen::code("\e\\"); sent_rect = b; sent_any = true; }
+        if (clips && (!clip_any || !(try same(Screen::pane, sent_clip)))) {
+            try Screen::code("\e]2032;k");
+            if (Screen::pane.bottom > Screen::pane.top) { try rect(Screen::pane); }
+            try Screen::code("\e\\");
+            sent_clip = Screen::pane; clip_any = true;
+        }
+        if (reset) { try Screen::code("\e]2032;o;"); try thousandths(base - moved); try Screen::code("\e\\"); }
+        if (moved != 0.0d || eased != 0.0d) {
+            try Screen::code("\e]2032;m;"); try thousandths(moved);
+            if (eased != 0.0d) { try Screen::code(";"); try thousandths(eased); try Screen::code(";100"); }
+            try Screen::code("\e\\");
+        }
+        t = try now();
+        for (int i = 0; i < neases; i++) { if (!(try eases[i].sent)) { try eases[i].start = t; try eases[i].sent = true; } }
+        reset = false; moved = 0.0d; eased = 0.0d;
+        away = base != 0.0d || neases > 0;
+    }
+
+    // Milliseconds until the glide needs its next row laid out, or -1.
+    pub int due() {
+        if (!(try moving())) { return -1; }
+        double t = try now();
+        for (int ms = 0; ms <= TIME + 2; ms++) { if (try grid_at(t + (double)ms) != grid) { return ms; } }
+        return -1;
+    }
+}
+
+// The next row of a glide is a frame of its own.
+module GlideWork : Works {
+    void begin() { }
+    void step() { if (try Glide::due() == 0) { try App::redraw(); } }
+    int due() { return try Glide::due(); }
+}

@@ -1,0 +1,107 @@
+// Smooth scrolling against st's own arithmetic: what st would draw must never jump, never
+// need rows that were not laid out, and come to rest exactly where the chat is.
+module Test {
+    int good; int bad; int fps;
+    double base; double rows1[256]; double begun[256]; double lasts[256]; int n;       // as st keeps them
+    Band moving; bool declared;
+    int up; int most = 400; int grid; int tick_no; int bottom_id = 1000; bool rested; int frames; int moves; double worst;
+    long wake; byte line[64];
+
+    void check(bool right, const byte[] what) { if (right) { good++; } else { bad++; if (bad < 12) { print("WRONG", what, "at tick", tick_no, "up", up, "grid", grid); } } }
+
+    double ms() { return (double)time_us() / 1000.0d; }
+    double offset(double t) {
+        double o = base;
+        for (int i = 0; i < n; i++) { double p = (t - try begun[i]) / try lasts[i] catch 1.0d; if (p < 1.0d) { double r = 1.0d - p; o += try rows1[i] * r * r * r; } }
+        return o;
+    }
+
+    // Takes in what the frame said to st.
+    void hear(double t) {
+        int at = 0;
+        while (at + 8 < Screen::nout) {
+            if (!(try Screen::out[at] == 27 && try Bytes::same(Screen::out, at + 1, "]2032;", 0, 6))) { at++; continue; }
+            int what = try Screen::out[at + 7];
+            at += 8;
+            double num[8]; int k = -1; double sign = 1.0d;
+            while (try Screen::out[at] != 27) {
+                int c = try Screen::out[at];
+                if (c == ';' || c == ',') { k++; sign = 1.0d; }
+                else if (c == '-') { sign = -1.0d; }
+                else { try num[k] = (try num[k]) * 10.0d + sign * (double)(c - '0'); }
+                at++;
+            }
+            if (what == 'o') { base = num[0] / 1000.0d; n = 0; }
+            if (what == 'm') {
+                base += num[0] / 1000.0d;
+                if (k >= 1 && num[1] != 0.0d) { if (n == 256) { n = 0; } try rows1[n] = num[1] / 1000.0d; try begun[n] = t; try lasts[n] = num[2]; n++; }
+            }
+            if (what == 'r') { declared = k >= 3; }
+        }
+    }
+
+    void draw(int kept) {
+        int h = 30;
+        double t = try ms();
+        double before = (double)grid + (double)kept + try offset(t);
+        try Screen::begin(0);
+        int g = try Glide::layout(up, most, kept, h, 7);
+        for (int y = 0; y < h; y++) {
+            long id = bottom_id - g - (h - 1 - y);
+            try Screen::ids[2 + y] = id;
+            fill(line, 0);
+            int m = try Bytes::put_number(line, 0, id * 7919);
+            Pen p;
+            try Screen::text(2 + y, 20, line, 0, m, p);
+            try Screen::say(2 + y, 0, y % 3 == 0 ? "side" : "panel", p);
+        }
+        Screen::band.top = 2; Screen::band.bottom = 2 + h; Screen::band.left = 20; Screen::band.right = 80; Screen::pane = Screen::band;
+        bool restarted = Glide::reset;
+        try Screen::show();
+        frames++;
+        if (Screen::moved != 0) { moves++; }
+        t = try ms();
+        try hear(t);
+        grid = g;
+        double after = (double)grid + try offset(t);
+        double jump = fabs(after - before);
+        if (jump > worst && !restarted) { worst = jump; }
+        if (!restarted) { try check(jump < 0.25d, "what st draws jumped"); }
+        double o = try offset(t);
+        try check(o > -30.0d && o < 30.0d, "further off than st keeps rows");
+        Screen::nout = 0;
+    }
+
+    pub void step() {
+        tick_no++;
+        long now = time_us();
+        if (tick_no == 1) { Screen::cols = 80; Screen::rows = 40; Glide::on = true; Glide::clips = true; try draw(0); return; }
+        int phase = (int)(now / 1000000);
+        bool drew = false;
+        if (now > wake && phase < 6) {              // the wheel turned, or a key was pressed
+            int by[] = { 3, 3, -3, 1, 15, -15, 3, -1 };
+            int d = try by[rand() % 8];
+            up += d; up = up < 0 ? 0 : up > most ? most : up;
+            try Glide::intend();
+            wake = now + 5000 + (phase % 2 == 0 ? rand() % 60000 : rand() % 250000);
+            int came = 0;
+            if (rand() % 6 == 0 && up > 0) { came = 1 + rand() % 3; bottom_id += came; up += came; most += came; }   // messages below what is in view
+            try draw(came);
+            drew = true;
+        }
+        int due = try Glide::due();
+        if (!drew && due == 0) { try draw(0); }
+        if (phase >= 6 && !(try Glide::moving())) {
+            try check(grid == up, "at rest where the chat is");
+            try check(fabs(try offset(try ms())) < 0.0005d, "and st draws it there");
+            try check(declared, "st was told what moves");
+            try check(moves * 10 > frames * 9 && frames > 30, "rows were moved, not drawn again");
+            try check(worst < 0.25d, "nothing jumped");
+            print("  ", frames, "frames,", moves, "moved rows; the largest jump", worst, "of a row");
+            print("glide:", good, "right,", bad, "wrong");
+            quit();
+        }
+    }
+}
+void init() { }
+void tick() { try Test::step(); }

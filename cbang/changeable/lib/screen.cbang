@@ -42,7 +42,9 @@ module Screen {
     pub Band band;                                              // rows that may be moved together; none if empty
     Band had_band;
     pub int moved; pub Band moved_band;                         // what the last show() moved: rows up (or down if negative)
-    pub int held;                                               // rows it may not move by more than; 0: may not move at all
+    pub int must; pub bool may_up = true; pub bool may_down = true;     // what rows may move by: this, or anything in these directions
+    pub bool intact;                                            // the rows that moved were then as they should be, but for a few near the edge they came from
+    pub Band pane;                                              // where pictures of the band may show, if something is drawn over part of it
     int top; int left; int bottom; int right;                   // the clip
     pub int cursor_row; pub int cursor_col; pub int cursor_shape;   // shape 0: hidden
     int had_row; int had_col; int had_shape;
@@ -97,7 +99,7 @@ module Screen {
         Cell blank; blank.ch = ' '; blank.fg = PLAIN; blank.bg = background;
         for (int y = 0; y < rows; y++) { for (int x = 0; x < cols; x++) { try want[y][x] = blank; } }
         fill(ids, 0);
-        Band none; band = none; held = ROWS;
+        Band none; band = none; pane = none; must = 0; may_up = true; may_down = true;
         cursor_shape = 0;
         try unclip();
     }
@@ -299,16 +301,16 @@ module Screen {
             }
         }
         int far = abs(best);
-        if (far == 0 || far > tall - 3 || far > held) { return 0; }
+        if (far == 0 || far > tall - 3 || (best != must && !(best > 0 ? may_up : may_down))) { return 0; }
         int enough = (tall - far) * 6 / 10;
         return try votes[best + 240] < (enough > 3 ? enough : 3) ? 0 : best;
     }
 
     void move_rows() {
-        moved = 0;
+        moved = 0; intact = false;
         int from = band.top > had_band.top ? band.top : had_band.top;
         int to = band.bottom < had_band.bottom ? band.bottom : had_band.bottom;
-        if (lost || held == 0 || to - from < 4) { return; }
+        if (lost || to - from < 4) { return; }
         int by = try shift(from, to);
         if (by == 0) { return; }
         moved = by; moved_band = band; moved_band.top = from; moved_band.bottom = to;
@@ -320,6 +322,10 @@ module Screen {
         at_row = -1;
         if (by > 0) { for (int y = from; y < to; y++) { try take_row(y, y + by < to ? y + by : -1, ground); } }
         else { for (int y = to - 1; y >= from; y--) { try take_row(y, y + by >= from ? y + by : -1, ground); } }
+        intact = true;
+        for (int y = by > 0 ? from : from - by; y < (by > 0 ? to - by - 3 : to - 3) && intact; y++) {
+            for (int x = band.left; x < band.right; x++) { if (!(try alike(try want[y][x], try have[y][x]))) { intact = false; break; } }
+        }
     }
 
     void take_row(int y, int src, Cell ground) {

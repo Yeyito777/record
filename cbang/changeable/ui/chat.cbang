@@ -9,7 +9,7 @@ module Chat {
         Channel@ c = App::chat;
         if (!alive(c)) { return; }
         if (reader == null) { reader = try new JsonReader; }
-        int row = r.row + r.h - 1 + up;
+        int row = r.row + r.h - 1 + try Glide::layout(up, 1000000, 0, r.h, try c.id);
         for (Message@ m = try c.newest; m != null && row >= r.row; m = try m.older) {
             int n = try Store::get(try m.raw, raw, 0, len(raw));
             try Json::begin(reader, 0, n);
@@ -22,15 +22,15 @@ module Chat {
             try Screen::text(row, col + 1, words, 0, n, try Theme::ink(Theme::text));
             row--;
         }
-        Screen::band.top = r.row; Screen::band.bottom = r.row + r.h; Screen::band.left = r.col; Screen::band.right = r.col + r.w;
+        Screen::band.top = r.row; Screen::band.bottom = r.row + r.h; Screen::band.left = r.col; Screen::band.right = r.col + r.w; Screen::pane = Screen::band;
         if (row > r.row) { try Discord::older(c); }
     }
 
     pub void key(Input e) {
         if (e.phase == KEY_UP) { return; }
-        if (e.text == 'k') { up++; }
-        if (e.text == 'j' && up > 0) { up--; }
+        if (e.text == 'k') { up++; try Glide::intend(); }
+        if (e.text == 'j' && up > 0) { up--; try Glide::intend(); }
     }
 
-    pub void mouse(Input e, Hit h) { if (e.act == MOUSE_WHEEL) { up -= 3 * e.button; if (up < 0) { up = 0; } try App::redraw(); } }
+    pub void mouse(Input e, Hit h) { if (e.act == MOUSE_WHEEL) { try Glide::intend(); up -= 3 * e.button; if (up < 0) { up = 0; } try App::redraw(); } }
 }

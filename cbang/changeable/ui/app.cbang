@@ -70,11 +70,11 @@ module App {
         try Config::text("theme", which);
         try Theme::use(which);
         byte leave[] = { 27, '[', '<', 'u', 27, '[', '?', '1', '0', '0', '3', 'l', 27, '[', '?', '1', '0', '0', '6', 'l', 27, '[', '?', '1', '0', '0', '4', 'l',
-                         27, '[', '?', '2', '0', '0', '4', 'l', 27, '[', '?', '2', '0', '2', '6', 'l', 27, ']', '1', '1', '2', 27, '\\', 27, '[', '?', '1', '0', '4', '9', 'l',
+                         27, '[', '?', '2', '0', '0', '4', 'l', 27, '[', '?', '2', '0', '2', '6', 'l', 27, '[', '?', '2', '0', '3', '2', 'l', 27, ']', '1', '1', '2', 27, '\\', 27, '[', '?', '1', '0', '4', '9', 'l',
                          27, '[', '0', ' ', 'q', 27, '[', '?', '2', '5', 'h' };
         if (term_ok()) { try term_at_end(leave, len(leave)); }
         // the other screen, keys the Kitty way (27: all of them, letting go too, with their text), the mouse, focus, pastes; and what is a cell's size?
-        try send("\e[?1049h\e[>27u\e[?1003h\e[?1006h\e[?1004h\e[?2004h\e[16t\e]12;#");
+        try send("\e[?1049h\e[>27u\e[?1003h\e[?1006h\e[?1004h\e[?2004h\e[16t\e[?2032$p\e[?2033$p\e]12;#");
         byte hex[8]; int c = Theme::cursor;
         for (int i = 5; i >= 0; i--) { int d = c & 15; try hex[i] = (byte)(d < 10 ? '0' + d : 'a' + d - 10); c = c >> 4; }
         try send(hex);
@@ -131,6 +131,10 @@ module App {
 
     void input(Input e) {
         if (e.kind == IN_FOCUS) { window_focused = e.key == 1; dirty = true; return; }
+        if (e.kind == IN_MODE) {                        // what st can do of its own: see Glide
+            if (e.key == 2032 && (e.text == 1 || e.text == 2)) { Glide::on = true; try send("\e[?2032h"); dirty = true; }
+            if (e.key == 2033 && (e.text == 1 || e.text == 3)) { Glide::clips = true; dirty = true; }
+        }
         if (e.kind == IN_CELL) { cell_h = e.key; cell_w = e.text; dirty = true; return; }
         for (int i = 0; i < Overlays::count; i++) {
             if (!(try Overlays::open(i))) { continue; }
