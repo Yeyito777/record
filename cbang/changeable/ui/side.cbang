@@ -129,7 +129,7 @@ module Side {
         return try r.voice.user == Model::me ? try Bytes::put(words, at, " (you)") : at;
     }
 
-    bool writes(Channel@ c) { for (Typing@ t in Typing) { if (try t.channel == c) { return true; } } return false; }
+    pub bool writes(Channel@ c) { for (Typing@ t in Typing) { if (try t.channel == c) { return true; } } return false; }
 
     void row(int y, int x, int w, Row r, bool lit, bool marked) {
         Hit h; h.kind = HIT_SIDE; h.what = (int)r.kind; h.id = r.id; h.n = y - 2 + top; h.hand = r.kind != ROW_LINE && r.kind != ROW_LOADING;

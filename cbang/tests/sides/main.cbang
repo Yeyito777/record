@@ -40,7 +40,15 @@ module Test {
         if (s == 25) { try Shortcuts::to(FOCUS_SIDE); try Look::press("/quiet", 0); try enter(); try Look::press(";j", 0); try enter(); try enter(); }
         if (s == 26) { try Look::press(":noh", 0); try enter(); }
         if (s == 27) { try Side::unread(1); }
-        if (s == 28) { began = time_ms(); }
+        if (s == 28) { try Look::press(":noh", 0); try enter(); began = time_ms(); }
+        if (s == 29) { SideRows::server = SideRows::HOME; try SideRows::stir(); try Look::trick("typing"); }
+        if (s == 30) { Screen::rows = 20; try App::redraw(); try Look::press("gg", 0); }
+        if (s == 31) { for (int i = 0; i < 3; i++) { try Look::mouse(8, 5, 65, false); } }
+        if (s == 32) { try Look::mouse(8, 60, 35, false); }
+        if (s == 33) { try Shortcuts::to(FOCUS_SIDE); try Config::keep_text("sidebar.arrows", "show", 4); try Side::changed(); try Look::press("gg", 0); }
+        if (s == 34) { try Config::keep_text("sidebar.arrows", "hide", 4); try Config::keep_text("sidebar.folders", "navigate", 8); try Side::changed(); try enter(); try Look::press("jf", 0); try Look::press("Inner", 0); try enter(); }
+        if (s == 35) { try Look::press("l", 0); }
+        if (s == 36) { try Look::press("h", 0); }
     }
 
     bool right(int s) {
@@ -102,6 +110,26 @@ module Test {
             bool there = false;
             for (int i = 0; i + m <= n; i++) { if (try Bytes::same(kept, i, id, 0, m)) { there = true; } }
             try Look::check(there, "what is open is kept");
+        }
+        if (s == 29) {
+            Channel@ c = try Model::channel(try Look::known("direct"));
+            if (!(try Side::writes(c))) { return false; }
+            byte name[256]; int n = try Model::channel_name(c, name, 0, 200); try Bytes::put(name, n, " ");
+            bool turning = false;
+            for (int y = 2; y < 40 && !turning; y++) {
+                int m = try Screen::row_text(y, 0, 27, line);
+                for (int i = 0; i + n + 4 <= m && !turning; i++) { turning = try Bytes::same(line, i, name, 0, n + 1) && try line[i + n + 1] == 0xe2 && try line[i + n + 2] == 0xa0; }
+            }
+            try Look::check(turning, "somebody writing");
+        }
+        if (s == 30) { try Look::check(Side::top == 0 && SideRows::at == 0, "a low window"); }
+        if (s == 31) { try Look::check(Side::top == 3 && SideRows::at == 9 && App::focus == FOCUS_SIDE, "the wheel, and what is under the mouse selected"); }
+        if (s == 32) { try Look::check(App::focus != FOCUS_SIDE, "the mouse leaves with the keyboard"); }
+        if (s == 33) { try Look::check(try Look::shows("▸ ▾ ") && try on("Direct Messages"), "arrows"); }
+        if (s == 34) { try Look::check(try on("📁 Inner/ 1") && Side::top == 0, "a folder with the server that was selected"); }
+        if (s == 35) { try Look::check(try row(" Inner/") == 0 && try row("..") == 2 && len(SideRows::list) == 2, "a folder by itself"); }
+        if (s == 36) {
+            try Look::check(try row(" Servers") == 0 && try on("Inner/ 1"), "and out of it");
             try Look::done();
             return false;
         }
