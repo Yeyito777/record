@@ -3,7 +3,7 @@ module Test {
     int good; int bad; int stage; int since; bool entered;
     byte truth[4096]; int ntruth;
     byte words[4096]; int nwords; byte raw[262144]; Json1 parts[20000]; JsonReader@ reader;
-    Channel@ big; Channel@ direct; Message@ mine; int had; int resumed; int joined; long latest;
+    Channel@ big; Channel@ direct; Message@ mine; Channel@ away; int had; int resumed; int joined; long latest;
 
     void check(bool right, const byte[] what) { if (right) { good++; } else { bad++; print("WRONG", what, "in stage", stage); } }
     void same(long got, long want, const byte[] what) { if (got != want) { print("  got", got, "not", want); } try check(got == want, what); }
@@ -56,6 +56,9 @@ module Test {
         return n == try c.nmessages;
     }
 
+    // Whether nothing is missing between the oldest and the newest.
+    bool whole(Channel@ c) { for (Message@ m = try c.newest; m != try c.oldest; m = try m.older) { if (try m.gap) { return false; } } return true; }
+
     void next() { stage++; since = time_ms(); entered = false; }
     bool settled() { return Live::state == LIVE_ON && !Ready::busy; }
     bool enter() { if (entered) { return false; } entered = true; return true; }
@@ -89,12 +92,40 @@ module Test {
         } else if (stage == 1) {
             if (try big.asking) { return; }
             if (try big.nmessages == 50) { try same(try big.newest.id, try known("last"), "newest message"); }
-            if (!(try big.begun)) { try Discord::older(big); return; }
+            if (try big.oldest.gap) { try Discord::older(try big.oldest); return; }
             try same(try big.nmessages, try known("count"), "all messages");
             try same(try big.oldest.id, try known("first"), "oldest message");
             try check(try ordered(big), "messages in order");
             had = try big.nmessages;
+            stage = 49; try next();
+        } else if (stage == 50) {
+            // a message far from what is held, and from there on to the newest
+            if (first) { away = try Model::channel(try known("wide")); try Discord::around(away, try known("middle")); return; }
+            if (try away.asking) { return; }
+            Message@ m = try Model::message(try known("middle"));
+            try check(alive(m) && try away.nmessages == 50 && !(try away.held), "a message and those around it");
+            try check(!(try m.gap) && try away.oldest.gap && try Discord::more_after(try away.newest), "more on both sides");
+            try Discord::newer(try away.newest);
             try next();
+        } else if (stage == 51) {
+            if (try away.asking) { return; }
+            if (!(try away.held)) { try same(try away.nmessages, 100, "the ones after them"); try check(try whole(away) && try ordered(away), "in one stretch"); try Discord::load(away); return; }
+            try check(try away.held && !(try whole(away)) && try ordered(away) && try away.nmessages == 150, "the newest are a stretch of their own");
+            Message@ m = try away.newest;
+            while (!(try m.gap)) { m = try m.older; }
+            try Discord::older(m);
+            try next();
+        } else if (stage == 52) {
+            if (try away.asking) { return; }
+            if (!(try whole(away))) { Message@ m = try away.newest; while (!(try m.gap)) { m = try m.older; } try Discord::older(m); return; }
+            try check(try ordered(away), "joined up");
+            try Discord::ask_pins(big);
+            try next();
+        } else if (stage == 53) {
+            if (Discord::pinning) { return; }
+            try same(len(Discord::pins), 2, "pinned messages");
+            try check(try Discord::pins[0] == try known("first") && try Discord::pins[1] == try known("last"), "oldest first");
+            stage = 1; try next();
         } else if (stage == 2) {
             if (first) {
                 // the names of those who wrote, in this server

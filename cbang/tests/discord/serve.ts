@@ -86,6 +86,8 @@ const web = Bun.serve({
 const channels = world.guilds.flatMap((guild: any) => [...guild.channels, ...guild.threads]);
 const long = [...channels].map((channel: any) => ({ channel, n: (server as any).history(channel.id)?.length ?? 0 })).filter((c) => c.n > 120).sort((a, b) => a.n - b.n)[0]!;
 const history = (server as any).history(long.channel.id);
+const wide = channels.map((channel: any) => ({ channel, messages: (server as any).history(channel.id) ?? [] })).filter((c) => c.messages.length > 220 && c.messages.length < 700).sort((a, b) => a.messages.length - b.messages.length)[0]!;
+(server as any).pins.set(long.channel.id, [history.at(-1).id, history[0].id]);
 writeFileSync(`${dir}/truth.txt`, Object.entries({
   port: web.port,
   servers: world.guilds.length,
@@ -101,6 +103,8 @@ writeFileSync(`${dir}/truth.txt`, Object.entries({
   count: long.n,
   last: history.at(-1).id,
   first: history[0].id,
+  wide: wide.channel.id,
+  middle: wide.messages[80].id,
   direct: dm.id,
   someone: other.id,
   left: world.guilds[1].id,

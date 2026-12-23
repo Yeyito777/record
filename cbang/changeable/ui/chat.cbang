@@ -23,7 +23,7 @@ module Chat {
             row--;
         }
         Screen::band.top = r.row; Screen::band.bottom = r.row + r.h; Screen::band.left = r.col; Screen::band.right = r.col + r.w; Screen::pane = Screen::band;
-        if (row > r.row) { try Discord::older(c); }
+        if (row > r.row) { if (try c.oldest != null) { try Discord::older(try c.oldest); } }
     }
 
     pub void key(Input e) {

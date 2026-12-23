@@ -3,6 +3,7 @@
 // put right when the answer, or the news of it, comes.
 
 const int PAGE = 50;                    // messages asked for at a time
+const long END_OF_TIME = 0x7fffffffffffffffL;  // more than any id
 const int KEEP = 2000;                  // messages of one channel held at most
 
 struct Ack { Channel@ channel; int due; }
@@ -61,56 +62,107 @@ module Discord {
     pub void load(Channel@ c) {
         if (try c.asking || (try c.held && !(try c.stale))) { return; }
         try route("/channels/", try c.id, "/messages?limit=50");
-        Call@ a = try Api::ask(CALL_NEWEST, "GET", path, "", 0);
-        try a.about = c.id;
-        try c.asking = true;
+        try ask_page(c, CALL_NEWEST, 0);
     }
 
-    // Asks for the ones before the oldest we have.
-    pub void older(Channel@ c) {
-        if (try c.asking || try c.begun || !(try c.held) || try c.oldest == null) { return; }
+    // Asks for those before one, or after one, if there may be any that we do not have.
+    pub void older(Message@ m) {
+        Channel@ c = try m.channel;
+        if (try c.asking || !(try m.gap)) { return; }
         int at = try route("/channels/", try c.id, "/messages?limit=50&before=");
-        try Bytes::put_number(path, at, try c.oldest.id);
-        Call@ a = try Api::ask(CALL_OLDER, "GET", path, "", 0);
-        try a.about = c.id;
-        try c.asking = true;
+        try Bytes::put_number(path, at, try m.id);
+        try ask_page(c, CALL_OLDER, try m.id);
+    }
+    pub void newer(Message@ m) {
+        Channel@ c = try m.channel;
+        if (try c.asking || !(try more_after(m))) { return; }
+        int at = try route("/channels/", try c.id, "/messages?limit=50&after=");
+        try Bytes::put_number(path, at, try m.id);
+        try ask_page(c, CALL_NEWER, try m.id);
+    }
+    pub bool more_after(Message@ m) { return try m.newer == null ? !(try m.channel.held) : try m.newer.gap; }
+
+    // Asks for a message, by its id, and those around it.
+    pub void around(Channel@ c, long id) {
+        int at = try route("/channels/", try c.id, "/messages?limit=50&around=");
+        try Bytes::put_number(path, at, id);
+        try ask_page(c, CALL_AROUND, id);
     }
 
-    void page(Channel@ c, const Json1[] list, const byte[] src, bool newest) {
+    void ask_page(Channel@ c, CallKind what, long id) {
+        Call@ a = try Api::ask(what, "GET", path, "", 0);
+        try a.about = c.id; try a.more = id;
+        try c.asking = true; try c.asked = what;
+        Model::changed++;
+    }
+
+    // Takes in messages that came with nothing left out between them. `from` is the one they were asked for by.
+    void page(Channel@ c, const Json1[] list, const byte[] src, CallKind what, long from) {
         int n = try Json::count(list, 1);
-        long low = 0;
-        int each = try Json::first(list, 1);
-        if (newest) {
-            // what we held is of use only if this page reaches back to it
-            int v = each;
-            while (v != 0) { low = try Json::id(list, src, try Json::get(list, src, v, "id")); v = try Json::next(list, v); }
-            long high = 0;
-            for (Message@ m = try c.newest; m != null; m = try m.older) { if (try m.state == MESSAGE_SENT) { high = try m.id; break; } }
-            if (n == PAGE && high < low) {
-                Message@ m = try c.oldest;
-                while (m != null) { Message@ after = try m.newer; if (try m.state == MESSAGE_SENT) { try Model::drop_message(m); } m = after; }
-                try c.begun = false;
-            } else {                            // and one of them that is missing from it was deleted meanwhile
-                Message@ m = try c.newest;
-                while (m != null && (try m.id >= low || n < PAGE)) {
-                    Message@ before = try m.older;
-                    try m.gone = try m.state == MESSAGE_SENT;
-                    m = before;
-                }
-            }
+        long low = 0; long high = 0;
+        for (int each = try Json::first(list, 1); each != 0; each = try Json::next(list, each)) {       // newest first
+            low = try Json::id(list, src, try Json::get(list, src, each, "id"));
+            if (high == 0) { high = low; }
         }
-        while (each != 0) {
+        if (what == CALL_AROUND && n == 0) { return; }
+        if (what == CALL_NEWEST) { high = END_OF_TIME; try c.held = false; }
+        if (what == CALL_OLDER) { high = from; }
+        if (what == CALL_NEWER) { low = from; if (n < PAGE) { high = END_OF_TIME; } }
+        if (n < PAGE && (what == CALL_NEWEST || what == CALL_OLDER)) { low = 0; }
+        // one we have from that stretch that is not in the page was deleted meanwhile
+        for (Message@ m = try c.newest; m != null && try m.id >= low; m = try m.older) {
+            try m.gone = try m.state == MESSAGE_SENT && try m.id <= high && try m.id != from;
+        }
+        for (int each = try Json::first(list, 1); each != 0; each = try Json::next(list, each)) {
             Message@ m = try Model::message_from(list, src, each);
             if (m != null) { try m.gone = false; try know(m); }
-            each = try Json::next(list, each);
         }
-        if (newest) {
-            Message@ m = try c.newest;
-            while (m != null) { Message@ before = try m.older; if (try m.gone) { try Model::drop_message(m); } m = before; }
-            try c.held = true; try c.stale = false;
+        Message@ m = try c.newest;
+        while (m != null && try m.id >= low) {
+            Message@ before = try m.older;
+            if (try m.gone) { try Model::drop_message(m); }
+            else if (try m.id > low && try m.id <= high) { try m.gap = false; }
+            m = before;
         }
-        if (n < PAGE) { try c.begun = true; }
+        if (high == END_OF_TIME) { try c.held = true; try c.stale = false; }
         Model::changed++;
+    }
+
+    // ---- pinned messages ----
+
+    pub long pins[*]; pub long pins_of;         // their ids, oldest first, and the channel they are of
+    pub bool pinning;                           // they are being asked for
+
+    pub void ask_pins(Channel@ c) {
+        try resize(pins, 0);
+        pins_of = try c.id; pinning = true;
+        try route("/channels/", try c.id, "/messages/pins?limit=50");
+        Call@ a = try Api::ask(CALL_PINS, "GET", path, "", 0);
+        try a.about = c.id;
+    }
+
+    void pinned(Channel@ c, const Json1[] list, const byte[] src) {
+        int when = 0;
+        for (int each = try Json::first(list, try Json::get(list, src, 1, "items")); each != 0; each = try Json::next(list, each)) {
+            when = try Json::get(list, src, each, "pinned_at");
+            Message@ m = try Model::message_from(list, src, try Json::get(list, src, each, "message"));
+            if (m == null) { continue; }
+            try know(m);
+            int at = len(pins);
+            try push(pins, 0L);
+            while (at > 0 && try pins[at - 1] > try m.id) { try pins[at] = try pins[at - 1]; at--; }
+            try pins[at] = m.id;
+        }
+        pinning = when != 0 && try Json::yes(list, try Json::get(list, src, 1, "has_more"));
+        Model::changed++;
+        if (!pinning) { return; }
+        int at = try route("/channels/", try c.id, "/messages/pins?limit=50&before=");
+        for (int i = 0; i < try list[when].n; i++) {
+            int ch = try src[try list[when].at + i];
+            if (ch == '+' || ch == ':') { at = try Bytes::put(path, at, ch == '+' ? "%2B" : "%3A"); } else { try path[at] = (byte)ch; at++; }
+        }
+        Call@ a = try Api::ask(CALL_PINS, "GET", path, "", 0);
+        try a.about = c.id;
     }
 
     // In a server people have other names and colours, which old messages do not carry.
@@ -299,12 +351,18 @@ module Discord {
         if (k == CALL_GATEWAY) { try Live::found(list, src, good); return; }
         Channel@ c = try Model::channel(try a.about);
         Message@ m = try Model::message(try a.more);
-        if (k == CALL_NEWEST || k == CALL_OLDER) {
+        if (k == CALL_NEWEST || k == CALL_OLDER || k == CALL_NEWER || k == CALL_AROUND) {
             if (!alive(c)) { return; }
             try c.asking = false;
-            if (good) { try page(c, list, src, k == CALL_NEWEST); return; }
+            Model::changed++;
+            if (good) { try page(c, list, src, k, try a.more); return; }
             if (k == CALL_NEWEST) { try c.held = true; try c.stale = false; }      // or it would be asked for forever
             try refused("Could not load messages", status, list, src);
+        } else if (k == CALL_PINS) {
+            if (!alive(c) || try c.id != pins_of) { return; }
+            if (good) { try pinned(c, list, src); return; }
+            pinning = false;
+            try refused("Could not load pinned messages", status, list, src);
         } else if (k == CALL_SEND) {
             if (good) {
                 if (alive(m)) { try Model::drop_message(m); }
@@ -312,8 +370,12 @@ module Discord {
                 if (real != null) { try c.read = c.last; }
                 return;
             }
-            if (alive(m)) { try m.state = MESSAGE_FAILED; }
             try refused("Not sent", status, list, src);
+            if (alive(m)) {
+                try m.state = MESSAGE_FAILED;
+                try Store::drop(try m.why);
+                try m.why = try Store::put(notice, len("Not sent: "), try Bytes::length(notice) - len("Not sent: "));
+            }
         } else if (k == CALL_EDIT) {
             if (good) { try Model::message_from(list, src, 1); } else { try refused("Not edited", status, list, src); }
         } else if (k == CALL_DELETE) {
@@ -518,6 +580,6 @@ module Discord {
         for (Typing@ t in Typing) { if (try t.channel == c && try t.user == u) { try free t; } }
         if (!(try c.held)) { try Model::wrote(c, id); return; }     // its messages are asked for when it is opened
         try Model::message_from(list, src, d);
-        while (try c.nmessages > KEEP) { try Model::drop_message(try c.oldest); try c.begun = false; }
+        while (try c.nmessages > KEEP) { try Model::drop_message(try c.oldest); try c.oldest.gap = true; }
     }
 }

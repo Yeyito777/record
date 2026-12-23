@@ -34,11 +34,10 @@ struct Channel {
     long read;                      // the newest one we have read
     int mentions;
     long people[10]; int npeople;   // the others in a direct message
-    Message@ newest; Message@ oldest; int nmessages;
+    Message@ newest; Message@ oldest; int nmessages;       // those we have, by their ids; see Message.gap
     bool held;                      // its newest messages were loaded, and new ones are added as they come
     bool stale;                     // some may have been missed since
-    bool begun;                     // the oldest one we hold is the first there is
-    bool asking;                    // a request for messages is under way
+    bool asking; CallKind asked;    // a request for messages is under way, or was the last: which ones
 }
 
 struct User { long id; int name; int shown; int avatar; bool bot; }
@@ -66,6 +65,9 @@ struct Message {
     bool gone;                      // while a page is read: not in it
     MessageState state;             // until Discord has it, id is a number of our own
     Message@ older; Message@ newer;
+    bool gap;                       // there may be more between the older one and this, not loaded. If not, and there is no older one, it is the first there is
+    int why;                        // it could not be sent, in Discord's words: a text
+    int laid; int tall;             // what Chat made of it
 }
 
 module Model {
@@ -457,6 +459,7 @@ module Model {
             try m.newer = below; try m.older = over;
             if (below == null) { try c.newest = m; } else { try below.older = m; }
             if (over == null) { try c.oldest = m; } else { try over.newer = m; }
+            try m.gap = below == null ? !(try c.held) : try below.gap;
             try c.nmessages += 1;
         }
         try m.raw = try keep_json(try m.raw, list, src, v);
@@ -589,10 +592,10 @@ module Model {
     pub void drop_message(Message@ m) {
         Channel@ c = try m.channel;
         Message@ below = try m.newer; Message@ over = try m.older;
-        if (below == null) { try c.newest = over; } else { try below.older = over; }
+        if (below == null) { try c.newest = over; } else { try below.older = over; try below.gap = try below.gap || try m.gap; }
         if (over == null) { try c.oldest = below; } else { try over.newer = below; }
         try c.nmessages -= 1;
-        try Store::drop(try m.raw);
+        try Store::drop(try m.raw); try Store::drop(try m.why);
         try free m;
         changed++;
     }
