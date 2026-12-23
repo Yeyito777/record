@@ -129,7 +129,7 @@ module Side {
         return try r.voice.user == Model::me ? try Bytes::put(words, at, " (you)") : at;
     }
 
-    bool typing(Channel@ c) { for (Typing@ t in Typing) { if (try t.channel == c) { return true; } } return false; }
+    bool writes(Channel@ c) { for (Typing@ t in Typing) { if (try t.channel == c) { return true; } } return false; }
 
     void row(int y, int x, int w, Row r, bool lit, bool marked) {
         Hit h; h.kind = HIT_SIDE; h.what = (int)r.kind; h.id = r.id; h.n = y - 2 + top; h.hand = r.kind != ROW_LINE && r.kind != ROW_LOADING;
@@ -168,7 +168,7 @@ module Side {
         }
         Pen name = p; if (bold) { name.attr = Screen::BOLD; }
         if (r.kind == ROW_VOICE) { try voice(y, col, end, r, n, name); return; }
-        if (r.kind == ROW_CHANNEL && try typing(r.channel)) {
+        if (r.kind == ROW_CHANNEL && try writes(r.channel)) {
             int turn[] = { 0x280b, 0x2819, 0x2839, 0x2838, 0x283c, 0x2834, 0x2826, 0x2827, 0x2807, 0x280f };
             n = try Width::put(words, try Bytes::put(words, n, " "), try turn[time_ms() / 80 % 10]);
             try App::again(80);
@@ -716,14 +716,6 @@ module Side {
             case 'a': try Prompt::focus(true);
         }
     }
-
-    pub void scroll(int how, int by) { }        // 0 lines, 1 half pages, 2 pages, 3 to an end, 4 an eighth; by: -1 up, 1 down
-    pub void notice(int by) { }                 // to the next one with a notification
-    pub void unread(int by) { }                 // opens the next channel with one
-    pub bool typing() { return ask != ASK_NONE; }
-    pub bool busy() { return false; }           // a command is half typed, something is selected or searched for
-    pub bool typing() { return false; }         // a name or what to search for is: it gets every key
-    pub void changed() { }                      // the settings of the sidebar
 
     pub void mouse(Input e, Hit h) {
         touched++;

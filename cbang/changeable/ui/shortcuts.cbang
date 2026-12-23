@@ -17,7 +17,7 @@ module Shortcuts {
         try App::redraw();
     }
     // To the chat, in the state it was left in.
-    void back() { App::focus = side_of_chat; try Complete::look(); }
+    pub void back() { App::focus = side_of_chat; try Complete::look(); }
 
     // Whether it was one of them.
     pub bool key(Input e) {

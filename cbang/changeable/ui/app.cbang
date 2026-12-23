@@ -167,8 +167,9 @@ module App {
         Hit h = try Hits::at(e.row, e.col);
         int shape = h.hand ? 1 : h.kind == HIT_CHAT || h.kind == HIT_PROMPT ? 2 : 0;
         if (shape != hand) { hand = shape; try send(shape == 1 ? "\e]777;mouseshape;hand\e\\" : shape == 2 ? "\e]777;mouseshape;text\e\\" : "\e]777;mouseshape;pointer\e\\"); }
-        if (h.kind == HIT_SIDE) { try Side::mouse(e, h); }
-        else if (h.kind == HIT_MEMBERS) { try Members::mouse(e, h); }
+        if (side_rect.w > 0 && e.col < side_rect.w) { try Side::mouse(e, h); return; }
+        if (focus == FOCUS_SIDE) { try Shortcuts::back(); dirty = true; }          // the mouse takes the keyboard to the sidebar and back
+        if (h.kind == HIT_MEMBERS) { try Members::mouse(e, h); }
         else if (h.kind == HIT_PROMPT) { try Prompt::mouse(e, h); }
         else { try Chat::mouse(e, h); }
     }

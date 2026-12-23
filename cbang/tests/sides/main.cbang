@@ -1,6 +1,6 @@
 // The sidebar and the member list, by keyboard and mouse.
 module Test {
-    int turns; byte line[4096];
+    int turns; int began; byte line[4096];
 
     int row(const byte[] what) { int at = try Look::find(what); return at < 0 ? -1 : at / 1000; }
     void click(const byte[] what) { int y = try row(what); if (y < 0) { print("nothing to click:", what); fail NotFound; } try Look::click(y, 8); }
@@ -38,8 +38,9 @@ module Test {
         if (s == 23) { try Look::press(";", Keys::CTRL); }
         if (s == 24) { try Shortcuts::to(FOCUS_MEMBERS); try Look::press("G", 0); }
         if (s == 25) { try Shortcuts::to(FOCUS_SIDE); try Look::press("/quiet", 0); try enter(); try Look::press(";j", 0); try enter(); try enter(); }
-        if (s == 26) { try Look::press(":noh", 0); try enter(); try Look::press("{", 0); try Side::unread(1); }
+        if (s == 26) { try Look::press(":noh", 0); try enter(); }
         if (s == 27) { try Side::unread(1); }
+        if (s == 28) { began = time_ms(); }
     }
 
     bool right(int s) {
@@ -91,9 +92,10 @@ module Test {
         if (s == 23) { if (!(try Look::shows(" Members (47)"))) { return false; } try Look::check(try Look::shows("▸ Demo User"), "the member list, on ourselves"); }
         if (s == 24) { try Look::check(Members::at == 46, "its end"); }
         if (s == 25) { if (alive(App::chat)) { return false; } try Look::check(try row("# quiet") < 0, "a channel deleted"); }
-        if (s == 26) { try Look::check(alive(App::chat) && try Rows::place_of(App::chat) == Rows::current && (try here()).channel == App::chat, "the next chat with something new"); }
-        if (s == 27) {
-            if (turns < 400) { return false; }          // by then it is saved
+        if (s == 26) { return Rows::nseek == 0; }
+        if (s == 27) { try Look::check(alive(App::chat) && try Rows::place_of(App::chat) == Rows::current && (try here()).channel == App::chat, "the next chat with something new"); }
+        if (s == 28) {
+            if (time_ms() - began < 600) { return false; }          // by then it is saved
             byte kept[4096]; byte id[32];
             int n = try Config::json("sidebar.state", kept);
             int m = try Bytes::put_number(id, 0, try App::chat.id);
