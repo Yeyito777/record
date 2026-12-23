@@ -9,7 +9,7 @@ struct Folder {
 }
 
 // Where a server or a direct message was put.
-struct Spot {
+struct Seat {
     long id;
     Folder@ folder;                 // of a server; null: in none
     bool pinned;
@@ -21,7 +21,7 @@ struct Spot {
 struct Item { RowKind kind; long id; Folder@ folder; Guild@ guild; Folder@ up; bool pinned; double order; int name; }
 
 module Folders {
-    Spot spots[*];                          // in the order of their ids
+    Seat spots[*];                          // in the order of their ids
     pub Item items[*];                      // all servers and folders: pinned ones first, then by their order
     int made;                               // the number of the last folder
     byte one[1024]; byte other[1024];
@@ -36,13 +36,13 @@ module Folders {
         return low;
     }
 
-    pub Spot spot(long id) {
-        Spot none; none.id = id;
+    pub Seat spot(long id) {
+        Seat none; none.id = id;
         int i = try find(id);
         return i < len(spots) && try spots[i].id == id ? try spots[i] : none;
     }
 
-    pub void put(Spot s) {
+    pub void put(Seat s) {
         int i = try find(s.id);
         if (i == len(spots) || try spots[i].id != s.id) {
             try push(spots, s);
@@ -74,7 +74,7 @@ module Folders {
     bool before(Item a, Item b) {
         if (a.pinned != b.pinned) { return a.pinned; }
         if (a.order != b.order) { return a.order < b.order; }
-        return try Letters::compare(a.name, b.name) < 0;
+        return try Names::compare(a.name, b.name) < 0;
     }
 
     // Lists all servers and folders. The first server ever seen without a spot goes where Discord has it.
@@ -90,7 +90,7 @@ module Folders {
             Item t; t.kind = ROW_SERVER; t.id = try g.id; t.guild = g; t.name = try g.name;
             int i = try find(t.id);
             if (i < len(spots) && try spots[i].id == t.id) {
-                Spot s = try spots[i];
+                Seat s = try spots[i];
                 t.up = alive(s.folder) ? s.folder : null; t.pinned = s.pinned; t.order = s.order;
             } else { t.order = (double)(try g.place); }
             try push(items, t);
@@ -113,7 +113,7 @@ module Folders {
 
     void set(Item t) {
         if (t.kind == ROW_FOLDER) { try t.folder.up = t.up; try t.folder.pinned = t.pinned; try t.folder.order = t.order; return; }
-        Spot s = try spot(t.id);
+        Seat s = try spot(t.id);
         s.folder = t.up; s.pinned = t.pinned; s.order = t.order;
         try put(s);
     }
@@ -134,7 +134,7 @@ module Folders {
             try set(t);
         }
     }
-    pub void settle() { try number(); try save(); try Rows::stir(); }
+    pub void settle() { try number(); try save(); try SideRows::stir(); }
 
     Item held[*];                           // what is being moved, from the top down
     pub void hold_none() { try resize(held, 0); }
@@ -243,23 +243,23 @@ module Folders {
 
     // Pins a chat, last of the pinned ones; or takes the pin off, which counts as activity in it.
     pub void pin(long id) {
-        Spot s = try spot(id);
+        Seat s = try spot(id);
         s.pinned = !s.pinned; s.order = 0; s.recent = s.pinned ? 0 : utc_ms();
         if (s.pinned) {
             for (Channel@ c in Channel) {
                 if (try c.guild != null || try c.id == id) { continue; }
-                Spot o = try spot(try c.id);
+                Seat o = try spot(try c.id);
                 if (o.pinned && o.order >= s.order) { s.order = o.order + 1.0d; }
             }
         }
         try put(s);
         try save();
-        try Rows::stir();
+        try SideRows::stir();
     }
 
     // Has two chats change places.
     pub void swap(long a, long b) {
-        Spot x = try spot(a); Spot y = try spot(b);
+        Seat x = try spot(a); Seat y = try spot(b);
         double was = x.order; x.order = y.order; y.order = was;
         try put(x); try put(y);
     }
@@ -298,7 +298,7 @@ module Folders {
         at = try Bytes::put(out, at, "],\"spots\":[");
         some = false;
         for (int i = 0; i < len(spots); i++) {
-            Spot s = try spots[i];
+            Seat s = try spots[i];
             at = try Bytes::put(out, at, some ? ",{\"id\":\"" : "{\"id\":\""); some = true;
             at = try Bytes::put_number(out, at, s.id);
             at = try Bytes::put(out, at, "\"");
@@ -332,7 +332,7 @@ module Folders {
         try name_of(key);
         int n = try Config::json(key, raw);
         if (n > 0 && try parse(n)) { try ours(); } else { try theirs(); }
-        try Rows::stir();
+        try SideRows::stir();
     }
 
     Folder@ numbered(int id) { for (Folder@ f in Folder) { if (try f.id == id) { return f; } } return null; }
@@ -360,7 +360,7 @@ module Folders {
         }
         each = try Json::first(parts, try part(1, "spots"));
         while (each != 0) {
-            Spot s;
+            Seat s;
             s.id = try Json::id(parts, raw, try part(each, "id"));
             int up = try Json::number(parts, raw, try part(each, "in"));
             if (up != 0) { s.folder = try numbered(up); }
@@ -430,7 +430,7 @@ module Folders {
             while (each != 0) { Folder@ f = try called(each); if (alive(f)) { try f.open = true; } each = try Json::next(parts, each); }
             each = try Json::first(parts, try part(all, "guildPlacements"));
             while (each != 0) {
-                Spot s; s.id = try Ready::key_id(parts, raw, each);
+                Seat s; s.id = try Ready::key_id(parts, raw, each);
                 s.folder = try called(try part(each, "folderId"));
                 s.pinned = try Json::yes(parts, try part(each, "pinned"));
                 s.order = try Json::real(parts, raw, try part(each, "sortOrder"));
@@ -441,7 +441,7 @@ module Folders {
         if (try open("private-channel-layout.json")) {
             int each = try Json::first(parts, try part(try part(1, "layout"), "@me::dms"));
             while (each != 0) {
-                Spot s; s.id = try Ready::key_id(parts, raw, each);
+                Seat s; s.id = try Ready::key_id(parts, raw, each);
                 s.pinned = try Json::yes(parts, try part(each, "pinned"));
                 s.order = try Json::real(parts, raw, try part(each, "sortOrder"));
                 s.recent = (long)(try Json::real(parts, raw, try part(each, "recentAt")));
@@ -464,7 +464,7 @@ module Folders {
 }
 
 // Letters and words as far as sorting, searching and initials need them.
-module Letters {
+module Names {
     byte a_text[1024]; byte b_text[1024];
 
     // The small letter of a capital one, for the alphabets that have them side by side.

@@ -7,7 +7,7 @@ enum RowKind { ROW_NONE, ROW_SERVER, ROW_FOLDER, ROW_UP, ROW_CATEGORY, ROW_CHANN
 struct Row {
     RowKind kind;
     long id;                        // of what it shows; for somebody in a voice channel their own
-    long place;                     // the server it belongs to, or Rows::HOME
+    long place;                     // the server it belongs to, or SideRows::HOME
     Guild@ guild; Channel@ channel; Folder@ folder; Voice@ voice;
     int deep;                       // how far it is moved in
     int pings;                      // the number on its badge
@@ -21,7 +21,7 @@ struct Chosen { RowKind kind; long id; long place; }
 struct Leaf { Channel@ c; bool found; }                             // a channel to be listed
 struct Direct { Channel@ c; long key; bool pinned; double order; bool stays; }
 
-module Rows {
+module SideRows {
     pub const long HOME = 1;                    // stands for a server's id where direct messages are meant
     pub Row list[*];
     pub int at; pub Chosen chosen;              // the selected one
@@ -168,7 +168,7 @@ module Rows {
     bool before(Channel@ a, Channel@ b) {
         if (try a.sort == SORT_THREAD && try b.sort == SORT_THREAD && try a.last != try b.last) { return try a.last > try b.last; }
         if (try a.position != try b.position) { return try a.position < try b.position; }
-        return try Letters::compare(try a.name, try b.name) < 0;
+        return try Names::compare(try a.name, try b.name) < 0;
     }
 
     void leaf(Channel@ c, bool found) {
@@ -267,13 +267,13 @@ module Rows {
     }
     bool sooner(Voice@ a, Voice@ b) {                       // ourselves first, then by name
         if (try a.user == Model::me || try b.user == Model::me) { return try a.user == Model::me; }
-        return try Letters::compare(try name_text(a), try name_text(b)) < 0;
+        return try Names::compare(try name_text(a), try name_text(b)) < 0;
     }
     int name_text(Voice@ v) { User@ u = try v.user; return try u.shown != 0 ? try u.shown : try u.name; }
 
     // Direct messages: the pinned ones as they were arranged, then the others with the newest first.
     void direct(Channel@ c, bool stays) {
-        Spot s = try Folders::spot(try c.id);
+        Seat s = try Folders::spot(try c.id);
         Direct d; d.c = c; d.pinned = s.pinned; d.order = s.order; d.key = try Model::recent(c); d.stays = stays;
         long moved = s.recent == 0 ? 0L : (s.recent - 1420070400000L) << 22;
         if (moved > d.key) { d.key = moved; }
@@ -322,7 +322,7 @@ module Rows {
     // ---- searching ----
 
     bool has(int n) {
-        try Letters::small(words, n);
+        try Names::small(words, n);
         for (int i = 0; i + nseek <= n; i++) { if (try words[i] == seek[0] && try Bytes::same(words, i, seek, 0, nseek)) { return true; } }
         return false;
     }

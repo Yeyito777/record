@@ -1,5 +1,5 @@
 // The sidebar: servers and the user's folders of them, channels and direct messages.
-// What it lists is made by Rows, folders are kept by Folders; here it is drawn, and
+// What it lists is made by SideRows, folders are kept by Folders; here it is drawn, and
 // keys and the mouse do things with the selected row.
 
 enum AskKind { ASK_NONE, ASK_SEARCH, ASK_COMMAND, ASK_FOLDER, ASK_MOVE, ASK_RENAME }     // what is written in the bar at its bottom
@@ -22,7 +22,7 @@ module Side {
 
     byte words[2048]; byte more[2048];
 
-    pub void changed() { try Rows::settings(); Rows::older = false; }
+    pub void changed() { try SideRows::settings(); SideRows::older = false; }
     pub bool typing() { return ask != ASK_NONE; }
     pub bool busy() { return ask != ASK_NONE || marking || half_typed != 0; }
     pub void stop_marking() { marking = false; }
@@ -40,23 +40,23 @@ module Side {
         int listing = try offers_shown(r.h);
         tall = r.h - 2 - (ask != ASK_NONE ? 1 + listing : 0);
         if (tall < 0) { tall = 0; }
-        try Rows::fresh();
+        try SideRows::fresh();
         Pen title = try Theme::on(Theme::text, Theme::side); title.attr = Screen::BOLD;
         int n = try Bytes::put(words, 0, " ");
-        if (!Rows::tree && alive(Rows::inside)) { n = try Store::get(try Rows::inside.name, words, n, 1000); try words[n] = '/'; n++; } else { n = try Bytes::put(words, n, "Servers"); }
+        if (!SideRows::tree && alive(SideRows::inside)) { n = try Store::get(try SideRows::inside.name, words, n, 1000); try words[n] = '/'; n++; } else { n = try Bytes::put(words, n, "Servers"); }
         try Screen::short_text(r.row, r.col, words, 0, n, w, title);
         try follow();
         if (count(Guild) == 0 && count(Channel) == 0 && (Ready::busy || Live::state == LIVE_FINDING || Live::state == LIVE_JOINING)) {
             Pen p = try Theme::on(Theme::muted, Theme::side);
             try App::spinner(r.row + 2, r.col + 1, p);
             try Screen::say(r.row + 2, r.col + 3, "Loading servers…", p);
-        } else if (len(Rows::list) == 0) { try Screen::say(r.row + 2, r.col, Rows::nseek > 0 ? " No matches" : " No servers", try Theme::on(Theme::muted, Theme::side)); }
+        } else if (len(SideRows::list) == 0) { try Screen::say(r.row + 2, r.col, SideRows::nseek > 0 ? " No matches" : " No servers", try Theme::on(Theme::muted, Theme::side)); }
         else {
-            int a = marking ? try Rows::where(mark) : -1; int b = Rows::at;
+            int a = marking ? try SideRows::where(mark) : -1; int b = SideRows::at;
             if (a > b) { int swap = a; a = b; b = swap; }
-            for (int i = 0; i < tall && top + i < len(Rows::list); i++) {
-                Row o = try Rows::list[top + i];
-                bool lit = top + i == Rows::at;
+            for (int i = 0; i < tall && top + i < len(SideRows::list); i++) {
+                Row o = try SideRows::list[top + i];
+                bool lit = top + i == SideRows::at;
                 bool marked = marking && a >= 0 && top + i >= a && top + i <= b && try movable(o);
                 try row(r.row + 2 + i, r.col, w, o, lit, marked);
             }
@@ -67,19 +67,19 @@ module Side {
 
     // Keeps the selected row on screen, and a line between rows off the first one.
     void follow() {
-        View v; v.total = len(Rows::list); v.tall = tall; v.top = top; v.at = Rows::at;
+        View v; v.total = len(SideRows::list); v.tall = tall; v.top = top; v.at = SideRows::at;
         v = try Moves::follow(v);
         top = v.top;
-        if (top < v.total && try Rows::list[top].kind == ROW_LINE) { if (Rows::at > top && Rows::at <= top + tall) { top++; } else if (top > 0) { top--; } }
+        if (top < v.total && try SideRows::list[top].kind == ROW_LINE) { if (SideRows::at > top && SideRows::at <= top + tall) { top++; } else if (top > 0) { top--; } }
     }
 
     // The address of a row's picture. Returns its length, 0 if it has none.
     int picture(Row r, byte[] dst) {
         if (r.kind == ROW_SERVER) {
-            if (r.id == Rows::HOME) { return try Bytes::put(dst, 0, "asset:direct-messages.png"); }
+            if (r.id == SideRows::HOME) { return try Bytes::put(dst, 0, "asset:direct-messages.png"); }
             return try address(dst, "icons/", r.id, try r.guild.icon);
         }
-        if (r.kind != ROW_CHANNEL || r.place != Rows::HOME) { return 0; }
+        if (r.kind != ROW_CHANNEL || r.place != SideRows::HOME) { return 0; }
         if (try r.channel.sort != SORT_DM) { return try address(dst, "channel-icons/", r.id, try r.channel.icon); }
         User@ u = try r.channel.npeople > 0 ? try Model::person(try r.channel.people[0]) : null;
         return alive(u) ? try address(dst, "avatars/", try u.id, try u.avatar) : 0;
@@ -99,8 +99,8 @@ module Side {
         for (int d = 1; d <= tall; d++) {
             for (int s = 0; s < 2; s++) {
                 int i = s == 0 ? top + tall - 1 + d : top - d;
-                if (i < 0 || i >= len(Rows::list)) { continue; }
-                byte url[256]; int n = try picture(try Rows::list[i], url);
+                if (i < 0 || i >= len(SideRows::list)) { continue; }
+                byte url[256]; int n = try picture(try SideRows::list[i], url);
                 if (n > 0) { try Pictures::far(try Pictures::of(url, 0, n), d); }
             }
         }
@@ -108,7 +108,7 @@ module Side {
 
     // A row's name in `words`. Returns its length.
     int label(Row r) {
-        if (r.kind == ROW_SERVER) { return r.id == Rows::HOME ? try Bytes::put(words, 0, "Direct Messages") : try Store::get(try r.guild.name, words, 0, 1000); }
+        if (r.kind == ROW_SERVER) { return r.id == SideRows::HOME ? try Bytes::put(words, 0, "Direct Messages") : try Store::get(try r.guild.name, words, 0, 1000); }
         if (r.kind == ROW_UP) { return try Bytes::put(words, 0, ".."); }
         if (r.kind == ROW_OLDER) { return try Bytes::put(words, try Bytes::put_number(words, 0, r.older), " older"); }
         if (r.kind == ROW_FOLDER) {
@@ -120,7 +120,7 @@ module Side {
         int at = r.kind == ROW_CHANNEL && try r.channel.hidden ? try Bytes::put(words, 0, "🔒 ") : 0;
         int start = at;
         at = try Model::channel_name(r.channel, words, at, 1000);
-        if (at == start) { at = try Bytes::put(words, at, r.place == Rows::HOME ? "Unknown DM" : "unnamed"); }
+        if (at == start) { at = try Bytes::put(words, at, r.place == SideRows::HOME ? "Unknown DM" : "unnamed"); }
         return at;
     }
     int person(Row r, int at) {
@@ -134,23 +134,23 @@ module Side {
     void row(int y, int x, int w, Row r, bool lit, bool marked) {
         Hit h; h.kind = HIT_SIDE; h.what = (int)r.kind; h.id = r.id; h.n = y - 2 + top; h.hand = r.kind != ROW_LINE && r.kind != ROW_LOADING;
         int end = x + w;
-        int col = x + (Rows::arrows ? 0 : 1) + 2 * r.deep;
+        int col = x + (SideRows::arrows ? 0 : 1) + 2 * r.deep;
         Pen p = try Theme::on(Theme::muted, Theme::side);
         p.tag = try Hits::tag(h);
         try Screen::block(y, x, 1, w, p);
         if (r.kind == ROW_LINE) { try Screen::repeat(y, col, 0x2500, end - 1 - col, p); return; }
         if (r.kind == ROW_LOADING) { p.attr = Screen::DIM; try App::spinner(y, col, p); try Screen::say(y, col + 2, "Loading…", p); return; }
-        bool bold = r.kind == ROW_CHANNEL ? r.channel == App::chat : r.kind == ROW_SERVER && r.id == Rows::current;
+        bool bold = r.kind == ROW_CHANNEL ? r.channel == App::chat : r.kind == ROW_SERVER && r.id == SideRows::current;
         if (lit || bold || r.pings > 0) { p.fg = Theme::text; }
         if (r.kind == ROW_VOICE) { Member@ m = try Model::member(r.guild, try r.voice.user); if (m != null && alive(try m.paint)) { p.fg = try m.paint.color; } }
         if (lit || marked) { p.bg = Theme::side_selected; try Screen::block(y, x, 1, w, p); }
-        if (Rows::arrows) {
+        if (SideRows::arrows) {
             if (r.kind == ROW_SERVER || r.kind == ROW_FOLDER || r.kind == ROW_UP) { try Screen::say(y, x, lit ? "▸ " : marked ? "│ " : "  ", p); col += 2; }
             if (r.kind == ROW_SERVER || r.kind == ROW_CATEGORY || r.kind == ROW_OLDER) { try Screen::say(y, col, r.open ? "▾" : "▸", p); col += 2; }
         }
-        bool icon = r.kind == ROW_SERVER || (r.kind == ROW_CHANNEL && r.place == Rows::HOME);
+        bool icon = r.kind == ROW_SERVER || (r.kind == ROW_CHANNEL && r.place == SideRows::HOME);
         if (r.kind == ROW_VOICE) { col = try Screen::say(y, col, "• ", p); }
-        else if (icon && r.kind == ROW_CHANNEL) { if (Rows::arrows) { col += 2; } }
+        else if (icon && r.kind == ROW_CHANNEL) { if (SideRows::arrows) { col += 2; } }
         else if (r.kind == ROW_CHANNEL) {
             ChannelSort s = try r.channel.sort;
             col = try Screen::say(y, col, s == SORT_VOICE ? (try r.channel.kind == 13 ? "🎙 " : "🔊 ") : s == SORT_THREAD ? "↳ " : s == SORT_FORUM ? "▤ " : "# ", p);
@@ -159,7 +159,7 @@ module Side {
         if (icon) {
             byte url[256]; int m = try picture(r, url);
             Picture@ q = m > 0 ? try Pictures::of(url, 0, m) : null;
-            m = r.id == Rows::HOME ? try Bytes::put(url, 0, "DM") : try Letters::initials(words, n, url);
+            m = r.id == SideRows::HOME ? try Bytes::put(url, 0, "DM") : try Names::initials(words, n, url);
             Pen tile = p; tile.bg = Theme::line; tile.fg = r.muted ? Theme::muted : lit || bold ? Theme::text : Theme::command;
             try Screen::block(y, col, 1, 2, tile);
             try Screen::text(y, col, url, 0, m, tile);
@@ -260,7 +260,7 @@ module Side {
         if (b - a > 1 && try Entry::text[b - 1] == '/') { b--; }
         nwanted = b - a;
         try Bytes::move(wanted, 0, Entry::text, a, nwanted);
-        try Letters::small(wanted, nwanted);
+        try Names::small(wanted, nwanted);
         offer_root = nwanted == 0 || (nwanted == 1 && wanted[0] == '/');
         special = offer_root ? 1 : 0;
         if (try inside() != null && (nwanted == 0 || (wanted[0] == '.' && (nwanted == 1 || (nwanted == 2 && wanted[1] == '.'))))) { special++; }
@@ -284,7 +284,7 @@ module Side {
     bool named_so(Folder@ f) {
         if (nwanted == 0) { return true; }
         int n = try Folders::path(f, words, 0, 1000);
-        try Letters::small(words, n);
+        try Names::small(words, n);
         for (int i = 0; i + nwanted <= n; i++) { if ((i == 0 || try words[i - 1] == '/') && try Bytes::same(words, i, wanted, 0, nwanted)) { return true; } }
         return false;
     }
@@ -292,17 +292,17 @@ module Side {
         int x = try below(a); int y = try below(b);
         if (x != y) { return x != 0 && (y == 0 || x < y); }
         int n = try Folders::path(a, words, 0, 1000); int m = try Folders::path(b, more, 0, 1000);
-        try Letters::small(words, n); try Letters::small(more, m);
+        try Names::small(words, n); try Names::small(more, m);
         for (int i = 0; i < n && i < m; i++) { if (try words[i] != try more[i]) { return try words[i] < try more[i]; } }
         return n < m;
     }
 
     // The folder that was written: by its path, or by its name, first one in the folder we are in.
     Folder@ meant() {
-        for (Folder@ f in Folder) { int n = try Folders::path(f, words, 0, 1000); try Letters::small(words, n); if (n == nwanted && try Bytes::same(words, 0, wanted, 0, n)) { return f; } }
+        for (Folder@ f in Folder) { int n = try Folders::path(f, words, 0, 1000); try Names::small(words, n); if (n == nwanted && try Bytes::same(words, 0, wanted, 0, n)) { return f; } }
         Folder@ here = try inside(); Folder@ any = null;
         for (Folder@ f in Folder) {
-            int n = try Store::get(try f.name, words, 0, 1000); try Letters::small(words, n);
+            int n = try Store::get(try f.name, words, 0, 1000); try Names::small(words, n);
             if (n != nwanted || !(try Bytes::same(words, 0, wanted, 0, n))) { continue; }
             if (try f.up == here) { return f; }
             any = f;
@@ -312,14 +312,14 @@ module Side {
 
     // ---- moving about ----
 
-    View view() { try Rows::fresh(); View v; v.total = len(Rows::list); v.tall = tall; v.top = top; v.at = Rows::at; return v; }
-    void take(View v) { top = v.top; int i = try Rows::near(v.at); if (i >= 0) { try Rows::pick(i); } }
+    View view() { try SideRows::fresh(); View v; v.total = len(SideRows::list); v.tall = tall; v.top = top; v.at = SideRows::at; return v; }
+    void take(View v) { top = v.top; int i = try SideRows::near(v.at); if (i >= 0) { try SideRows::pick(i); } }
 
     void step(int by) {
-        try Rows::fresh();
-        int i = Rows::at + by;
-        while (i >= 0 && i < len(Rows::list) && !(try Rows::stop(i))) { i += by; }
-        if (try Rows::stop(i)) { try Rows::pick(i); }
+        try SideRows::fresh();
+        int i = SideRows::at + by;
+        while (i >= 0 && i < len(SideRows::list) && !(try SideRows::stop(i))) { i += by; }
+        if (try SideRows::stop(i)) { try SideRows::pick(i); }
     }
 
     pub void scroll(int how, int by) {
@@ -328,47 +328,47 @@ module Side {
         try take(try Moves::scroll(try view(), how, by));
     }
     void ends(bool last) {
-        try Rows::fresh();
-        int i = last ? len(Rows::list) - 1 : 0;
-        i = try Rows::near(i);
-        if (i >= 0) { try Rows::pick(i); }
-        top = last ? len(Rows::list) : 0;
+        try SideRows::fresh();
+        int i = last ? len(SideRows::list) - 1 : 0;
+        i = try SideRows::near(i);
+        if (i >= 0) { try SideRows::pick(i); }
+        top = last ? len(SideRows::list) : 0;
     }
 
     // The next row of a kind; for chats and rows with something new it goes around.
     void jump(RowKind kind, int by) {
-        try Rows::fresh();
-        for (int i = Rows::at + by; i >= 0 && i < len(Rows::list); i += by) { if (try Rows::list[i].kind == kind) { try Rows::pick(i); return; } }
+        try SideRows::fresh();
+        for (int i = SideRows::at + by; i >= 0 && i < len(SideRows::list); i += by) { if (try SideRows::list[i].kind == kind) { try SideRows::pick(i); return; } }
     }
     void jump_chat(int by) {
-        try Rows::fresh();
-        int n = len(Rows::list); int i = Rows::at;
-        for (int k = 0; k < n; k++) { i = (i + by + n) % n catch 0; Row r = try Rows::list[i]; if (r.kind == ROW_CHANNEL && r.place == Rows::HOME) { try Rows::pick(i); return; } }
+        try SideRows::fresh();
+        int n = len(SideRows::list); int i = SideRows::at;
+        for (int k = 0; k < n; k++) { i = (i + by + n) % n catch 0; Row r = try SideRows::list[i]; if (r.kind == ROW_CHANNEL && r.place == SideRows::HOME) { try SideRows::pick(i); return; } }
     }
     pub void notice(int by) {
         touched++;
-        try Rows::fresh();
-        int n = len(Rows::list); int i = Rows::at;
+        try SideRows::fresh();
+        int n = len(SideRows::list); int i = SideRows::at;
         for (int k = 0; k < n; k++) {
             i = (i + by + n) % n catch 0;
-            Row r = try Rows::list[i];
-            if (r.pings > 0 && (r.kind == ROW_SERVER || r.kind == ROW_CHANNEL || r.kind == ROW_OLDER)) { try Rows::pick(i); return; }
+            Row r = try SideRows::list[i];
+            if (r.pings > 0 && (r.kind == ROW_SERVER || r.kind == ROW_CHANNEL || r.kind == ROW_OLDER)) { try SideRows::pick(i); return; }
         }
     }
 
     // Opens the next chat with something new, the longest waiting first: one in the server we are in, if there is one.
     pub void unread(int by) {
         if (marking) { return; }
-        try Rows::fresh();
-        long place = App::focus == FOCUS_SIDE ? try Rows::here().place : 0;
-        if (place == 0) { place = alive(App::chat) ? try Rows::place_of(App::chat) : Rows::current; }
-        long now = alive(App::chat) && try Rows::news(App::chat) > 0 ? try App::chat.last : 0;
+        try SideRows::fresh();
+        long place = App::focus == FOCUS_SIDE ? try SideRows::here().place : 0;
+        if (place == 0) { place = alive(App::chat) ? try SideRows::place_of(App::chat) : SideRows::current; }
+        long now = alive(App::chat) && try SideRows::news(App::chat) > 0 ? try App::chat.last : 0;
         Channel@ best = null; long best_at = 0; int best_worth = 0;
         for (Channel@ c in Channel) {
-            if (c == App::chat || try Rows::news(c) == 0 || (try c.guild != null && try c.guild.muted)) { continue; }
+            if (c == App::chat || try SideRows::news(c) == 0 || (try c.guild != null && try c.guild.muted)) { continue; }
             long last = try c.last;
             bool ahead = now == 0 || (by > 0 ? last > now : last < now);
-            int worth = (try Rows::place_of(c) == place ? 2 : 0) + (ahead ? 1 : 0);
+            int worth = (try SideRows::place_of(c) == place ? 2 : 0) + (ahead ? 1 : 0);
             if (best == null || worth > best_worth || (worth == best_worth && (by > 0 ? last < best_at : last > best_at))) { best = c; best_at = last; best_worth = worth; }
         }
         if (best == null) { return; }
@@ -378,31 +378,31 @@ module Side {
 
     // Has a channel listed and selected.
     pub void reveal(Channel@ c) {
-        long place = try Rows::place_of(c);
+        long place = try SideRows::place_of(c);
         Channel@ up = try c.sort == SORT_THREAD ? try Model::channel(try c.parent) : c;
-        if (alive(up) && try up.parent != 0) { try Rows::close(try up.parent, false); }
-        Folder@ f = place == Rows::HOME ? null : try Folders::spot(place).folder;
-        if (Rows::tree) { try Folders::reveal(f); } else { Rows::inside = f; }
-        Rows::server = place; Rows::current = place;
-        try Rows::seek_out(ROW_CHANNEL, try c.id, place);
+        if (alive(up) && try up.parent != 0) { try SideRows::close(try up.parent, false); }
+        Folder@ f = place == SideRows::HOME ? null : try Folders::spot(place).folder;
+        if (SideRows::tree) { try Folders::reveal(f); } else { SideRows::inside = f; }
+        SideRows::server = place; SideRows::current = place;
+        try SideRows::seek_out(ROW_CHANNEL, try c.id, place);
     }
 
     // ---- folders ----
 
     // The folder that what we make goes into, and that things are moved out of.
-    Folder@ inside() { return Rows::tree ? try Rows::holder(try Rows::here()) : alive(Rows::inside) ? Rows::inside : null; }
+    Folder@ inside() { return SideRows::tree ? try SideRows::holder(try SideRows::here()) : alive(SideRows::inside) ? SideRows::inside : null; }
 
-    bool movable(Row r) { return r.kind == ROW_FOLDER || (r.kind == ROW_SERVER && r.id != Rows::HOME); }
+    bool movable(Row r) { return r.kind == ROW_FOLDER || (r.kind == ROW_SERVER && r.id != SideRows::HOME); }
 
     // Has Folders hold the selected servers and folders. One in a folder that is selected too goes with that.
     void hold() {
         try Folders::hold_none();
-        try Rows::fresh();
-        int a = marking ? try Rows::where(mark) : Rows::at; int b = Rows::at;
+        try SideRows::fresh();
+        int a = marking ? try SideRows::where(mark) : SideRows::at; int b = SideRows::at;
         if (a < 0) { a = b; }
         if (a > b) { int swap = a; a = b; b = swap; }
-        for (int i = a; i <= b && i < len(Rows::list); i++) {
-            Row r = try Rows::list[i];
+        for (int i = a; i <= b && i < len(SideRows::list); i++) {
+            Row r = try SideRows::list[i];
             if (!(try movable(r))) { continue; }
             Item t = try Folders::item(r.kind, r.id);
             bool along = false;
@@ -413,7 +413,7 @@ module Side {
     bool holds(Row r) { for (int k = 0; k < (try Folders::holding()); k++) { Item o = try Folders::holds(k); if (o.kind == r.kind && o.id == r.id) { return true; } } return false; }
     bool goes(Row r) {              // with what is held
         if (try holds(r)) { return true; }
-        Folder@ f = try Rows::holder(r);
+        Folder@ f = try SideRows::holder(r);
         for (int k = 0; k < (try Folders::holding()); k++) { Item o = try Folders::holds(k); if (o.kind == ROW_FOLDER && try Folders::within(f, o.folder)) { return true; } }
         return false;
     }
@@ -422,54 +422,54 @@ module Side {
     // What is held will leave the list: selects the row that takes its place, which is the next one of its part
     // of the list, or else the one before, as after dd in vim.
     void step_aside() {
-        try Rows::fresh();
+        try SideRows::fresh();
         int first = -1;
-        for (int i = 0; i < len(Rows::list); i++) { if (try holds(try Rows::list[i])) { first = i; break; } }
+        for (int i = 0; i < len(SideRows::list); i++) { if (try holds(try SideRows::list[i])) { first = i; break; } }
         if (first < 0) { return; }
-        Row gone = try Rows::list[first];
-        Folder@ of = try Rows::holder(gone); bool pin = try pinned(gone);
+        Row gone = try SideRows::list[first];
+        Folder@ of = try SideRows::holder(gone); bool pin = try pinned(gone);
         int near = -1;
         for (int pass = 0; pass < 4 && near < 0; pass++) {      // below in its part, above in its part, above, below
             bool under = pass == 0 || pass == 3;
-            for (int i = under ? first + 1 : first - 1; i >= 0 && i < len(Rows::list) && near < 0; i += under ? 1 : -1) {
-                Row r = try Rows::list[i];
+            for (int i = under ? first + 1 : first - 1; i >= 0 && i < len(SideRows::list) && near < 0; i += under ? 1 : -1) {
+                Row r = try SideRows::list[i];
                 if ((r.kind != ROW_SERVER && r.kind != ROW_FOLDER) || (under && try goes(r))) { continue; }
-                if (pass > 1 || (try Rows::holder(r) == of && try pinned(r) == pin && r.id != Rows::HOME)) { near = i; }
+                if (pass > 1 || (try SideRows::holder(r) == of && try pinned(r) == pin && r.id != SideRows::HOME)) { near = i; }
             }
         }
-        if (near >= 0) { try Rows::pick(near); }
+        if (near >= 0) { try SideRows::pick(near); }
     }
 
-    void opened(Folder@ f, bool yes) { try f.open = yes; try Folders::save(); try Rows::stir(); }
+    void opened(Folder@ f, bool yes) { try f.open = yes; try Folders::save(); try SideRows::stir(); }
 
     // A folder found by a search is shown where it is.
     bool found(Folder@ f) {
-        if (Rows::nseek == 0) { return false; }
-        Rows::nseek = 0;
+        if (SideRows::nseek == 0) { return false; }
+        SideRows::nseek = 0;
         try Folders::reveal(f);
         try opened(f, true);
-        try Rows::seek_out(ROW_FOLDER, try f.id, 0);
+        try SideRows::seek_out(ROW_FOLDER, try f.id, 0);
         return true;
     }
 
     // l: opens a folder, or goes to the first thing in it.
     void into(Folder@ f) {
         marking = false;
-        if (!Rows::tree) { Rows::inside = f; Rows::server = 0; top = 0; Rows::chosen.kind = ROW_NONE; Rows::at = 0; try Rows::stir(); return; }
+        if (!SideRows::tree) { SideRows::inside = f; SideRows::server = 0; top = 0; SideRows::chosen.kind = ROW_NONE; SideRows::at = 0; try SideRows::stir(); return; }
         if (try found(f)) { return; }
         if (!(try f.open)) { try opened(f, true); return; }
-        if (Rows::at + 1 < len(Rows::list) && try Rows::list[Rows::at + 1].deep > try Rows::list[Rows::at].deep) { try step(1); }
+        if (SideRows::at + 1 < len(SideRows::list) && try SideRows::list[SideRows::at + 1].deep > try SideRows::list[SideRows::at].deep) { try step(1); }
     }
 
     // h: closes the folder that is selected or that the selected row is in.
     void out() {
-        Row r = try Rows::here();
-        Folder@ f = Rows::tree ? (r.kind == ROW_FOLDER && r.open ? r.folder : try Rows::holder(r)) : Rows::inside;
+        Row r = try SideRows::here();
+        Folder@ f = SideRows::tree ? (r.kind == ROW_FOLDER && r.open ? r.folder : try SideRows::holder(r)) : SideRows::inside;
         if (!alive(f)) { return; }
         marking = false;
-        if (Rows::tree) { try opened(f, false); }
-        else { Rows::inside = try f.up; Rows::server = 0; top = 0; }
-        try Rows::seek_out(ROW_FOLDER, try f.id, 0);
+        if (SideRows::tree) { try opened(f, false); }
+        else { SideRows::inside = try f.up; SideRows::server = 0; top = 0; }
+        try SideRows::seek_out(ROW_FOLDER, try f.id, 0);
     }
 
     void moved_out() {                                          // <
@@ -481,7 +481,7 @@ module Side {
     }
 
     void unwrap() {
-        Row r = try Rows::here();
+        Row r = try SideRows::here();
         if (r.kind != ROW_FOLDER) { return; }
         marking = false;
         try Folders::hold_none();
@@ -490,23 +490,23 @@ module Side {
         Item first;
         for (int i = 0; i < len(Folders::items); i++) { Item t = try Folders::items[i]; if (t.up == r.folder) { first = t; break; } }
         try Folders::unwrap(r.folder);
-        if (first.kind != ROW_NONE) { try Rows::seek_out(first.kind, first.id, first.kind == ROW_SERVER ? first.id : 0); }
+        if (first.kind != ROW_NONE) { try SideRows::seek_out(first.kind, first.id, first.kind == ROW_SERVER ? first.id : 0); }
     }
 
     // e and E: moves servers and folders among those beside them, and pinned chats among the pinned ones.
     void arrange(int by) {
-        Row r = try Rows::here();
-        if (r.kind == ROW_CHANNEL && r.place == Rows::HOME) {
-            Spot s = try Folders::spot(r.id);
+        Row r = try SideRows::here();
+        if (r.kind == ROW_CHANNEL && r.place == SideRows::HOME) {
+            Seat s = try Folders::spot(r.id);
             if (!s.pinned) { try App::tell("Unpinned chats follow recent activity; pin one with p to arrange it.", TONE_MUTED); return; }
-            for (int i = Rows::at + (by > 0 ? 1 : -1); i >= 0 && i < len(Rows::list); i += by > 0 ? 1 : -1) {
-                Row o = try Rows::list[i];
+            for (int i = SideRows::at + (by > 0 ? 1 : -1); i >= 0 && i < len(SideRows::list); i += by > 0 ? 1 : -1) {
+                Row o = try SideRows::list[i];
                 if (o.kind != ROW_CHANNEL && o.kind != ROW_VOICE) { break; }
                 if (o.kind == ROW_VOICE) { continue; }
                 try Folders::swap(r.id, o.id);
                 if (by != 0) { break; }
             }
-            try Folders::save(); try Rows::stir();
+            try Folders::save(); try SideRows::stir();
             return;
         }
         try hold();
@@ -518,38 +518,38 @@ module Side {
     void begin(AskKind kind) { ask = kind; try Entry::clear(); offer = -1; }
 
     void begin_search(AskKind kind, int by) {
-        try Rows::fresh();
-        from = Rows::chosen; from_at = Rows::at; from_top = top;
+        try SideRows::fresh();
+        from = SideRows::chosen; from_at = SideRows::at; from_top = top;
         if (by != 0) { way = by; }
         try begin(kind);
     }
 
     // Lists what has this in its name, or everything.
     void look(const byte[] text, int n) {
-        n = n > len(Rows::seek) ? len(Rows::seek) : n;
-        fill(Rows::seek, 0);
-        try Bytes::move(Rows::seek, 0, text, 0, n);
-        try Letters::small(Rows::seek, n);
-        Rows::nseek = n;
-        try Rows::stir();
+        n = n > len(SideRows::seek) ? len(SideRows::seek) : n;
+        fill(SideRows::seek, 0);
+        try Bytes::move(SideRows::seek, 0, text, 0, n);
+        try Names::small(SideRows::seek, n);
+        SideRows::nseek = n;
+        try SideRows::stir();
     }
 
     // Selects the next thing that was looked for after row i, going around.
     bool match(int i, int by) {
-        Rows::chosen.kind = ROW_NONE;
-        try Rows::stir(); try Rows::fresh();
+        SideRows::chosen.kind = ROW_NONE;
+        try SideRows::stir(); try SideRows::fresh();
         int best = -1; int far = -1;
-        for (int k = 0; k < len(Rows::list); k++) {
-            if (!(try Rows::list[k].found)) { continue; }
+        for (int k = 0; k < len(SideRows::list); k++) {
+            if (!(try SideRows::list[k].found)) { continue; }
             if (by > 0 ? k > i && best < 0 : k < i) { best = k; }
             if (by < 0 || far < 0) { far = k; }
         }
         if (best < 0) { best = far; }
-        if (best >= 0) { try Rows::pick(best); }
+        if (best >= 0) { try SideRows::pick(best); }
         return best >= 0;
     }
 
-    void back_to_start() { top = from_top; Rows::chosen = from; Rows::at = from_at; try Rows::stir(); try Rows::fresh(); }
+    void back_to_start() { top = from_top; SideRows::chosen = from; SideRows::at = from_at; try SideRows::stir(); try SideRows::fresh(); }
 
     void cancel_search() { ask = ASK_NONE; try look(query, keep_found ? nquery : 0); try back_to_start(); }
     bool keep_found;                                            // the last search still says what is listed
@@ -575,18 +575,18 @@ module Side {
 
     void no_highlight() {                                       // lists everything again, the server we are in open
         keep_found = false;
-        Rows::nseek = 0;
-        long g = Rows::current;
+        SideRows::nseek = 0;
+        long g = SideRows::current;
         top = 0; marking = false;
-        Folder@ f = g == 0 || g == Rows::HOME ? null : try Folders::spot(g).folder;
-        if (Rows::tree) { try Folders::reveal(f); } else { Rows::inside = f; }
-        Rows::server = g;
-        if (g == 0) { Rows::at = 0; Rows::chosen.kind = ROW_NONE; try Rows::stir(); } else { try Rows::seek_out(ROW_SERVER, g, g); }
+        Folder@ f = g == 0 || g == SideRows::HOME ? null : try Folders::spot(g).folder;
+        if (SideRows::tree) { try Folders::reveal(f); } else { SideRows::inside = f; }
+        SideRows::server = g;
+        if (g == 0) { SideRows::at = 0; SideRows::chosen.kind = ROW_NONE; try SideRows::stir(); } else { try SideRows::seek_out(ROW_SERVER, g, g); }
     }
 
     void again(int by) {                                        // n and N
         if (nquery == 0) { return; }
-        int i = Rows::at;
+        int i = SideRows::at;
         keep_found = true;
         try look(query, nquery);
         try match(i, by);
@@ -619,7 +619,7 @@ module Side {
         try Bytes::move(more, 0, Entry::text, a, b - a);
         if (was == ASK_FOLDER) {
             Folder@ f = try Folders::make(more, b - a, try inside());
-            try Rows::seek_out(ROW_FOLDER, try f.id, 0);
+            try SideRows::seek_out(ROW_FOLDER, try f.id, 0);
         } else if (alive(renamed)) { try Folders::rename(renamed, more, b - a); }
     }
 
@@ -630,7 +630,7 @@ module Side {
         if (nwanted == 2 && wanted[0] == '.' && wanted[1] == '.') { before = here; to = here == null ? null : try here.up; }
         else if (nwanted == 0 || (nwanted == 1 && wanted[0] == '/')) { before = here; while (before != null && alive(try before.up)) { before = try before.up; } }
         else { to = try meant(); if (to == null) { return; } }
-        if (to != here && !(Rows::tree && try Folders::shown(to))) { try step_aside(); }
+        if (to != here && !(SideRows::tree && try Folders::shown(to))) { try step_aside(); }
         if (try Folders::move(to, before == null ? ROW_NONE : ROW_FOLDER, before == null ? 0 : try before.id)) { try Folders::settle(); }
     }
 
@@ -640,19 +640,19 @@ module Side {
 
     // Enter and a click.
     void act() {
-        Row r = try Rows::here();
+        Row r = try SideRows::here();
         switch (r.kind) {
             case ROW_UP: try out();
             case ROW_FOLDER:
-                if (!Rows::tree) { try into(r.folder); return; }
+                if (!SideRows::tree) { try into(r.folder); return; }
                 marking = false;
                 if (!(try found(r.folder))) { try opened(r.folder, !(try r.folder.open)); }
-            case ROW_OLDER: Rows::older = !Rows::older; try Rows::stir();
+            case ROW_OLDER: SideRows::older = !SideRows::older; try SideRows::stir();
             case ROW_SERVER:
-                Rows::current = r.id;
-                if (Rows::server == r.id) { Rows::server = 0; Rows::older = Rows::older && r.id != Rows::HOME; } else { Rows::server = r.id; }
-                try Rows::stir();
-            case ROW_CATEGORY: try Rows::close(r.id, !(try Rows::closed(r.id))); try Rows::stir();
+                SideRows::current = r.id;
+                if (SideRows::server == r.id) { SideRows::server = 0; SideRows::older = SideRows::older && r.id != SideRows::HOME; } else { SideRows::server = r.id; }
+                try SideRows::stir();
+            case ROW_CATEGORY: try SideRows::close(r.id, !(try SideRows::closed(r.id))); try SideRows::stir();
             case ROW_CHANNEL:
                 if (try r.channel.sort == SORT_VOICE) { try App::tell("Voice channels cannot be joined here yet.", TONE_WARNING); }
                 else if (try r.channel.sort != SORT_FORUM) { try open(r.channel); }         // a forum holds threads, which are listed below it
@@ -674,7 +674,7 @@ module Side {
         if (plain != 0) { return; }
         switch (e.key) {
             case Keys::ENTER:
-                Row r = try Rows::here();
+                Row r = try SideRows::here();
                 if ((e.mods & Keys::SHIFT) == 0) { try act(); } else if (r.kind == ROW_CHANNEL && try r.channel.sort != SORT_FORUM) { try open(r.channel); }
                 return;
             case Keys::BACKSPACE: try out(); return;
@@ -691,27 +691,27 @@ module Side {
             case 'L': try take(try Moves::edge(try view(), 1));
             case '{': try jump(ROW_SERVER, -1);
             case '}': try jump(ROW_SERVER, 1);
-            case '[': if (Rows::server == Rows::HOME) { try jump_chat(-1); } else { try jump(ROW_CATEGORY, -1); }
-            case ']': if (Rows::server == Rows::HOME) { try jump_chat(1); } else { try jump(ROW_CATEGORY, 1); }
-            case 'o': Row r = try Rows::here(); if (r.kind == ROW_CHANNEL && try r.channel.sort != SORT_FORUM) { try open(r.channel); }
+            case '[': if (SideRows::server == SideRows::HOME) { try jump_chat(-1); } else { try jump(ROW_CATEGORY, -1); }
+            case ']': if (SideRows::server == SideRows::HOME) { try jump_chat(1); } else { try jump(ROW_CATEGORY, 1); }
+            case 'o': Row r = try SideRows::here(); if (r.kind == ROW_CHANNEL && try r.channel.sort != SORT_FORUM) { try open(r.channel); }
             case 'h': try out();
-            case 'l': Row r = try Rows::here(); if (r.kind == ROW_FOLDER) { try into(r.folder); } else if (r.kind == ROW_UP) { try out(); }
+            case 'l': Row r = try SideRows::here(); if (r.kind == ROW_FOLDER) { try into(r.folder); } else if (r.kind == ROW_UP) { try out(); }
             case '/': try begin_search(ASK_SEARCH, 1);
             case '?': try begin_search(ASK_SEARCH, -1);
             case ':': try begin_search(ASK_COMMAND, 0);
             case 'n': try again(way);
             case 'N': try again(-way);
-            case 'v', 'V': Row r = try Rows::here(); if (try movable(r)) { marking = !marking; mark = Rows::chosen; }
+            case 'v', 'V': Row r = try SideRows::here(); if (try movable(r)) { marking = !marking; mark = SideRows::chosen; }
             case 'f': if (marking) { try hold(); } else { try Folders::hold_none(); } try begin(ASK_FOLDER);
             case 'F': try hold(); if ((try Folders::holding()) > 0) { try begin(ASK_MOVE); try find_offers(); }
-            case 'r': Row r = try Rows::here(); if (r.kind == ROW_FOLDER) { renamed = r.folder; try begin(ASK_RENAME); }
+            case 'r': Row r = try SideRows::here(); if (r.kind == ROW_FOLDER) { renamed = r.folder; try begin(ASK_RENAME); }
             case 'x': try unwrap();
             case '<': try moved_out();
             case 'e': try arrange(-1);
             case 'E': try arrange(1);
-            case 'p': Row r = try Rows::here(); if (r.kind == ROW_CHANNEL && r.place == Rows::HOME) { try Folders::pin(r.id); }
-            case 'm': try Actions::mute(try Rows::here());
-            case ';': marking = false; try Actions::open_for(try Rows::here());
+            case 'p': Row r = try SideRows::here(); if (r.kind == ROW_CHANNEL && r.place == SideRows::HOME) { try Folders::pin(r.id); }
+            case 'm': try Actions::mute(try SideRows::here());
+            case ';': marking = false; try Actions::open_for(try SideRows::here());
             case 'i': try Prompt::focus(false);
             case 'a': try Prompt::focus(true);
         }
@@ -720,17 +720,17 @@ module Side {
     pub void mouse(Input e, Hit h) {
         touched++;
         if (App::focus != FOCUS_SIDE) { try Shortcuts::to(FOCUS_SIDE); }
-        try Rows::fresh();
+        try SideRows::fresh();
         if (e.act == MOUSE_WHEEL && (e.button == 1 || e.button == -1)) {
-            int most = len(Rows::list) - tall;
+            int most = len(SideRows::list) - tall;
             top += e.button;
             if (top > most) { top = most; }
             if (top < 0) { top = 0; }
         }
         int i = top + e.row - 2;
-        if (e.row < 2 || e.row >= 2 + tall || !(try Rows::stop(i))) { try App::redraw(); return; }
+        if (e.row < 2 || e.row >= 2 + tall || !(try SideRows::stop(i))) { try App::redraw(); return; }
         if (e.act == MOUSE_RELEASE) { return; }
-        if (i != Rows::at || e.act == MOUSE_WHEEL) { try Rows::pick(i); try App::redraw(); }
+        if (i != SideRows::at || e.act == MOUSE_WHEEL) { try SideRows::pick(i); try App::redraw(); }
         if (e.act == MOUSE_PRESS && e.button == 0) { try act(); try App::redraw(); }
     }
 }

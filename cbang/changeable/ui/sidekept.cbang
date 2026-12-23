@@ -6,7 +6,7 @@ module SideKept : Works(40) {
     int last; int due_at; bool dirty;
 
     void begin() {
-        try Rows::settings();
+        try SideRows::settings();
         if (try read()) { App::side_open = !(try Json::there(parts, try part("side"))) || try Json::yes(parts, try part("side")); }
     }
 
@@ -24,10 +24,10 @@ module SideKept : Works(40) {
     // Something that differs when any of it does.
     int mark() {
         long h = 7;
-        h = h * 31 + (alive(App::chat) ? try App::chat.id : 0L); h = h * 31 + Rows::server; h = h * 31 + Rows::current;
-        h = h * 31 + Rows::chosen.id; h = h * 31 + (long)(int)Rows::chosen.kind; h = h * 31 + Rows::chosen.place;
-        h = h * 31 + Side::top; h = h * 31 + (App::side_open ? 1 : 0); h = h * 31 + (alive(Rows::inside) ? try Rows::inside.id : 0);
-        for (int i = 0; i < len(Rows::shut); i++) { h = h * 31 + try Rows::shut[i]; }
+        h = h * 31 + (alive(App::chat) ? try App::chat.id : 0L); h = h * 31 + SideRows::server; h = h * 31 + SideRows::current;
+        h = h * 31 + SideRows::chosen.id; h = h * 31 + (long)(int)SideRows::chosen.kind; h = h * 31 + SideRows::chosen.place;
+        h = h * 31 + Side::top; h = h * 31 + (App::side_open ? 1 : 0); h = h * 31 + (alive(SideRows::inside) ? try SideRows::inside.id : 0);
+        for (int i = 0; i < len(SideRows::shut); i++) { h = h * 31 + try SideRows::shut[i]; }
         return (int)(h ^ (h >> 32));
     }
 
@@ -55,17 +55,17 @@ module SideKept : Works(40) {
         int at = try Bytes::put(text, 0, App::side_open ? "{\"side\":true" : "{\"side\":false");
         at = try number(at, "account", try Model::me.id);
         at = try number(at, "chat", alive(App::chat) ? try App::chat.id : 0L);
-        at = try number(at, "server", Rows::server);
-        at = try number(at, "current", Rows::current);
-        at = try number(at, "inside", alive(Rows::inside) ? (long)(try Rows::inside.id) : 0L);
-        at = try number(at, "kind", (long)(int)Rows::chosen.kind);
-        at = try number(at, "id", Rows::chosen.id);
-        at = try number(at, "place", Rows::chosen.place);
+        at = try number(at, "server", SideRows::server);
+        at = try number(at, "current", SideRows::current);
+        at = try number(at, "inside", alive(SideRows::inside) ? (long)(try SideRows::inside.id) : 0L);
+        at = try number(at, "kind", (long)(int)SideRows::chosen.kind);
+        at = try number(at, "id", SideRows::chosen.id);
+        at = try number(at, "place", SideRows::chosen.place);
         at = try number(at, "top", Side::top);
         at = try Bytes::put(text, at, ",\"shut\":[");
-        for (int i = 0; i < len(Rows::shut); i++) {
+        for (int i = 0; i < len(SideRows::shut); i++) {
             at = try Bytes::put(text, at, i > 0 ? ",\"" : "\"");
-            at = try Bytes::put(text, try Bytes::put_number(text, at, try Rows::shut[i]), "\"");
+            at = try Bytes::put(text, try Bytes::put_number(text, at, try SideRows::shut[i]), "\"");
         }
         at = try Bytes::put(text, at, "]}");
         try Config::keep_json("sidebar.state", text, at);
@@ -78,27 +78,27 @@ module SideKept : Works(40) {
         if (try read()) {
             if (try id("account") != try Model::me.id) { return; }
             chat = try Model::channel(try id("chat"));
-            Rows::server = try id("server"); Rows::current = try id("current");
+            SideRows::server = try id("server"); SideRows::current = try id("current");
             int f = (int)(try id("inside"));
-            for (Folder@ o in Folder) { if (try o.id == f) { Rows::inside = o; } }
+            for (Folder@ o in Folder) { if (try o.id == f) { SideRows::inside = o; } }
             try closed(try part("shut"));
-            Rows::chosen.kind = try kind_of((int)(try id("kind"))); Rows::chosen.id = try id("id"); Rows::chosen.place = try id("place");
+            SideRows::chosen.kind = try kind_of((int)(try id("kind"))); SideRows::chosen.id = try id("id"); SideRows::chosen.place = try id("place");
             Side::top = (int)(try id("top"));
         } else if (try theirs()) { chat = try Model::channel(try Json::id(parts, text, try inner(try part("focusedChannel"), "channelId"))); }
         else { return; }
-        try Rows::stir();
+        try SideRows::stir();
         if (alive(chat) && !alive(App::chat)) { try App::go(chat); }
     }
 
     void closed(int v) {
         int each = try Json::first(parts, v);
-        while (each != 0) { long one = try Json::id(parts, text, each); if (one != 0) { try Rows::close(one, true); } each = try Json::next(parts, each); }
+        while (each != 0) { long one = try Json::id(parts, text, each); if (one != 0) { try SideRows::close(one, true); } each = try Json::next(parts, each); }
     }
 
     // ---- from the client before this one ----
 
     int inner(int v, const byte[] name) { return try Json::get(parts, text, v, name); }
-    long place(int v) { return try Json::is(parts, text, v, "@me::dms") ? Rows::HOME : try Json::id(parts, text, v); }
+    long place(int v) { return try Json::is(parts, text, v, "@me::dms") ? SideRows::HOME : try Json::id(parts, text, v); }
 
     bool theirs() {
         fill(text, 0);
@@ -106,15 +106,15 @@ module SideKept : Works(40) {
         int s = try part("sidebar");
         int open = try inner(s, "open");
         if (try Json::there(parts, open)) { App::side_open = try Json::yes(parts, open); }
-        Rows::server = try place(try inner(s, "expandedGuildId")); Rows::current = try place(try inner(s, "focusedGuildId"));
+        SideRows::server = try place(try inner(s, "expandedGuildId")); SideRows::current = try place(try inner(s, "focusedGuildId"));
         try closed(try inner(s, "collapsedCategoryIds"));
         int row = try inner(s, "selectedItem"); int kind = try inner(row, "type");
-        Rows::chosen.id = try place(try inner(row, "id"));
-        if (try Json::is(parts, text, kind, "guild")) { Rows::chosen.kind = ROW_SERVER; Rows::chosen.place = Rows::chosen.id; }
+        SideRows::chosen.id = try place(try inner(row, "id"));
+        if (try Json::is(parts, text, kind, "guild")) { SideRows::chosen.kind = ROW_SERVER; SideRows::chosen.place = SideRows::chosen.id; }
         else if (try Json::is(parts, text, kind, "category") || try Json::is(parts, text, kind, "channel")) {
-            Rows::chosen.kind = try Json::is(parts, text, kind, "channel") ? ROW_CHANNEL : ROW_CATEGORY;
-            Channel@ c = try Model::channel(Rows::chosen.id);
-            if (alive(c)) { Rows::chosen.place = try Rows::place_of(c); }
+            SideRows::chosen.kind = try Json::is(parts, text, kind, "channel") ? ROW_CHANNEL : ROW_CATEGORY;
+            Channel@ c = try Model::channel(SideRows::chosen.id);
+            if (alive(c)) { SideRows::chosen.place = try SideRows::place_of(c); }
         }
         Side::top = try Json::number(parts, text, try inner(s, "scrollOffset"));
         return true;
