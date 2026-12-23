@@ -47,7 +47,7 @@ module Test {
         if (s == 0) {
             try Look::check(try row(" Servers") == 0 && try on("Direct Messages"), "the first row");
             try Look::check(try row("Direct Messages") < try row("Record Lounge") && try row("Record Lounge") < try row("Terminal Dwellers"), "servers in their order");
-            try Look::check(try on("DM"), "what stands for a picture");
+            try Look::check(try Look::shows("NO Night Owls"), "what stands for a picture");
         }
         if (s == 1) {
             try Look::check(try row("Mira Okafor") > 0 && try row("Mira Okafor") < try row("weekend plans") && try row("weekend plans") < try row("Juno Park"), "chats, newest first");

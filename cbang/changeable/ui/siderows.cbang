@@ -154,7 +154,7 @@ module SideRows {
     }
 
     void folder(Folder@ f, int deep, bool wide, bool found) {
-        Row r; r.kind = ROW_FOLDER; r.id = try f.id; r.folder = f; r.deep = deep; r.pings = wide ? 0 : try f.pings; r.open = wide; r.found = found;
+        Row r; r.kind = ROW_FOLDER; r.id = try f.id; r.folder = f; r.deep = deep; r.pings = try f.pings; r.open = wide; r.found = found;
         try push(list, r);
     }
 

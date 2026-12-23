@@ -163,7 +163,7 @@ module Side {
             Pen tile = p; tile.bg = Theme::line; tile.fg = r.muted ? Theme::muted : lit || bold ? Theme::text : Theme::command;
             try Screen::block(y, col, 1, 2, tile);
             try Screen::text(y, col, url, 0, m, tile);
-            if (alive(q)) { try Pictures::place(q, y, col, 1, 2, lit || marked); }       // over the letters, once it is there
+            if (alive(q)) { try Pictures::place(q, y, col, 1, 2, false); }       // over the letters, once it is there
             col += 3;
         }
         Pen name = p; if (bold) { name.attr = Screen::BOLD; }
@@ -174,7 +174,7 @@ module Side {
             try App::again(80);
         }
         Pen badge = try Theme::on(Theme::badge_text, Theme::badge); badge.tag = p.tag;
-        if (r.pings > 0) {
+        if (r.pings > 0 && !(r.kind == ROW_FOLDER && r.open)) {        // what an open one holds has badges of its own
             int b = 0;
             try more[b] = ' ';
             b = r.pings > 99 ? try Bytes::put(more, 1, "99+") : try Bytes::put_number(more, 1, r.pings);
