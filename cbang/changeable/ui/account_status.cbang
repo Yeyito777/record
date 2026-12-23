@@ -1,0 +1,191 @@
+// What others see of us: online, idle, dnd or invisible, and the custom status, here called the quote.
+//
+// Discord keeps both in the account's settings, a protobuf whose field 11 holds them. It takes that field
+// only as a whole, so it is read first, and what we do not know in it goes back as it was.
+module Status : Answers(11) {
+    pub bool known;                             // Discord told us, or it was set here
+    long reading; long asking_old; long writing;        // the Calls under way
+    bool save_state; bool save_quote; int tries; int not_before;
+    byte whole[65536]; byte next_whole[65536]; int nnext; byte body[200000];
+
+    // Asks what they are. Until then we join the way we were last.
+    pub void learn() {
+        if (!known) { byte last[16]; if (try Config::text("presence", last) == 0) { copy(last, "invisible"); } copy(Live::presence, last); }
+        reading = try ask();
+    }
+    long ask() { return try (try Api::ask(CALL_ASKED, "GET", "/api/v9/users/@me/settings-proto/1", "", 0)).number; }
+    pub void forget() { known = false; save_state = false; save_quote = false; reading = 0; asking_old = 0; writing = 0; fill(Live::quote, 0); fill(Live::quote_emoji, 0); Live::quote_id = 0; }
+
+    bool here() { if (Hosts::token[0] != 0 && alive(Model::me)) { return true; } try App::tell("Login first with /login <token|username>.", TONE_WARNING); return false; }
+
+    pub void set(const byte[] state) {
+        if (!(try here())) { return; }
+        try become(state);
+        save_state = true;
+        try save();
+    }
+    void become(const byte[] state) {
+        fill(Live::presence, 0); copy(Live::presence, state);
+        known = true;
+        try Config::keep_text("presence", Live::presence, try Bytes::length(Live::presence));
+        try Live::say_presence();
+        try App::redraw();
+    }
+
+    // No text: it is cleared.
+    pub void say(const byte[] text, int n) {
+        if (!(try here())) { return; }
+        fill(Live::quote, 0); try Bytes::move(Live::quote, 0, text, 0, n);
+        if (n == 0) { fill(Live::quote_emoji, 0); Live::quote_id = 0; }
+        try Live::say_presence();
+        try App::tell(n == 0 ? "Custom status cleared." : "Custom status set.", TONE_GOOD);
+        save_quote = true;
+        try save();
+    }
+
+    void save() { tries = 0; if (reading == 0 && writing == 0) { reading = try ask(); } }
+    pub void step() { if (tries > 0 && time_ms() - not_before >= 0 && reading == 0 && writing == 0) { reading = try ask(); } }
+    pub int due() { if (tries == 0 || reading != 0 || writing != 0) { return -1; } int left = not_before - time_ms(); return left < 0 ? 0 : left; }
+
+    void failed() {
+        tries++;
+        if (tries < 5) { not_before = time_ms() + (500 << tries); return; }
+        try App::tell(save_state ? "Failed to save your presence status with Discord." : "Failed to save your custom status with Discord.", TONE_WARNING);
+        tries = 0; save_state = false; save_quote = false;
+    }
+
+    bool answered(long number, int status, const Json1[] list, const byte[] src) {
+        bool good = status >= 200 && status < 300;
+        if (number == writing) {
+            writing = 0;
+            if (!good) { try failed(); return true; }
+            tries = 0;
+            if (save_state || save_quote) { reading = try ask(); }          // set again in the meantime
+            return true;
+        }
+        if (number == asking_old) { asking_old = 0; if (good && !known) { try learned_old(list, src); } return true; }
+        if (number != reading) { return false; }
+        reading = 0;
+        int n = 0;
+        if (good) { int m = try Json::text(list, src, try Json::get(list, src, 1, "settings"), body, 0, len(body)); n = try Base64::decode(body, 0, m, whole, 0); }
+        if (save_state || save_quote) {
+            if (n > 0) { write(n) catch { n = 0; } }
+            if (n == 0) { try failed(); }
+            return true;
+        }
+        if (n > 0 && !known) { learned(n) catch { n = 0; } }
+        if (n == 0 && !known) { asking_old = try (try Api::ask(CALL_ASKED, "GET", "/api/v9/users/@me/settings", "", 0)).number; }
+        return true;
+    }
+
+    // Settings as they were before there was the protobuf.
+    void learned_old(const Json1[] list, const byte[] src) {
+        byte state[16];
+        int custom = try Json::get(list, src, 1, "custom_status");
+        if (try Json::there(list, custom)) {
+            try Json::text(list, src, try Json::get(list, src, custom, "text"), Live::quote, 0, len(Live::quote) - 1);
+            try Json::text(list, src, try Json::get(list, src, custom, "emoji_name"), Live::quote_emoji, 0, len(Live::quote_emoji) - 1);
+            Live::quote_id = try Json::id(list, src, try Json::get(list, src, custom, "emoji_id"));
+        }
+        int n = try Json::text(list, src, try Json::get(list, src, 1, "status"), state, 0, 15);
+        try heard(state, 0, n);
+    }
+    void heard(const byte[] word, int from, int n) {
+        if (try Bytes::is(word, from, n, "idle")) { try become("idle"); }
+        else if (try Bytes::is(word, from, n, "dnd")) { try become("dnd"); }
+        else if (try Bytes::is(word, from, n, "invisible") || try Bytes::is(word, from, n, "offline")) { try become("invisible"); }
+        else { try become("online"); }
+    }
+
+    // ---- the protobuf ----
+
+    int field; int wire; int start; int value; int next;        // the field last read: its number, its kind, where it, its value and the one after it begin
+    int number_at(int at, int end) {
+        int v = 0; int shift = 0; next = at;
+        while (next < end) { int c = try whole[next]; next++; if (shift < 32) { v |= (c & 127) << shift; } shift += 7; if (c < 128) { return v; } }
+        fail BadMessage;
+    }
+    // Reads the field at `next`; false at the end.
+    bool more(int end) {
+        if (next >= end) { return false; }
+        start = next;
+        int key = try number_at(next, end);
+        field = key >> 3; wire = key & 7; value = next;
+        if (wire == 0) { try number_at(next, end); }
+        else if (wire == 1) { next += 8; }
+        else if (wire == 5) { next += 4; }
+        else if (wire == 2) { int size = try number_at(next, end); value = next; next += size; }
+        else { fail BadMessage; }
+        if (next > end || next < start) { fail BadMessage; }
+        return true;
+    }
+
+    void learned(int n) {
+        int from = 0; int end = 0;
+        next = 0;
+        while (try more(n)) { if (field == 11 && wire == 2) { from = value; end = next; } }
+        next = from;
+        int state = 0; int nstate = 0; int custom = 0; int custom_end = 0;
+        while (try more(end)) {
+            if (field == 1 && wire == 2) { state = value; nstate = next; }
+            if (field == 2 && wire == 2) { custom = value; custom_end = next; }
+        }
+        next = custom;
+        while (try more(custom_end)) {
+            if (field == 1 && wire == 2 && next - value < len(Live::quote)) { try Bytes::move(Live::quote, 0, whole, value, next - value); }
+            if (field == 2 && wire == 1) { Live::quote_id = 0; for (int i = 7; i >= 0; i--) { Live::quote_id = Live::quote_id << 8 | try whole[value + i]; } }
+            if (field == 3 && wire == 2 && next - value < len(Live::quote_emoji)) { try Bytes::move(Live::quote_emoji, 0, whole, value, next - value); }
+        }
+        next = state;
+        while (try more(nstate)) { if (field == 1 && wire == 2) { try heard(whole, value, next - value); return; } }
+        try heard("online", 0, 6);
+    }
+
+    void put_number(int v) { while (v > 127) { try next_whole[nnext] = (byte)(v & 127 | 128); nnext++; v = v >> 7; } try next_whole[nnext] = (byte)v; nnext++; }
+    void put(int which, const byte[] text, int from, int n) { try put_number(which << 3 | 2); try put_number(n); try Bytes::move(next_whole, nnext, text, from, n); nnext += n; }
+    // Copies the fields from here to there but three.
+    void others(int from, int end, int a, int b, int c) {
+        next = from;
+        while (try more(end)) { if (field != a && field != b && field != c) { try Bytes::move(next_whole, nnext, whole, start, next - start); nnext += next - start; } }
+    }
+
+    byte piece[65536];
+    // Field 11 anew, with what was set.
+    void write(int n) {
+        int from = 0; int end = 0; int custom = 0; int custom_end = 0;
+        next = 0;
+        while (try more(n)) { if (field == 11 && wire == 2) { from = value; end = next; } }
+        next = from;
+        while (try more(end)) { if (field == 2 && wire == 2) { custom = value; custom_end = next; } }
+        nnext = 0;
+        if (save_quote && Live::quote[0] != 0) {                // without the time it was to end at; its emoji stays
+            try put(1, Live::quote, 0, try Bytes::length(Live::quote));
+            try others(custom, custom_end, 1, 4, 5);
+        }
+        int nquote = nnext;
+        try Bytes::move(piece, 0, next_whole, 0, nquote);
+        nnext = 0;
+        if (save_state) {
+            byte word[32]; int m = try Bytes::length(Live::presence);
+            word[0] = 10; word[1] = (byte)m; try Bytes::move(word, 2, Live::presence, 0, m);
+            try put(1, word, 0, m + 2);
+        }
+        if (nquote > 0) { try put(2, piece, 0, nquote); }
+        // 4 and 5 say until when the state holds
+        next = from;
+        while (try more(end)) {
+            if (save_state && (field == 1 || field == 4 || field == 5)) { continue; }
+            if (save_quote && field == 2) { continue; }
+            try Bytes::move(next_whole, nnext, whole, start, next - start); nnext += next - start;
+        }
+        int m = nnext;
+        try Bytes::move(piece, 0, next_whole, 0, m);
+        nnext = 0;
+        try put(11, piece, 0, m);
+        int at = try Bytes::put(body, 0, "{\"settings\":\"");
+        at = try Base64::encode(next_whole, 0, nnext, body, at);
+        at = try Bytes::put(body, at, "\"}");
+        writing = try (try Api::ask(CALL_ASKED, "PATCH", "/api/v9/users/@me/settings-proto/1", body, at)).number;
+        save_state = false; save_quote = false;
+    }
+}

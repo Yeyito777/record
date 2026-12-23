@@ -269,7 +269,7 @@ module CommandNames : Sources(30) {
     int name(int which, byte[] dst) { return which < ours ? try Slash::shown(which, dst) : try ServerCommands::name(which - ours, dst); }
     int about(int which, byte[] dst) { return which < ours ? try Slash::about(which, dst) : try ServerCommands::about(which - ours, dst); }
     int insert(int which, byte[] dst) { return which < ours ? try Slash::full(which, dst) : try ServerCommands::insert(which - ours, dst); }
-    int color(int which) { return Theme::text; }
+    int color(int which) { return which < ours ? Theme::text : try ServerCommands::color(which - ours); }
     bool hit(int which, int at) { return which < ours && try Slash::hit(which, at); }
 }
 

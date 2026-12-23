@@ -1,9 +1,696 @@
-// The slash commands of a server's apps: /@app command --option=value.
-module ServerCommands {
-    pub int look(int first, bool some) { return 0; }
-    pub int name(int which, byte[] dst) { return 0; }
-    pub int about(int which, byte[] dst) { return 0; }
-    pub int insert(int which, byte[] dst) { return 0; }
-    pub int known(const byte[] src, int a, int b) { return a; }
-    pub bool run(const byte[] src, int a, int b) { return false; }
+// The slash commands of a server's apps: /@app command subcommand --option=value.
+//
+// Discord gives a list of them for each server, as JSON, and it is asked for the first time a slash is typed
+// there. The list of the server that is open stays parsed; what a command can take is read from it as it is typed.
+struct CommandList { long guild; long asked; int raw; }                     // raw: in the Store, 0 until it is there
+struct CommandApp { long id; int value; byte token[64]; byte name[64]; }    // value: its place in the JSON, 0 if it has none. token: what is typed after /@
+struct AppCommand { int value; int app; long id; }
+struct Offer { byte name[256]; int nname; byte about[128]; int color; }
+
+module ServerCommands : Answers(30) {
+    CommandList lists[*]; CommandApp apps[*]; AppCommand commands[*]; pub Offer offers[*];
+    byte src[4194304]; int nsrc; Json1 list[400000]; JsonReader@ reader; long parsed;       // of which server
+    Channel@ here; bool mighty; long may;           // where we are, whether we may do anything there, and what we may do
+
+    // ---- the list ----
+
+    pub void forget() { for (int i = 0; i < len(lists); i++) { try Store::drop(try lists[i].raw); } try resize(lists, 0); try resize(apps, 0); try resize(commands, 0); parsed = 0; }
+
+    // Whether the list of the server that is open is there. If not it is asked for, once.
+    bool ready() {
+        here = App::chat;
+        if (!alive(here) || !alive(try here.guild) || Hosts::token[0] == 0) { return false; }
+        long id = try here.guild.id;
+        int k = 0;
+        while (k < len(lists) && try lists[k].guild != id) { k++; }
+        if (k == len(lists)) {
+            byte where[128];
+            int at = try Bytes::put(where, 0, "/api/v9/guilds/");
+            at = try Bytes::put_number(where, at, id);
+            try Bytes::put(where, at, "/application-command-index");
+            CommandList l; l.guild = id; l.asked = try (try Api::ask(CALL_ASKED, "GET", where, "", 0)).number;
+            try push(lists, l);
+        }
+        if (try lists[k].raw == 0) { return false; }
+        if (parsed != id) { parsed = id; try parse(try lists[k].raw); }
+        may = 0;
+        for (Role@ r in Role) { if (try r.guild == try here.guild && (try r.mine || try r.id == id)) { may |= try r.allows; } }
+        mighty = (may & 8) != 0 || (Model::me != null && try here.guild.owner == try Model::me.id);
+        may = try Model::allowed(here, may);
+        return true;
+    }
+
+    void parse(int raw) {
+        try resize(apps, 0); try resize(commands, 0);
+        nsrc = try Store::get(raw, src, 0, len(src));
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, nsrc);
+        if (!(try Json::parse(reader, src, list, len(list)))) { return; }
+        for (int v = try Json::first(list, try at(1, "applications")); v != 0; v = try Json::next(list, v)) { try app(try Json::id(list, src, try at(v, "id")), v); }
+        for (int v = try Json::first(list, try at(1, "application_commands")); v != 0; v = try Json::next(list, v)) {
+            if (try Json::number(list, src, try at(v, "type")) != 1) { continue; }
+            AppCommand c; c.value = v; c.id = try Json::id(list, src, try at(v, "id"));
+            long owner = try Json::id(list, src, try at(v, "application_id"));
+            while (c.app < len(apps) && try apps[c.app].id != owner) { c.app++; }
+            if (c.app == len(apps)) { try app(owner, 0); }
+            try push(commands, c);
+        }
+    }
+    void app(long id, int v) {
+        CommandApp a; a.id = id; a.value = v;
+        int size = v != 0 ? try Json::text(list, src, try at(v, "name"), a.name, 0, 63) : 0;
+        if (size == 0) { size = try Bytes::put_number(a.name, try Bytes::put(a.name, 0, "App "), id); }
+        int k = 0;
+        for (int i = 0; i < size; i++) {                    // small letters, and _ for blanks
+            int c = try Bytes::lower(try a.name[i]);
+            if (c != ' ') { try a.token[k] = (byte)c; k++; } else if (k > 0 && i + 1 < size && try a.name[i + 1] != ' ') { try a.token[k] = '_'; k++; }
+        }
+        try push(apps, a);
+    }
+
+    int at(int v, const byte[] name) { return try Json::get(list, src, v, name); }
+    // Names and descriptions come in our language, and beside that as the app wrote them, which is what is typed.
+    int name_of(int v) { int d = try at(v, "name_default"); return try Json::there(list, d) ? d : try at(v, "name"); }
+    int about_of(int v) { int d = try at(v, "description_default"); return try Json::there(list, d) ? d : try at(v, "description"); }
+    int kind_of(int v) { return try Json::number(list, src, try at(v, "type")); }
+
+    // ---- who may use one ----
+
+    // What a table of permissions says of an id: 1 yes, 0 no, -1 nothing.
+    int says(int table, long id) {
+        for (int v = try Json::first(list, table); v != 0; v = try Json::next(list, v)) {
+            Json1 j = try list[v]; long x = 0;
+            for (int i = 0; i < j.key_n; i++) { x = x * 10 + try src[j.key_at + i] - '0'; }
+            if (x == id) { return j.kind == JSON_TRUE ? 1 : 0; }
+        }
+        return -1;
+    }
+    int for_channel(int rules) {
+        int table = try at(rules, "channels");
+        int s = try says(table, try here.id);
+        if (s < 0) { s = try says(table, try here.guild.id); }
+        return s < 0 ? try says(table, try here.guild.id - 1) : s;          // this one stands for all channels
+    }
+    int for_us(int rules) {
+        int user = try at(rules, "user");
+        if (user != 0) { return try Json::yes(list, user) ? 1 : 0; }
+        return Model::me == null ? -1 : try says(try at(rules, "users"), try Model::me.id);
+    }
+    int for_roles(int rules) {
+        int table = try at(rules, "roles");
+        if (table == 0) { return -1; }
+        int best = -1;
+        for (Role@ r in Role) { if (try r.guild == try here.guild && (try r.mine || try r.id == try here.guild.id)) { int s = try says(table, try r.id); if (s > best) { best = s; } } }
+        return best;
+    }
+    bool allowed(int which) {
+        AppCommand c = try commands[which];
+        if (try Json::yes(list, try at(c.value, "nsfw")) && !(try here.nsfw)) { return false; }
+        if (mighty) { return true; }
+        int own = try at(c.value, "permissions"); int all = try at(try apps[c.app].value, "permissions");
+        int s = try for_channel(own);
+        if (s < 0) { s = try for_channel(all); }
+        if (s == 0) { return false; }
+        s = try for_us(own);
+        if (s < 0) { s = try for_roles(own); }
+        if (s >= 0) { return s == 1; }
+        if (try for_us(all) == 0 || try for_roles(all) == 0) { return false; }
+        int needs = try at(c.value, "default_member_permissions");
+        if (!(try Json::there(list, needs))) { return true; }
+        long bits = try Json::id(list, src, needs);
+        return bits != 0 && (may & bits) == bits;
+    }
+
+    // ---- the words of what is typed ----
+
+    byte words[65536]; int starts[128]; int ends[128]; int places[128]; int n; bool open_quote;       // places: where each begins in the text
+
+    // A word ends at a blank, but not between quotes or behind a backslash. After a blank at the end an empty word begins.
+    void split(const byte[] text, int a, int b) {
+        n = 0; open_quote = false;
+        int k = 0; int quote = 0; bool some = false;
+        starts[0] = 0;
+        for (int i = a; i < b && k + 4 < len(words) && n < 126; i++) {
+            int c = try text[i];
+            if (quote == 0 && try Slash::blank(c)) { if (some) { try ends[n] = k; n++; some = false; } continue; }
+            if (!some) { some = true; try starts[n] = k; try places[n] = i; }
+            if (c == '\\' && i + 1 < b) { i++; try words[k] = try text[i]; k++; }
+            else if (c == quote) { quote = 0; }
+            else if (quote == 0 && (c == '"' || c == '\'')) { quote = c; }
+            else { try words[k] = (byte)c; k++; }
+        }
+        if (some) { try ends[n] = k; n++; }
+        open_quote = quote != 0;
+        if (b > a && !some && try Slash::blank(try text[b - 1])) { try starts[n] = k; try ends[n] = k; try places[n] = b; n++; }
+    }
+    // Whether word i, from its byte `from` on, is the text of a value, or with `starts_it` its beginning, whatever the case.
+    byte other[1024];
+    bool fits(int i, int from, int v, bool beginning) {
+        int a = try starts[i] + from; int m = try ends[i] - a;
+        int k = try Json::text(list, src, v, other, 0, len(other));
+        if (m > k || (!beginning && m != k)) { return false; }
+        for (int j = 0; j < m; j++) { if (try Bytes::lower(try words[a + j]) != try Bytes::lower(try other[j])) { return false; } }
+        return true;
+    }
+    bool is_option(int i) { return try ends[i] - try starts[i] >= 2 && try words[try starts[i]] == '-' && try words[try starts[i] + 1] == '-'; }
+
+    // The app of the first word, or -1. One of whose commands we may use none is not there.
+    int app_of() {
+        if (n == 0 || try words[0] != '/') { return -1; }
+        int from = ends[0] > 1 && words[1] == '@' ? 2 : 1;
+        for (int i = 0; i < len(apps); i++) {
+            CommandApp a = try apps[i];
+            int m = try Bytes::length(a.token);
+            if (m != ends[0] - from) { continue; }
+            bool same = true;
+            for (int j = 0; j < m; j++) { if (try Bytes::lower(try words[from + j]) != try a.token[j]) { same = false; } }
+            if (same && try any(i)) { return i; }
+        }
+        return -1;
+    }
+    bool any(int which) { for (int i = 0; i < len(commands); i++) { if (try commands[i].app == which && try allowed(i)) { return true; } } return false; }
+    int command_of(int which) {
+        for (int i = 0; i < len(commands) && n > 1; i++) { if (try commands[i].app == which && try fits(1, 0, try name_of(try commands[i].value), false) && try allowed(i)) { return i; } }
+        return -1;
+    }
+    // The option of that name below v, which has sub-commands and groups (branch) or things to fill in.
+    int option(int v, int i, int from, bool branch) {
+        for (int o = try Json::first(list, try at(v, "options")); o != 0; o = try Json::next(list, o)) { if (try kind_of(o) < 3 == branch && try fits(i, from, try name_of(o), false)) { return o; } }
+        return 0;
+    }
+    bool branches(int v) { for (int o = try Json::first(list, try at(v, "options")); o != 0; o = try Json::next(list, o)) { if (try kind_of(o) < 3) { return true; } } return false; }
+
+    // Follows the words after the command up to `upto` through its groups. leaf is where that ends, path what was gone
+    // through; false if a word is none of them.
+    int leaf; int path[2]; int npath;
+    bool follow(int which, int upto) {
+        leaf = try commands[which].value; npath = 0;
+        for (int i = 2; i < upto; i++) {
+            if (try is_option(i) || try ends[i] == try starts[i]) { continue; }
+            int o = npath < 2 ? try option(leaf, i, 0, true) : 0;
+            if (o == 0) { return false; }
+            try path[npath] = o; npath++; leaf = o;
+        }
+        return true;
+    }
+
+    // ---- what can come next ----
+
+    void offer(const byte[] name, int m, const byte[] about, int color) {
+        Offer o; o.color = color;
+        if (m > len(o.name)) { return; }
+        try Bytes::move(o.name, 0, name, 0, m); o.nname = m;
+        for (int i = 0; i < 124 && i < len(about) && try about[i] != 0; i++) { try o.about[i] = try about[i]; }
+        try push(offers, o);
+    }
+    void offer_named(int v, const byte[] kind) {
+        byte about[1200];
+        int m = try Bytes::put(about, 0, kind);
+        int d = try about_of(v);
+        if (m > 0 && try Json::count(list, d) > 0) { m = try Bytes::put(about, m, " — "); }
+        try Json::text(list, src, d, about, m, 1199);
+        m = try Json::text(list, src, try name_of(v), other, 0, 200);
+        try offer(other, m, about, Theme::text);
+    }
+
+    int replaced;                                           // where the word begins that is offered something for
+
+    // `first` is where the slash is; `some`: there are commands of our own that fit.
+    pub int look(int first, bool some) {
+        try resize(offers, 0);
+        choices_wanted = false;
+        if (!(try ready())) { return 0; }
+        try split(Editor::words, first, Editor::n);
+        replaced = first;
+        if (n < 2) {
+            int from = ends[0] > 1 && words[1] == '@' ? 2 : 1;
+            byte name[80]; byte about[80];
+            for (int i = 0; i < len(apps); i++) {
+                CommandApp a = try apps[i]; bool same = true;
+                for (int j = from; j < ends[0]; j++) { if (j - from > 62 || try a.token[j - from] != try Bytes::lower(try words[j])) { same = false; break; } }
+                if (!same || !(try any(i))) { continue; }
+                fill(name, 0); fill(about, 0);
+                try Bytes::put(name, try Bytes::put(name, 0, "/@"), a.token);
+                try Bytes::put(about, try Bytes::put(about, 0, a.name), " app");
+                try offer(name, try Bytes::length(name), about, Theme::text);
+            }
+            return len(offers);
+        }
+        int app_at = try app_of();
+        if (app_at < 0) { return 0; }
+        int last = n - 1;
+        replaced = try places[last];
+        int c = try command_of(app_at);
+        if (c < 0 || n == 2) {
+            for (int i = 0; i < len(commands) && n == 2; i++) {
+                int v = try commands[i].value;
+                if (try commands[i].app == app_at && try fits(1, 0, try name_of(v), true) && try allowed(i)) { try offer_named(v, ""); }
+            }
+            return len(offers);
+        }
+        if (!(try follow(c, last))) { return 0; }
+        if (try branches(leaf)) {
+            for (int o = try Json::first(list, try at(leaf, "options")); o != 0 && !(try is_option(last)); o = try Json::next(list, o)) {
+                if (try kind_of(o) < 3 && try fits(last, 0, try name_of(o), true)) { try offer_named(o, try kind_of(o) == 1 ? "subcommand" : "group"); }
+            }
+            return len(offers);
+        }
+        int equals = try value_at(last);
+        if (equals > 0) { try offer_values(c, last, equals); return len(offers); }
+        for (int o = try Json::first(list, try at(leaf, "options")); o != 0; o = try Json::next(list, o)) {
+            bool used = false;
+            for (int i = 2; i < last; i++) { if (try is_option(i) && try option_at(i) == o) { used = true; } }
+            bool mine = try ends[last] == try starts[last] || (try is_option(last) && try fits(last, 2, try name_of(o), true));
+            if (used || !mine) { continue; }
+            byte about[1200]; byte name[256];
+            int m = try Bytes::put(about, 0, try Json::yes(list, try at(o, "required")) ? "required " : "");
+            m = try put_kind(about, m, try kind_of(o));
+            if (try Json::count(list, try about_of(o)) > 0) { m = try Bytes::put(about, m, " — "); try Json::text(list, src, try about_of(o), about, m, 1199); }
+            name[0] = '-'; name[1] = '-';
+            m = try Json::text(list, src, try name_of(o), name, 2, 200);
+            if (try kind_of(o) != 11) { try name[m] = '='; m++; }
+            try offer(name, m, about, Theme::text);
+        }
+        return len(offers);
+    }
+    int put_kind(byte[] dst, int m, int kind) {
+        switch (kind) {
+            case 3: return try Bytes::put(dst, m, "text");
+            case 4: return try Bytes::put(dst, m, "integer");
+            case 5: return try Bytes::put(dst, m, "true/false");
+            case 6: return try Bytes::put(dst, m, "user");
+            case 7: return try Bytes::put(dst, m, "channel");
+            case 8: return try Bytes::put(dst, m, "role");
+            case 9: return try Bytes::put(dst, m, "user/role");
+            case 10: return try Bytes::put(dst, m, "number");
+        }
+        return try Bytes::put(dst, m, "attachment");
+    }
+
+    // Where in word i the value of --name=value begins, 0 if it has none.
+    int value_at(int i) {
+        if (!(try is_option(i))) { return 0; }
+        for (int k = try starts[i]; k < try ends[i]; k++) { if (try words[k] == '=') { return k + 1 - try starts[i]; } }
+        return 0;
+    }
+    // The option of the leaf that word i gives.
+    int option_at(int i) {
+        int end = try ends[i]; int v = try value_at(i);
+        if (v > 0) { try ends[i] = try starts[i] + v - 1; }
+        int o = option(leaf, i, 2, false) catch 0;
+        try ends[i] = end;
+        return o;
+    }
+
+    // --name=value, with quotes around the value if it needs them.
+    void offer_value(int o, const byte[] value, int m, const byte[] about, int color) {
+        byte name[512];
+        name[0] = '-'; name[1] = '-';
+        int k = try Json::text(list, src, try name_of(o), name, 2, 200);
+        try name[k] = '='; k++;
+        bool plain = m > 0;
+        for (int i = 0; i < m; i++) { int c = try value[i]; if (try Slash::blank(c) || c == '"' || c == '\'' || c == '\\') { plain = false; } }
+        if (m > 200) { return; }
+        if (plain) { try Bytes::move(name, k, value, 0, m); k += m; } else { k = try Json::put(name, k, value, 0, m); }
+        try offer(name, k, about, color);
+    }
+
+    void offer_values(int c, int i, int from) {
+        int o = try option_at(i);
+        if (o == 0) { return; }
+        int kind = try kind_of(o);
+        byte value[256]; byte about[256];
+        int choices = try at(o, "choices");
+        for (int v = try Json::first(list, choices); v != 0; v = try Json::next(list, v)) { try offer_choice(o, list, src, v, i, from); }
+        if (kind == 5 && choices == 0) {
+            int m = try ends[i] - try starts[i] - from;
+            if (try Bytes::same("true", 0, words, try starts[i] + from, m < 4 ? m : 4) && m <= 4) { try offer_value(o, "true", 4, "boolean", Theme::text); }
+            if (try Bytes::same("false", 0, words, try starts[i] + from, m < 5 ? m : 5) && m <= 5) { try offer_value(o, "false", 5, "boolean", Theme::text); }
+        }
+        if (kind == 6 || kind == 8 || kind == 9) {
+            for (int k = 0; k < try Mentions::many(); k++) {
+                Someone s = try Mentions::at(k);
+                if (s.kind == 1 || (kind == 6 && s.kind != 0) || (kind == 8 && s.kind != 2)) { continue; }
+                if (!(try inside(s.nick, i, from)) && !(try inside(s.user, i, from)) && !(try inside(s.token, i, from))) { continue; }
+                fill(value, 0); fill(about, 0);
+                int m = try Bytes::put(value, 0, s.kind == 2 ? "<@&" : "<@");
+                m = try Bytes::put_number(value, m, s.id); m = try Bytes::put(value, m, ">");
+                if (s.about != 0) { try Store::get(s.about, about, 0, 120); } else { try Bytes::put(about, 0, s.token); }
+                try offer_value(o, value, m, about, s.color);
+            }
+        }
+        if (kind == 7) {
+            int kinds = try at(o, "channel_types");
+            for (Channel@ ch in Channel) {
+                if (try ch.guild != try here.guild || try ch.hidden) { continue; }
+                bool right = try Json::first(list, kinds) == 0;
+                for (int v = try Json::first(list, kinds); v != 0; v = try Json::next(list, v)) { if (try Json::number(list, src, v) == try ch.kind) { right = true; } }
+                fill(about, 0); about[0] = '#';
+                try Store::get(try ch.name, about, 1, 200);
+                if (!right || !(try inside(about, i, from))) { continue; }
+                fill(value, 0);
+                int m = try Bytes::put(value, 0, "<#"); m = try Bytes::put_number(value, m, try ch.id); m = try Bytes::put(value, m, ">");
+                try offer_value(o, value, m, about, Theme::text);
+            }
+        }
+        if (try Json::yes(list, try at(o, "autocomplete"))) { try want_choices(c, i, o, from); }
+    }
+    // Whether the value typed is somewhere in a name, whatever the case.
+    bool inside(const byte[] name, int i, int from) {
+        int a = try starts[i] + from; int m = try ends[i] - a; int size = try Bytes::length(name);
+        for (int k = 0; k + m <= size; k++) {
+            int j = 0;
+            while (j < m && try Bytes::lower(try name[k + j]) == try Bytes::lower(try words[a + j])) { j++; }
+            if (j == m) { return true; }
+        }
+        return false;
+    }
+    // One of {"name", "value"}, from the list or from the app itself; i < 0: whatever is typed.
+    void offer_choice(int o, const Json1[] its, const byte[] text, int v, int i, int from) {
+        byte value[300]; byte shown[300];
+        int d = try Json::get(its, text, v, "name_default"); int name = try Json::get(its, text, v, "name"); int far = try Json::get(its, text, v, "name_localized");
+        int m = try choice(its, text, try Json::get(its, text, v, "value"), value);
+        if (i >= 0) {
+            int a = try starts[i] + from; int k = try ends[i] - a;
+            fill(shown, 0); try Json::text(its, text, d != 0 ? d : name, shown, 0, 299);
+            bool one = k <= m; bool two = k <= try Bytes::length(shown);
+            for (int j = 0; j < k; j++) {
+                int c = try Bytes::lower(try words[a + j]);
+                if (one && try Bytes::lower(try value[j]) != c) { one = false; }
+                if (two && try Bytes::lower(try shown[j]) != c) { two = false; }
+            }
+            if (!one && !two) { return; }
+        }
+        fill(shown, 0); try Json::text(its, text, try Json::there(its, far) ? far : name, shown, 0, 299);
+        try offer_value(o, value, m, shown, Theme::text);
+    }
+    // A text, or a number as it is written.
+    int choice(const Json1[] its, const byte[] text, int v, byte[] dst) {
+        Json1 j = try its[v];
+        if (j.kind == JSON_TEXT) { return try Json::text(its, text, v, dst, 0, len(dst)); }
+        int m = j.n < len(dst) ? j.n : len(dst);
+        try Bytes::move(dst, 0, text, j.at, m);
+        return m;
+    }
+
+    // ---- for the list that comes up ----
+
+    pub int name(int which, byte[] dst) { Offer o = try offers[which]; try Bytes::move(dst, 0, o.name, 0, o.nname); return o.nname; }
+    pub int about(int which, byte[] dst) { Offer o = try offers[which]; return try Bytes::put(dst, 0, o.about); }
+    pub int color(int which) { return try offers[which].color; }
+    // The whole line with it. What was typed is kept, as the prompt has another text once one was put in.
+    pub int insert(int which, byte[] dst) {
+        Offer o = try offers[which];
+        if (kept_for != Complete::looks) { kept_for = Complete::looks; nkept = replaced < len(kept) ? replaced : len(kept); try Bytes::move(kept, 0, Editor::words, 0, nkept); }
+        try Bytes::move(dst, 0, kept, 0, nkept);
+        try Bytes::move(dst, nkept, o.name, 0, o.nname);
+        return nkept + o.nname;
+    }
+    byte kept[3500]; int nkept; int kept_for;
+
+    // How far the text from the slash at a on is an app, a command and its groups.
+    pub int known(const byte[] text, int a, int b) {
+        for (int i = 0; i < a; i++) { if (!(try Slash::blank(try text[i]))) { return a; } }
+        if (!(try ready())) { return a; }
+        try split(text, a, b);
+        int which = try app_of();
+        if (which < 0) { return a; }
+        int c = try command_of(which); int good = 1;
+        if (c >= 0) {
+            good = 2;
+            leaf = try commands[c].value;
+            while (good < n && good < 4) { int o = try option(leaf, good, 0, true); if (o == 0) { break; } leaf = o; good++; }
+        }
+        int end = try places[good - 1];
+        while (end < b && !(try Slash::blank(try text[end]))) { end++; }
+        return end;
+    }
+
+    // ---- running one ----
+
+    byte body[1048576]; int nbody; byte given[65536]; int ngiven;     // the options as JSON
+    byte note[512];
+    long running; byte source[65536]; int nsource; Channel@ source_channel;
+
+    void add(const byte[] text) { nbody = try Bytes::put(body, nbody, text); }
+    void add_id(const byte[] name, long id) { try add(name); try add("\""); nbody = try Bytes::put_number(body, nbody, id); try add("\""); }
+    void give(const byte[] text) { ngiven = try Bytes::put(given, ngiven, text); }
+    void copy_value(int v) { int from = try list[v].kind == JSON_TEXT ? try list[v].at - 1 : try list[v].at; int m = try Model::span(list, src, v) - from; try Bytes::move(body, nbody, src, from, m); nbody += m; }
+
+    void warn(const byte[] what) { try Chat::say(what, try Bytes::length(what), TONE_WARNING); }
+    void warn_option(const byte[] a, int o, const byte[] b) {
+        fill(note, 0);
+        int m = try Bytes::put(note, try Bytes::put(note, 0, a), "--");
+        m = try Json::text(list, src, try name_of(o), note, m, 300);
+        try Bytes::put(note, m, b);
+        try warn(note);
+    }
+
+    // Runs text[a..b) if it is one, or says why it cannot be run; false if it is no command of an app at all.
+    pub bool run(const byte[] text, int a, int b) {
+        if (!(try ready())) { return false; }
+        try split(text, a, b);
+        int which = try app_of();
+        if (which < 0) { return false; }
+        int c = try command_of(which);
+        if (open_quote && (c >= 0 || n == 1)) { try warn("Server command contains an unterminated quote."); return true; }
+        if (n == 1) { try warn("Choose a command for this app with Tab."); return true; }
+        if (c < 0) { if (words[1] != '@') { return false; } try warn("Unknown command for this app. Use Tab to choose one."); return true; }
+        if (!(try follow(c, n)) || try branches(leaf)) { try warn("Invalid server command. Use Tab to complete its command and subcommand."); return true; }
+        ngiven = 0;
+        for (int i = 2; i < n; i++) {
+            if (!(try is_option(i))) { continue; }
+            int o = try option_at(i); int from = try value_at(i);
+            if (o == 0) {
+                fill(note, 0);
+                int m = try Bytes::put(note, 0, "Unknown option "); int size = (from > 0 ? from - 1 : try ends[i] - try starts[i]);
+                if (size > 300) { size = 300; }
+                try Bytes::move(note, m, words, try starts[i], size); try Bytes::put(note, m + size, ".");
+                try warn(note);
+                return true;
+            }
+            for (int j = 2; j < i; j++) { if (try is_option(j) && try option_at(j) == o) { try warn_option("Option ", o, " was provided more than once."); return true; } }
+            if (try kind_of(o) == 11) { try warn_option("", o, " needs an attached image."); return true; }
+            if (from == 0) { try warn_option("", o, " needs a value."); return true; }
+            if (!(try give_value(o, i, from, true))) { return true; }
+        }
+        for (int o = try Json::first(list, try at(leaf, "options")); o != 0; o = try Json::next(list, o)) {
+            bool there = !(try Json::yes(list, try at(o, "required")));
+            for (int i = 2; i < n && !there; i++) { there = try is_option(i) && try option_at(i) == o; }
+            if (!there) { try warn_option("Missing required option ", o, "."); return true; }
+        }
+        if (Live::session[0] == 0 || Live::state != LIVE_ON) { try warn("Discord is still connecting; try the server command again in a moment."); return true; }
+        nsource = b - a < len(source) ? b - a : 0;
+        try Bytes::move(source, 0, text, a, nsource);
+        source_channel = here;
+        running = try send(2, c, try Discord::nonce());
+        try Prompt::clear();
+        return true;
+    }
+
+    // Adds the value of word i as the option o; false if it is none, and `aloud` says why.
+    bool give_value(int o, int i, int from, bool aloud) {
+        int a = try starts[i] + from; int m = try ends[i] - a; int kind = try kind_of(o);
+        long id = 0; bool digits = m > 0; int k = a;
+        if (kind >= 6 && kind <= 9 && m > 3 && try words[a] == '<' && try words[a + m - 1] == '>') {
+            int sign = try words[a + 1]; k = a + 2;
+            if (sign == '@' && kind != 8 && try words[k] == '!') { k++; } else if (sign == '@' && kind >= 8 && try words[k] == '&') { k++; } else if (sign == '@' && kind == 8) { digits = false; }
+            if (kind == 7 ? sign != '#' : sign != '@') { digits = false; }
+            m--;
+        }
+        bool minus = kind == 4 && m > 1 && try words[k] == '-';
+        if (minus) { k++; }
+        for (int j = k; j < a + m; j++) { int c = try words[j]; if (c < '0' || c > '9' || j - k > 18) { digits = false; } else { id = id * 10 + c - '0'; } }
+        digits = digits && k < a + m;
+        if (minus) { id = -id; }
+        if (ngiven > 0) { try give(","); }
+        int before = ngiven;
+        try give("{\"type\":"); ngiven = try Bytes::put_number(given, ngiven, kind);
+        try give(",\"name\":"); int size = try Json::text(list, src, try name_of(o), other, 0, 200); ngiven = try Json::put(given, ngiven, other, 0, size);
+        try give(",\"value\":");
+        if (kind == 3) {
+            int long = 0;
+            for (int j = a; j < a + m; j++) { if ((try words[j] & 0xc0) != 0x80) { long++; } }
+            if (try outside(o, "min_length", (double)long, true)) { return try no(o, " must be at least ", "min_length", " characters.", before, aloud); }
+            if (try outside(o, "max_length", (double)long, false)) { return try no(o, " can be at most ", "max_length", " characters.", before, aloud); }
+            ngiven = try Json::put(given, ngiven, words, a, m);
+        } else if (kind == 4) {
+            if (!digits) { return try no(o, " must be an integer.", "", "", before, aloud); }
+            if (id > 9007199254740991L || id < -9007199254740991L) { return try no(o, " is outside Discord's integer range.", "", "", before, aloud); }
+            if (try outside(o, "min_value", (double)id, true)) { return try no(o, " must be at least ", "min_value", ".", before, aloud); }
+            if (try outside(o, "max_value", (double)id, false)) { return try no(o, " can be at most ", "max_value", ".", before, aloud); }
+            ngiven = try Bytes::put_number(given, ngiven, id);
+        } else if (kind == 5) {
+            byte low[8]; for (int j = 0; j < m && j < 7; j++) { try low[j] = (byte)(try Bytes::lower(try words[a + j])); }
+            bool yes = m < 7 && (try Bytes::is(low, 0, m, "true") || try Bytes::is(low, 0, m, "on") || try Bytes::is(low, 0, m, "yes") || try Bytes::is(low, 0, m, "1"));
+            if (!yes && !(m < 7 && (try Bytes::is(low, 0, m, "false") || try Bytes::is(low, 0, m, "off") || try Bytes::is(low, 0, m, "no") || try Bytes::is(low, 0, m, "0")))) { return try no(o, " must be true or false.", "", "", before, aloud); }
+            try give(yes ? "true" : "false");
+        } else if (kind <= 9) {
+            if (!digits || minus) { return try no(o, kind == 6 ? " must be a valid user mention or id." : kind == 7 ? " must be a valid channel mention or id." : kind == 8 ? " must be a valid role mention or id." : " must be a valid user/role mention or id.", "", "", before, aloud); }
+            try give("\""); ngiven = try Bytes::put_number(given, ngiven, id); try give("\"");
+        } else {
+            Json1 one[4]; try Json::begin(reader, a, a + m);
+            bool good = Json::parse(reader, words, one, 4) catch false;
+            if (!good || one[1].kind != JSON_NUMBER) { return try no(o, " must be a number.", "", "", before, aloud); }
+            double x = try Json::real(one, words, 1);
+            if (try outside(o, "min_value", x, true)) { return try no(o, " must be at least ", "min_value", ".", before, aloud); }
+            if (try outside(o, "max_value", x, false)) { return try no(o, " can be at most ", "max_value", ".", before, aloud); }
+            try Bytes::move(given, ngiven, words, a, m); ngiven += m;
+        }
+        int choices = try at(o, "choices");
+        bool listed = try Json::first(list, choices) == 0;
+        for (int v = try Json::first(list, choices); v != 0 && !listed; v = try Json::next(list, v)) { listed = try choice(list, src, try at(v, "value"), other) == m && try Bytes::same(other, 0, words, a, m); }
+        if (!listed && kind != 5) { return try no(o, " must use one of its listed choices.", "", "", before, aloud); }
+        try give("}");
+        return true;
+    }
+    bool outside(int o, const byte[] limit, double x, bool least) {
+        int v = try at(o, limit);
+        if (try list[v].kind != JSON_NUMBER) { return false; }
+        double y = try Json::real(list, src, v);
+        return least ? x < y : x > y;
+    }
+    bool no(int o, const byte[] why, const byte[] limit, const byte[] after, int before, bool aloud) {
+        ngiven = before > 0 ? before - 1 : 0;                   // with the comma
+        if (!aloud) { return false; }
+        byte all[200];
+        int m = try Bytes::put(all, 0, why);
+        if (len(limit) > 0) { int v = try at(o, limit); m += try choice(list, src, v, other); try Bytes::put(all, try Bytes::put(all, 0, why), other); m = try Bytes::length(all); try Bytes::put(all, m, after); }
+        try warn_option("", o, all);
+        return false;
+    }
+
+    // What the desktop client sends: kind 2 runs it, 4 asks for what an option can be. Returns the Call's number.
+    long send(int kind, int c, long nonce) {
+        int v = try commands[c].value;
+        nbody = 0;
+        try add("{\"type\":"); nbody = try Bytes::put_number(body, nbody, kind);
+        try add_id(",\"application_id\":", try apps[try commands[c].app].id);
+        try add_id(",\"guild_id\":", try here.guild.id);
+        try add_id(",\"channel_id\":", try here.id);
+        try add(",\"session_id\":"); nbody = try Json::put(body, nbody, Live::session, 0, try Bytes::length(Live::session));
+        try add(",\"data\":{\"application_command\":{\"type\":1");
+        try add_value(",\"id\":", try at(v, "id")); try add_value(",\"application_id\":", try at(v, "application_id")); try add_value(",\"version\":", try at(v, "version"));
+        try add_value(",\"name\":", try name_of(v)); try add_value(",\"description\":", try about_of(v));
+        if (try at(v, "name_localized") == 0 && try at(v, "name_default") != 0) { try add_value(",\"name_localized\":", try at(v, "name")); }
+        if (try at(v, "description_localized") == 0 && try at(v, "description_default") != 0) { try add_value(",\"description_localized\":", try at(v, "description")); }
+        for (int each = try Json::first(list, v); each != 0; each = try Json::next(list, each)) {
+            if (!(try passed_on(each))) { continue; }
+            try add(","); nbody = try Json::put(body, nbody, src, try list[each].key_at, try list[each].key_n); try add(":");
+            try copy_value(each);
+        }
+        try add("},\"attachments\":[]");
+        try add_value(",\"id\":", try at(v, "id")); try add_value(",\"name\":", try name_of(v));
+        try add(",\"options\":[");
+        for (int i = 0; i < npath; i++) {
+            try add("{\"type\":"); nbody = try Bytes::put_number(body, nbody, try kind_of(try path[i]));
+            try add_value(",\"name\":", try name_of(try path[i]));
+            if (i + 1 < npath || ngiven > 0) { try add(",\"options\":["); }
+        }
+        try Bytes::move(body, nbody, given, 0, ngiven); nbody += ngiven;
+        for (int i = npath - 1; i >= 0; i--) { try add(i + 1 < npath || ngiven > 0 ? "]}" : "}"); }
+        try add("],\"type\":1"); try add_value(",\"version\":", try at(v, "version"));
+        try add_id(",\"guild_id\":", try here.guild.id);
+        try add_id("},\"nonce\":", nonce);
+        try add(",\"analytics_location\":\"slash_ui\"}");
+        return try (try Api::ask(CALL_ASKED, "POST", "/api/v9/interactions", body, nbody)).number;
+    }
+    void add_value(const byte[] name, int v) { if (v == 0) { return; } try add(name); try copy_value(v); }
+    bool passed_on(int v) {
+        return try Json::key_is(list, src, v, "dm_permission") || try Json::key_is(list, src, v, "nsfw") || try Json::key_is(list, src, v, "name_localized") || try Json::key_is(list, src, v, "name_localizations")
+            || try Json::key_is(list, src, v, "description_localized") || try Json::key_is(list, src, v, "description_localizations") || try Json::key_is(list, src, v, "default_member_permissions")
+            || try Json::key_is(list, src, v, "contexts") || try Json::key_is(list, src, v, "integration_types") || try Json::key_is(list, src, v, "guild_id") || try Json::key_is(list, src, v, "options");
+    }
+
+    // ---- what an app itself offers for an option ----
+
+    // It is asked once nothing was typed for a moment, and its answer comes over the gateway.
+    pub bool choices_wanted; int wanted_at; long asked_nonce; int asked_text; int asked_n; int got_text; int got_n;     // the text it was, as a sum and a length
+    byte got[262144]; int ngot; Json1 parts[8192];
+
+    int sum() { int h = 7; for (int i = 0; i < Editor::n; i++) { h = h * 31 + try Editor::words[i]; } return h; }
+
+    void want_choices(int c, int i, int o, int from) {
+        if (got_n == Editor::n && got_text == try sum()) {
+            try Json::begin(reader, 0, ngot);
+            if (len(offers) == 0 && try Json::parse(reader, got, parts, len(parts))) {
+                for (int v = try Json::first(parts, 1); v != 0; v = try Json::next(parts, v)) { try offer_choice(o, parts, got, v, -1, 0); }
+            }
+            return;
+        }
+        if (asked_nonce != 0 && asked_n == Editor::n && asked_text == try sum()) { return; }
+        choices_wanted = true; wanted_at = time_ms() + 350;
+    }
+    pub int due() { if (!choices_wanted) { return -1; } int left = wanted_at - time_ms(); return left < 0 ? 0 : left; }
+    pub void step() {
+        if (!choices_wanted || time_ms() - wanted_at < 0) { return; }
+        choices_wanted = false;
+        int first = 0;
+        while (first < Editor::n && try Slash::blank(try Editor::words[first])) { first++; }
+        if (Live::state != LIVE_ON || !(try ready())) { return; }
+        try split(Editor::words, first, Editor::n);
+        int which = try app_of(); int c = which < 0 ? -1 : try command_of(which);
+        if (c < 0 || !(try follow(c, n))) { return; }
+        ngiven = 0;
+        for (int i = 2; i < n; i++) {
+            int from = try value_at(i); int o = from > 0 ? try option_at(i) : 0;
+            if (o == 0 || try kind_of(o) == 11) { continue; }
+            if (i < n - 1) { try give_value(o, i, from, false); continue; }
+            if (ngiven > 0) { try give(","); }                  // the one that is being typed goes as it is
+            try give("{\"type\":"); ngiven = try Bytes::put_number(given, ngiven, try kind_of(o));
+            try give(",\"name\":"); int size = try Json::text(list, src, try name_of(o), other, 0, 200); ngiven = try Json::put(given, ngiven, other, 0, size);
+            try give(",\"value\":"); ngiven = try Json::put(given, ngiven, words, try starts[i] + from, try ends[i] - try starts[i] - from);
+            try give(",\"focused\":true}");
+        }
+        asked_nonce = try Discord::nonce(); asked_n = Editor::n; asked_text = try sum();
+        try send(4, c, asked_nonce);
+    }
+    pub void offered(const Json1[] its, const byte[] text, int d) {
+        if (try Json::id(its, text, try Json::get(its, text, d, "nonce")) != asked_nonce) { return; }
+        int choices = try Json::get(its, text, d, "choices");
+        if (choices == 0) { return; }
+        int from = try its[choices].at; ngot = try Model::span(its, text, choices) - from;
+        if (ngot > len(got)) { return; }
+        try Bytes::move(got, 0, text, from, ngot);
+        got_n = asked_n; got_text = asked_text; asked_nonce = 0;
+        if (got_n == Editor::n && got_text == try sum()) { try Complete::look(); try App::redraw(); }
+    }
+
+    bool answered(long number, int status, const Json1[] its, const byte[] text) {
+        bool good = status >= 200 && status < 300;
+        if (number == running && running != 0) {
+            running = 0;
+            if (good) { return true; }
+            if (App::chat == source_channel && Editor::n == 0 && nsource > 0) { try Editor::complete(0, 0, source, 0, nsource); }
+            fill(note, 0);
+            try Discord::reason(note, try Bytes::put(note, 0, "Server command failed: "), status, its, text);
+            try warn(note);
+            return true;
+        }
+        for (int i = 0; i < len(lists); i++) {
+            if (try lists[i].asked != number) { continue; }
+            if (good) {
+                int from = try its[1].at;
+                try lists[i].raw = try Store::put(text, from, try Model::span(its, text, 1) - from);
+            } else {                                            // not asked for again before /refresh: Discord allows few of these
+                try lists[i].raw = try Store::put("{}", 0, 2);
+                fill(note, 0);
+                try Discord::reason(note, try Bytes::put(note, 0, "Could not load server commands: "), status, its, text);
+                try warn(note);
+            }
+            if (Editor::n > 0) { try Complete::look(); try Paint::again(); }
+            try App::redraw();
+            return true;
+        }
+        return false;
+    }
+}
+
+module ServerCommandNews : Listeners(10) {
+    void heard(const Json1[] list, const byte[] src, int t, int d) { if (try Json::is(list, src, t, "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE")) { try ServerCommands::offered(list, src, d); } }
+}
+module ServerCommandWork : Works(42) {
+    void begin() { }
+    void step() { try ServerCommands::step(); }
+    int due() { return try ServerCommands::due(); }
 }

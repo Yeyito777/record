@@ -37,13 +37,17 @@ module Discord {
         byte note[512];
         int at = try Bytes::put(note, 0, what);
         at = try Bytes::put(note, at, ": ");
+        try reason(note, at, status, list, src);
+        try tell(note);
+    }
+    pub int reason(byte[] note, int at, int status, const Json1[] list, const byte[] src) {
         int message = try Json::get(list, src, 1, "message");
         if (status == 0) { at = try Bytes::put(note, at, "no answer from Discord"); }
         else if (status == 401) { at = try Bytes::put(note, at, "Discord rejected the token"); }
         else if (try Json::get(list, src, 1, "captcha_key") != 0) { at = try Bytes::put(note, at, "Discord asks for a CAPTCHA"); }
         else if (message != 0) { at = try Json::text(list, src, message, note, at, len(note) - 1); }
         else { at = try Bytes::put(note, at, "Discord returned "); at = try Bytes::put_number(note, at, status); }
-        try tell(note);
+        return at;
     }
 
     // ---- paths ----
@@ -172,7 +176,7 @@ module Discord {
         try Live::who(g, u);
     }
 
-    long nonce() {
+    pub long nonce() {
         long n = (utc_ms() - 1420070400000L) << 22;
         if (n <= last_nonce) { n = last_nonce + 1; }
         last_nonce = n;
@@ -252,20 +256,44 @@ module Discord {
         return at + n;
     }
 
+    // Both show at once, and are taken back if Discord refuses them.
+    pub Message@ unedited; pub Message@ unsent;     // the last one that was refused, until somebody cares
+    int as_it_is(Message@ m) { int n = try Store::get(try m.raw, body, 0, len(body)); return try Store::put(body, 0, n); }
+
     pub void edit(Message@ m, const byte[] words, int n) {
+        int was = try as_it_is(m);
+        int k = try Bytes::put(text, 0, "{\"id\":\""); k = try Bytes::put_number(text, k, m.id);
+        k = try Bytes::put(text, k, "\",\"edited_timestamp\":\""); k = try put_time(text, k, utc_ms() / 1000);
+        k = try Bytes::put(text, k, "\",\"content\":"); k = try Json::put(text, k, words, 0, n);
+        try read_small(try Bytes::put(text, k, "}"));
+        try Model::patch(small, text, 1);
         int at = try Bytes::put(body, 0, "{\"content\":");
         at = try Json::put(body, at, words, 0, n);
         at = try Bytes::put(body, at, "}");
         try message_route(m);
         Call@ a = try Api::ask(CALL_EDIT, "PATCH", path, body, at);
-        try a.about = m.channel.id; try a.more = m.id;
+        try a.about = m.channel.id; try a.more = m.id; try a.was = was;
     }
+    // Such as 2026-12-23T18:05:00+00:00.
+    int put_time(byte[] dst, int at, long when) {
+        long day = when / 86400; int second = (int)(when % 86400);
+        long z = day + 719468; long era = z / 146097; long doe = z - era * 146097;
+        long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        long doy = doe - (365 * yoe + yoe / 4 - yoe / 100); long mp = (5 * doy + 2) / 153;
+        int month = (int)(mp < 10 ? mp + 3 : mp - 9);
+        at = try Bytes::put_number(dst, at, yoe + era * 400 + (month < 3 ? 1 : 0));
+        at = try put_two(dst, at, '-', month); at = try put_two(dst, at, '-', (int)(doy - (153 * mp + 2) / 5 + 1));
+        at = try put_two(dst, at, 'T', second / 3600); at = try put_two(dst, at, ':', second / 60 % 60); at = try put_two(dst, at, ':', second % 60);
+        return try Bytes::put(dst, at, "+00:00");
+    }
+    int put_two(byte[] dst, int at, int before, int x) { try dst[at] = (byte)before; try dst[at + 1] = (byte)('0' + x / 10); try dst[at + 2] = (byte)('0' + x % 10); return at + 3; }
 
     pub void delete(Message@ m) {
         if (try m.state != MESSAGE_SENT) { try Model::drop_message(m); return; }
         try message_route(m);
         Call@ a = try Api::ask(CALL_DELETE, "DELETE", path, "", 0);
-        try a.about = m.channel.id; try a.more = m.id;
+        try a.about = m.channel.id; try a.more = m.id; try a.was = try as_it_is(m);
+        try gone(m.id);
     }
 
     int message_route(Message@ m) {
@@ -371,16 +399,21 @@ module Discord {
                 if (real != null) { try c.read = c.last; }
                 return;
             }
-            try refused("Not sent", status, list, src);
-            if (alive(m)) {
-                try m.state = MESSAGE_FAILED;
-                try Store::drop(try m.why);
-                try m.why = try Store::put(notice, len("Not sent: "), try Bytes::length(notice) - len("Not sent: "));
-            }
+            if (!alive(m)) { try refused("Not sent", status, list, src); return; }
+            try m.state = MESSAGE_FAILED;
+            try Store::drop(try m.why);
+            try m.why = try Store::put(text, 0, try reason(text, 0, status, list, src));
+            unsent = m;
         } else if (k == CALL_EDIT) {
-            if (good) { try Model::message_from(list, src, 1); } else { try refused("Not edited", status, list, src); }
+            if (good) { try Model::message_from(list, src, 1); return; }
+            try refused("Edit failed", status, list, src);
+            if (!alive(try Model::message(try a.more))) { return; }
+            try Model::put_back(try a.was, try a.more);
+            unedited = try Model::message(try a.more);
         } else if (k == CALL_DELETE) {
-            if (good || status == 404) { try gone(try a.more); } else { try refused("Not deleted", status, list, src); }
+            if (good || status == 404) { return; }
+            try refused("Not deleted", status, list, src);
+            if (alive(c) && try c.nmessages > 0) { try Model::put_back(try a.was, try a.more); }
         } else if (k == CALL_REACT) {
             if (!good) { try refused("No reaction", status, list, src); if (alive(c)) { try c.stale = true; } }
         } else if (k == CALL_READ) { if (!good) { try ack_bulk(try a.about, try a.more); } }
@@ -395,6 +428,7 @@ module Discord {
         if (!alive(g)) { g = null; }
         Channel@ c = try Model::channel(try id_of(list, src, d, "channel_id"));
         if (!alive(c)) { c = null; }
+        for (int i = 0; i < Listeners::count; i++) { try Listeners::heard(i, list, src, t, d); }
         if (try Json::is(list, src, t, "MESSAGE_CREATE")) { if (c != null) { try arrived(c, list, src, d); } }
         else if (try Json::is(list, src, t, "MESSAGE_UPDATE")) { try Model::patch(list, src, d); }
         else if (try Json::is(list, src, t, "MESSAGE_DELETE")) { try gone(try id_of(list, src, d, "id")); }

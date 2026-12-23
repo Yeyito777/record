@@ -22,9 +22,10 @@ module Rows {
                 p++; start = p; w = 0;
                 continue;
             }
-            Glyph g = try Width::next(Editor::words, p, Editor::n);
-            if (w + g.w > width && p > start) { try push(from, start); try push(to, p); start = p; w = 0; }
-            w += g.w; p += g.n;
+            int end = p + 1; int wide = 1;
+            if (try Editor::words[p] >= 128 || (end < Editor::n && try Editor::words[end] >= 128)) { end = try Motions::glyph_end(p); wide = try Width::of(Editor::words, p, end); }
+            if (w + wide > width && p > start) { try push(from, start); try push(to, p); start = p; w = 0; }
+            w += wide; p = end;
         }
     }
 
@@ -49,7 +50,7 @@ module Rows {
         if (row < 0) { row = 0; } if (row >= len(from)) { row = len(from) - 1; }
         if (row == c.row && !back) { return; }
         int start = try from[row]; int end = try to[row];
-        int p = try Width::fit(Editor::words, start, end, want);
+        int p = try Motions::glyph_start(try Width::fit(Editor::words, start, end, want));
         if (p >= end && end > start && (normal || (row + 1 < len(from) && try from[row + 1] == end))) { p = try Motions::glyph_before(end); }
         Editor::at = p;
     }

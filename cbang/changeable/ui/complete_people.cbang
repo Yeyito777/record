@@ -122,6 +122,10 @@ module Mentions : Sources(10) {
     }
     bool is(int i, int n, bool whole) { return try begins(list[i].token, n, whole) || try begins(list[i].nick, n, whole) || try begins(list[i].user, n, whole); }
 
+    // For others who want to go through them all: at(0) to at(many() - 1), in the order of the list.
+    pub int many() { try make(); return len(sorted); }
+    pub Someone at(int i) { return try list[try sorted[i]]; }
+
     // Who is meant by the name at words[a..b), or -1.
     int who(const byte[] words, int a, int b) {
         if (b - a > 46) { return -1; }

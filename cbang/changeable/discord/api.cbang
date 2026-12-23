@@ -6,6 +6,9 @@
 enum CallKind { CALL_GATEWAY, CALL_NEWEST, CALL_OLDER, CALL_NEWER, CALL_AROUND, CALL_PINS, CALL_SEND, CALL_EDIT, CALL_DELETE, CALL_REACT, CALL_READ, CALL_TYPING, CALL_ASKED, CALL_OTHER }
 enum CallState { CALL_WAITING, CALL_ASKING }
 
+// Somebody outside this directory who wants to hear all that Discord sends: t is what it is called, d what it says.
+registry Listeners { void heard(const Json1[] list, const byte[] src, int t, int d); }
+
 // Who asks for something with CALL_ASKED gets the answer here: it knows the Call by its number. status is 0 when none came.
 registry Answers { bool answered(long number, int status, const Json1[] list, const byte[] src); }     // whether it was its own
 
@@ -19,6 +22,7 @@ struct Call {
     int since;                      // time_ms() when it was last sent
     int not_before;                 // time_ms() before which it must not go out
     long about; long more;          // whatever `answered` needs to know what this was for
+    int was;                        // the message before it was edited or deleted, in the Store
 }
 
 struct Line { Http@ h; Call@ call; int got; int sent; int size; int idle_since; }
@@ -69,7 +73,7 @@ module Api {
     }
 
     void done(Call@ c) {
-        try Store::drop(try c.method); try Store::drop(try c.path); try Store::drop(try c.body);
+        try Store::drop(try c.method); try Store::drop(try c.path); try Store::drop(try c.body); try Store::drop(try c.was);
         try free c;
     }
 

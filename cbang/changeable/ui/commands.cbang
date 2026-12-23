@@ -39,6 +39,11 @@ module Typed {
 
     pub bool login(const byte[] src, int a, int b) { return b - a >= 6 && try Bytes::same(src, a, "/login", 0, 6) && try word_end(src, a, b) == a + 6; }
 
+    pub bool reacts(const byte[] src, int a, int b) {
+        int n = try word_end(src, a, b) - a;
+        return (n == 6 && try Bytes::same(src, a, "/react", 0, 6)) || (n == 8 && try Bytes::same(src, a, "/unreact", 0, 8));
+    }
+
     // Whether the prompt has this command in it, whatever follows.
     pub bool now(const byte[] name_of) {
         int n = try Bytes::length(name_of);

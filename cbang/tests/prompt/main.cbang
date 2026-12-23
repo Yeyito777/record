@@ -1,0 +1,330 @@
+// The prompt: its editor against the current client's, and what the program does with what is typed.
+module Edits {
+    byte all[4194304]; int n; int at; int wrong; int starts[9]; int ends[9]; byte got[65536];
+
+    void fields() {
+        for (int i = 0; i < 9; i++) { try starts[i] = 0; try ends[i] = 0; }
+        for (int i = 0; i < 8; i++) {
+            try starts[i] = at;
+            while (at < n && try all[at] != '\t' && try all[at] != '\n') { at++; }
+            try ends[i] = at; at++;
+        }
+    }
+    int number(int which) { int v = 0; for (int i = try starts[which]; i < try ends[which]; i++) { v = v * 10 + try all[i] - '0'; } return v; }
+    // \x01 stands for a line break
+    int text(int which) {
+        int m = 0;
+        for (int i = try starts[which]; i < try ends[which]; i++) { int c = try all[i]; try got[m] = (byte)(c == 1 ? '\n' : c); m++; }
+        return m;
+    }
+
+    void press(int c) {
+        Input e; e.kind = IN_KEY;
+        switch (c) {
+            case 'e': e.key = Keys::ESCAPE;
+            case 's': e.key = Keys::ENTER; e.mods = Keys::SHIFT;
+            case 'b': e.key = Keys::BACKSPACE;
+            case 'd': e.key = Keys::DELETE;
+            case 'l': e.key = Keys::LEFT;
+            case 'r': e.key = Keys::RIGHT;
+            case 'u': e.key = Keys::UP;
+            case 'n': e.key = Keys::DOWN;
+            case 'h': e.key = Keys::HOME;
+            case 'z': e.key = Keys::END;
+            case 't': e.key = Keys::TAB;
+            case 'L': e.key = 'l'; e.mods = Keys::CTRL;
+            case 'R': e.key = 'r'; e.mods = Keys::CTRL;
+        }
+        try Editor::key(e);
+    }
+
+    void one() {
+        try fields();
+        Rows::width = try number(0);
+        try Editor::clear(); try Clipboard::copy("cl ip", 0, 5, false);
+        Prompt::mode = MODE_NORMAL;
+        int m = try text(3);
+        try Editor::complete(0, Editor::n, got, 0, m);
+        Editor::at = try number(2);
+        if (try number(1) == 0) { try Editor::insert_mode(Editor::at); }
+        int i = try starts[4];
+        while (i < try ends[4]) {
+            if (try all[i] == 2) { try press(try all[i + 1]); i += 2; continue; }
+            int g = try Width::read(all, i, n);
+            Input e; e.kind = IN_KEY; e.text = g & 0xffffff; e.key = e.text;
+            try Editor::key(e);
+            i += g >> 24;
+        }
+        m = try text(7);
+        int mode = try number(5);
+        bool same = m == Editor::n && try Bytes::same(got, 0, Editor::words, 0, m) && Prompt::mode == (mode == 0 ? MODE_INSERT : mode == 1 ? MODE_NORMAL : mode == 2 ? MODE_VISUAL : MODE_LINES);
+        int where = Editor::at > Editor::n ? Editor::n : Editor::at;
+        if (same && where == try number(6)) { Look::good++; return; }
+        wrong++; Look::bad++;
+        if (wrong > 25) { return; }
+        try all[(try ends[7])] = 0; for (int k = try starts[0]; k < try ends[7]; k++) { if (try all[k] == 2) { try all[k] = '^'; } if (try all[k] == 1) { try all[k] = '|'; } }
+        byte line[2048]; try Bytes::move(line, 0, all, try starts[0], try ends[7] - try starts[0] < 2000 ? try ends[7] - try starts[0] : 2000);
+        print("WRONG", line);
+        fill(got, 0); try Bytes::move(got, 0, Editor::words, 0, Editor::n);
+        for (int k = 0; k < Editor::n; k++) { if (try got[k] == '\n') { try got[k] = '|'; } }
+        print("   got", (int)Prompt::mode, where, got);
+    }
+
+    // Some of them; whether that was all.
+    pub bool some() {
+        if (n == 0) { n = try asset_read("edits.txt", all); }
+        for (int i = 0; i < 300 && at < n; i++) { one() catch (e) { Look::bad++; wrong++; if (wrong < 25) { try all[(try ends[7])] = 0; print("FAILED", e, "at", at); } } }
+        if (at < n) { return false; }
+        try Editor::clear();
+        return true;
+    }
+}
+
+// What the fake Discord has as our settings.
+module Saved : Answers(99) {
+    pub byte hex[1024]; long asked;
+    pub void ask() { fill(hex, 0); asked = try (try Api::ask(CALL_ASKED, "GET", "/api/v9/test/settings", "", 0)).number; }
+    bool answered(long number, int status, const Json1[] list, const byte[] src) {
+        if (number != asked) { return false; }
+        try Json::text(list, src, try Json::get(list, src, 1, "hex"), hex, 0, 1000);
+        return true;
+    }
+    pub bool has(const byte[] what) { return try Bytes::has(hex, try Bytes::length(hex), what); }
+}
+
+module Test {
+    byte words[65536]; byte secret[256]; Message@ mine; Channel@ was;
+
+    bool prompt_is(const byte[] what) { return Editor::n == len(what) && try Bytes::same(Editor::words, 0, what, 0, len(what)); }
+    void enter(const byte[] what) { try Look::press(what, 0); try Look::tap(Keys::ENTER, 0); }
+    Message@ newest() { return try App::chat.newest; }
+    bool said(Message@ m, const byte[] what) { if (!alive(m)) { return false; } int n = try Chat::content(m, words); return try Bytes::is(words, 0, n, what); }
+
+    pub void step() {
+        int n = 0;
+        switch (Look::stage) {
+            case 0: Look::since = time_ms(); if (try Edits::some()) { try Look::next(); }
+            case 1:                                                 // sending
+                if (try Look::first()) { try App::go(try Model::channel(try Look::known("direct"))); return; }
+                if (try App::chat.asking || !(try Look::shows("Status: Online"))) { return; }
+                try Shortcuts::to(FOCUS_PROMPT);
+                try enter("  one :smile: two  ");
+                try Look::next();
+            case 2:
+                if (try (try newest()).state != MESSAGE_SENT || !(try said((try newest()), "one :smile: two"))) { return; }
+                try Look::check(Editor::n == 0, "nothing left in the prompt");
+                mine = try newest();
+                try Look::trick("incoming");
+                try Look::next();
+            case 3:                                                 // answering
+                if (!(try said((try newest()), "are you there?"))) { return; }
+                if (try Look::first()) { try Prompt::reply((try newest()), true); return; }
+                try Look::check(try Look::shows("↩ Replying: ") && try Look::shows("are you there? ─"), "whom it answers");
+                try Look::tap(Keys::BACKSPACE, 0);
+                try Look::next();
+            case 4:
+                if (try Look::first()) { return; }
+                try Look::check(!alive(Prompt::reply_to) && !(try Look::shows("Replying")), "backspace takes the reply away");
+                try Prompt::reply((try newest()), false);
+                try enter("yes");
+                try Look::next();
+            case 5:
+                if (try (try newest()).state != MESSAGE_SENT || !(try said((try newest()), "yes"))) { return; }
+                n = try Store::get(try (try newest()).raw, words, 0, len(words));
+                try Look::check(try Bytes::has(words, n, "message_reference"), "it is a reply");
+                try Look::check(!alive(Prompt::reply_to), "no more to answer");
+                try Prompt::edit(mine);
+                try Look::check(try prompt_is("one :smile: two"), "the text to edit");
+                try Look::press(" three", 0);
+                try Look::next();
+            case 6:
+                if (!(try Look::shows("✎ Editing: "))) { return; }
+                try Look::tap(Keys::ENTER, 0);
+                try Look::next();
+            case 7:
+                if (!(try said(mine, "one :smile: two three"))) { return; }
+                try Look::check(!alive(Prompt::editing) && Editor::n == 0, "editing is over");
+                try Look::trick("forbid");
+                try Look::next();
+            case 8:                                                 // refused: what was written comes back
+                if (try Look::first()) { return; }
+                if (time_ms() - Look::since < 300) { return; }
+                try Prompt::reply(mine, true);
+                try enter("never");
+                try Look::next();
+            case 9:
+                if (Editor::n == 0) { return; }
+                try Look::check(try prompt_is("never") && Prompt::reply_to == mine && try (try newest()).state == MESSAGE_FAILED, "a refused message is in the prompt again");
+                try Look::tap(Keys::ESCAPE, 0); try Editor::clear(); Prompt::reply_to = null;
+                try Look::trick("forbid");
+                try Look::next();
+            case 10:
+                if (try Look::first()) { return; }
+                if (time_ms() - Look::since < 300) { return; }
+                try Prompt::edit(mine); try Editor::clear();
+                try enter("other");
+                try Look::check(try said(mine, "other"), "an edit shows at once");
+                try Look::next();
+            case 11:
+                if (Editor::n == 0) { return; }
+                try Look::check(try prompt_is("other") && Prompt::editing == mine && try said(mine, "one :smile: two three") && try Look::shows("Edit failed: Missing Access"), "and is taken back if it is refused");
+                Prompt::editing = null; try Editor::clear();
+                try Look::press("draft", 0);
+                try Look::next();
+            case 12:                                                 // reacting, with a draft in the prompt
+                if (try Look::first()) { try Prompt::react(mine); try Look::press("hear", 0); return; }
+                if (!(try Look::shows(" Reacting: "))) { return; }
+                try Look::check(try Look::shows(":heart:"), "emojis are offered");
+                try Look::press("t:", 0); try Look::tap(Keys::ENTER, 0);
+                try Look::next();
+            case 13:
+                n = try Store::get(try mine.raw, words, 0, len(words));
+                if (!(try Bytes::has(words, n, "reactions"))) { return; }
+                try Look::check(try prompt_is("draft"), "the draft is back");
+                try Look::press("u", Keys::CTRL);                    // scrolls, and changes nothing here
+                try Look::tap(Keys::ESCAPE, 0);
+                try Look::press("cc/stat id", 0);
+                try Look::next();
+            case 14:                                                // commands, by parts of their words
+                if (!(try Look::shows("/status idle"))) { return; }
+                try Look::tap(Keys::ENTER, 0);
+                try Look::next();
+            case 15:
+                if (!(try Look::shows("Status: Idle"))) { return; }
+                try enter("/status quote gone fishing");
+                try Look::next();
+            case 16:
+                if (try Look::first()) { try Saved::ask(); return; }
+                if (Saved::hex[0] == 0) { return; }
+                if (!(try Saved::has("0a0469646c65")) || !(try Saved::has("676f6e652066697368696e67"))) { try Saved::ask(); return; }
+                try Look::check(try Saved::has("0a020805") && try Saved::has("1a04f09f8cb4") && try Saved::has("1a020801"), "what we do not know is kept");
+                try Look::check(!(try Saved::has("2101000000")), "and the time it ends is not");
+                try enter("/theme cerberus");
+                try Look::next();
+            case 17:
+                if (!(try Look::shows("Theme set to cerberus."))) { return; }
+                try enter("/theme whale");
+                try App::go(try Model::channel(try Look::known("text")));
+                try Look::press("@", 0);
+                try Look::next();
+            case 18:                                                // people
+                if (Complete::count == 0) { return; }
+                try Look::check(true, "people are offered");
+                try Look::tap(Keys::TAB, 0); try Look::tap(Keys::TAB, 0);
+                try Look::next();
+            case 19:
+                if (Editor::n < 3) { return; }
+                try Look::check(Complete::count > 0, "the list stays while it is gone through");
+                try Editor::clear();
+                try Look::press("see /etc/hostna", 0); try Look::tap(Keys::TAB, 0);
+                try Look::next();
+            case 20:                                                // files
+                if (!(try prompt_is("see /etc/hostname"))) { return; }
+                try Look::check(true, "a file's name");
+                try Editor::clear();
+                try Look::press("/@tu", 0);
+                try Look::next();
+            case 21:                                                // commands of a server
+                if (!(try Look::shows("Tune Box app"))) { return; }
+                try Look::tap(Keys::TAB, 0);
+                try Look::check(try prompt_is("/@tune_box"), "an app");
+                try Look::press(" qu", 0); try Look::tap(Keys::TAB, 0); try Look::press(" so", 0); try Look::tap(Keys::TAB, 0); try Look::press(" b", 0); try Look::tap(Keys::TAB, 0);
+                try Look::press(" ", 0); try Look::tap(Keys::TAB, 0);
+                try Look::check(try prompt_is("/@tune_box queue sort by --what="), "its command, group and option");
+                try Look::press("l", 0);
+                try Look::next();
+            case 22:
+                if (!(try Look::shows("--what=length"))) { return; }
+                try Look::tap(Keys::TAB, 0); try Look::tap(Keys::ENTER, 0);
+                try Look::next();
+            case 23:
+                if (!(try said((try newest()), "queue sort by what=\"length\""))) { return; }
+                try Look::check(Editor::n == 0, "it was run");
+                try enter("/tune_box play --volume=11 --song=x");
+                try Look::next();
+            case 24:
+                if (!(try Look::shows("--volume can be at most 10."))) { return; }
+                try Editor::clear();
+                try enter("/tune_box play --volume=3");
+                try Look::next();
+            case 25:
+                if (!(try Look::shows("Missing required option --song."))) { return; }
+                try Editor::clear();
+                try enter("/tune_box play --song='a \"b\" c' --loop=on --volume=3");
+                try Look::next();
+            case 26:
+                if (!(try said((try newest()), "play song=\"a \\\"b\\\" c\" loop=true volume=3"))) { return; }
+                try Look::check(true, "options as they are meant");
+                try enter("/tune_box play --song=nothing");
+                try Look::next();
+            case 27:
+                if (!(try Look::shows("Server command failed: "))) { return; }
+                try Look::check(try prompt_is("/tune_box play --song=nothing"), "it can be tried again");
+                try Editor::clear();
+                try Look::press("/tune_box find --title=singing", 0);
+                try Look::next();
+            case 28:                                                // what the app itself offers
+                if (!(try Look::shows("singing in the rain"))) { return; }
+                try Look::tap(Keys::TAB, 0); try Look::tap(Keys::TAB, 0);
+                try Look::check(try prompt_is("/tune_box find --title=singing-2"), "one of them");
+                try Editor::clear();
+                was = App::chat;
+                try enter("/thread plans for it");
+                try Look::next();
+            case 29:
+                if (App::chat == was) { return; }
+                try Look::check(try App::chat.sort == SORT_THREAD && try App::chat.parent == was.id, "a new thread is open");
+                try Look::tap(Keys::ESCAPE, 0);
+                try Look::press("K", 0);
+                try Look::next();
+            case 30:                                                // the keyboard goes around
+                if (App::focus != FOCUS_HISTORY) { return; }
+                try Look::press("n", Keys::CTRL);
+                try Look::press("m", Keys::CTRL);
+                try Look::next();
+            case 31:
+                if (App::side_open) { return; }
+                try Look::check(App::focus == FOCUS_PROMPT && Prompt::mode == MODE_INSERT, "back in the prompt");
+                try Look::press("m", Keys::CTRL);
+                try Look::next();
+            case 32:
+                if (App::focus != FOCUS_SIDE) { return; }
+                try Look::check(Prompt::mode == MODE_NORMAL, "no typing in the sidebar");
+                try Look::press("j", Keys::CTRL);
+                try Look::next();
+            case 33:                                                // out, and in again
+                if (App::focus != FOCUS_PROMPT) { return; }
+                copy(secret, Hosts::token);
+                try Look::press("i/logout", 0); try Look::tap(Keys::ENTER, 0);
+                try Look::next();
+        }
+    }
+
+    // While nobody is logged in.
+    pub void out() {
+        switch (Look::stage) {
+            case 34:
+                if (!(try Look::shows("Logged out."))) { return; }
+                try Look::check(Hosts::token[0] == 0 && !alive(App::chat) && count(Channel) == 0 && count(Message) == 0, "nothing stays");
+                try Look::press("/login not-a-token", 0); try Look::tap(Keys::ENTER, 0);
+                try Look::next();
+            case 35:
+                if (!(try Look::shows("Discord rejected the token"))) { return; }
+                try Look::check(!(try Look::shows("not-a-token")), "it is not shown");
+                try Look::press("/login ", 0); try Look::press(secret, 0); try Look::tap(Keys::ENTER, 0);
+                try Look::next();
+            case 36:
+                if (Live::state != LIVE_ON || Ready::busy || count(Channel) == 0) { return; }
+                try Look::check(try Look::shows("Logged In As: Demo User"), "in again");
+                try Look::check(len(Account::logins) == 1, "the login is remembered");
+                try Look::done();
+        }
+    }
+}
+
+void init() { try Look::begin("prompt:", 120, 40); }
+void tick() {
+    try App::step();
+    if (Look::stage > 33) { if (try Look::in_time()) { try Test::out(); } }
+    else if (try Look::ready()) { try Test::step(); }
+}

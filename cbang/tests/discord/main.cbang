@@ -181,9 +181,9 @@ module Test {
         } else if (stage == 8) {
             if (try direct.asking || time_ms() - since < 800) { return; }
             try check(try direct.held && try ordered(direct), "opened");
-            try expect_acks("Not edited: acks 1, lines 1", first);
+            try expect_acks("Edit failed: acks 1, lines 1", first);
             if (Discord::notices == 0) { return; }
-            try check(try Bytes::is(Discord::notice, 0, try Bytes::length(Discord::notice), "Not edited: acks 1, lines 1"), "marked as read once");
+            try check(try Bytes::is(Discord::notice, 0, try Bytes::length(Discord::notice), "Edit failed: acks 1, lines 1"), "marked as read once");
             try next();
         } else if (stage == 9) {
             if (first) { had = try direct.nmessages; latest = try direct.last; resumed = Live::resumes; try trick("cut"); }
@@ -232,7 +232,9 @@ module Test {
             if (time_ms() - since < 200) { return; }
             if (mine == null) { joined = Discord::notices; mine = try Discord::send(big, "no", 2, null, true); return; }
             if (try mine.state != MESSAGE_FAILED) { return; }
-            try check(Discord::notices == joined + 1 && try Bytes::is(Discord::notice, 0, try Bytes::length(Discord::notice), "Not sent: Missing Access"), "told why");
+            byte why[64];
+            int nwhy = try Store::get(try mine.why, why, 0, 64);
+            try check(Discord::notices == joined && Discord::unsent == mine && try Bytes::is(why, 0, nwhy, "Missing Access"), "told why");
             try Discord::post(mine);
             try next();
         } else if (stage == 16) {

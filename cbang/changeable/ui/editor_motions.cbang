@@ -13,7 +13,7 @@ module Motions {
 
     // The end of the glyph that begins at p. What the terminal draws side by side, a family or a
     // hand and its colour, is one glyph here all the same.
-    int glyph_end(int p) {
+    pub int glyph_end(int p) {
         while (p < Editor::n) {
             Glyph g = try Width::next(Editor::words, p, Editor::n);
             p += g.n;

@@ -14,11 +14,12 @@ module Live {
     pub LiveState state;
     pub Error why;                              // the last thing that went wrong
     pub byte presence[16];                      // "online", "idle", "dnd" or "invisible"
+    pub byte quote[1024]; pub byte quote_emoji[128]; pub long quote_id;         // the custom status, and its emoji with its id if it is no ordinary one
     pub int joins;                              // how often we started from nothing
     pub int resumes;
     Socket@ w;
     byte place[256]; byte resume_place[256];    // hosts
-    byte session[128];
+    pub byte session[128];
     bool counted; long seq;                     // of the last piece of news
     int beat_every; int beat_at; bool unanswered; int answered_at;
     int attempt; int not_before;
@@ -32,7 +33,7 @@ module Live {
 
     pub void start() {
         if (state != LIVE_OFF && state != LIVE_REFUSED) { return; }
-        if (presence[0] == 0) { copy(presence, "online"); }
+        if (presence[0] == 0) { copy(presence, "invisible"); }
         if (reader == null) { reader = try new JsonReader; }
         state = LIVE_FINDING;
         not_before = time_ms();
@@ -68,7 +69,7 @@ module Live {
         Model::changed++;
     }
 
-    void forget() { session[0] = 0; resume_place[0] = 0; counted = false; seq = 0; }
+    pub void forget() { session[0] = 0; resume_place[0] = 0; counted = false; seq = 0; }
 
     bool resumable() { return session[0] != 0 && time_ms() - answered_at <= 180000; }
 
@@ -215,12 +216,31 @@ module Live {
         state = LIVE_ON;
         attempt = 0;
         why = NoError;
-        try begin("{\"op\":3,\"d\":{\"status\":");
-        try add_text(presence);
-        try add(",\"since\":0,\"activities\":[],\"afk\":false}}");
-        try say();
+        try say_presence();
         try watch(shown);
         Model::changed++;
+    }
+
+    // Tells others what presence and quote are now.
+    pub void say_presence() {
+        if (state != LIVE_ON) { return; }
+        try begin("{\"op\":3,\"d\":{\"status\":");
+        try add_text(presence);
+        try add(",\"since\":0,\"activities\":");
+        try add_quote();
+        try add(",\"afk\":false}}");
+        try say();
+    }
+    void add_quote() {
+        if (quote[0] == 0 && quote_emoji[0] == 0) { try add("[]"); return; }
+        try add("[{\"name\":\"Custom Status\",\"type\":4,\"state\":");
+        try add_text(quote);
+        if (quote_emoji[0] != 0) {
+            try add(",\"emoji\":{");
+            if (quote_id != 0) { try add("\"id\":\""); try add_number(quote_id); try add("\","); }
+            try add("\"name\":"); try add_text(quote_emoji); try add("}");
+        }
+        try add("}]");
     }
 
     void beat() {
@@ -250,7 +270,9 @@ module Live {
         out_n = try Agent::put(out, out_n);
         try add("\",\"browser_version\":\"138.0.7204.251\",\"runtime_environment\":\"native\",\"client_build_number\":null,\"native_build_number\":null,\"client_event_source\":null,\"client_app_state\":\"unfocused\",\"is_fast_connect\":false},\"presence\":{\"status\":");
         try add_text(presence);
-        try add(",\"since\":null,\"activities\":[],\"afk\":false}}}");
+        try add(",\"since\":null,\"activities\":");
+        try add_quote();
+        try add(",\"afk\":false}}}");
         try say();
         fill(out, 0);                           // the token is in it
     }

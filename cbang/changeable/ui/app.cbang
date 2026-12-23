@@ -78,8 +78,7 @@ module App {
         try color_cursor();
         for (int i = 0; i < Works::count; i++) { try Works::begin(i); }
         if (try Config::number("test.port", 0) > 0) { try Config::text("test.host", Hosts::via); Hosts::port = try Config::number("test.port", 0); }      // ./demo
-        if (try Config::there("token")) { try Config::text("token", Hosts::token); }
-        if (Hosts::token[0] != 0) { try Live::start(); }
+        try Account::begin();
     }
 
     // Gives the terminal's cursor the colour of the theme.

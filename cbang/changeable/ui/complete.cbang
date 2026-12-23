@@ -17,6 +17,7 @@ registry Sources {
 module Complete {
     const int MOST = 4096;
     int rows[MOST]; pub int count; int source; int chosen; int from; int to;
+    pub int looks;                              // goes up with each list
     int name_wide; int about_wide;
     byte words[1024]; byte put[4096];
     bool tabbed;                                // it came up by Tab: the next key that types takes it away
@@ -52,7 +53,7 @@ module Complete {
 
     // The text or the cursor changed.
     pub void look() {
-        count = 0; chosen = -1;
+        count = 0; chosen = -1; looks++;
         if (App::focus != FOCUS_PROMPT || Prompt::mode != MODE_INSERT || Editor::at > Editor::n) { return; }
         for (int i = 0; i < Sources::count; i++) {
             count = 0;

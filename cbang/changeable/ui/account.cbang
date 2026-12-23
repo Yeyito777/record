@@ -1,0 +1,140 @@
+// Whose account this is: which one was used last, going over to another, and leaving it.
+//
+// Settings hold the token of the last one ("token") and those of all that were used here ("logins", an
+// object of names and tokens; until there is one, Record's saved-logins.json beside config.json).
+// A token is never shown, printed or put into a notice.
+struct Login { byte name[64]; byte token[256]; }
+
+module Account : Answers(10) {
+    pub Login logins[*];
+    byte before[256];                   // what a token that is being tried stands in for
+    long trying;                        // the Call that tries it
+    byte src[65536]; Json1 list[1024]; JsonReader@ reader;
+
+    pub void begin() {
+        try read_logins();
+        if (try Config::there("token")) { try Config::text("token", Hosts::token); }
+        if (Hosts::token[0] != 0) { try go_on(); }
+    }
+
+    bool same(const byte[] a, const byte[] b) { return try Bytes::is(a, 0, try Bytes::length(a), b); }
+
+    void go_on() { try Status::learn(); try Live::start(); }
+
+    void read_logins() {
+        int n = try Config::json("logins", src);
+        if (n == 0) {
+            byte path[1100];
+            try Config::beside(path, "saved-logins.json");
+            n = disk_read(path, 0, src) catch 0;
+        }
+        try resize(logins, 0);
+        if (n == 0 || n == len(src)) { return; }
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        if (try Json::parse(reader, src, list, len(list))) {
+            for (int each = try Json::first(list, 1); each != 0; each = try Json::next(list, each)) {
+                Login l; Json1 j = try list[each];
+                if (j.kind != JSON_TEXT || j.key_n >= len(l.name) || j.n >= len(l.token)) { continue; }
+                try Bytes::move(l.name, 0, src, j.key_at, j.key_n);
+                try Json::text(list, src, each, l.token, 0, len(l.token));
+                try push(logins, l);
+            }
+        }
+        fill(src, 0);
+    }
+
+    // The account's own name and token are kept, and an older token of it, or an older name of the token, is not.
+    void keep(const byte[] name) {
+        try Config::keep_text("token", Hosts::token, try Bytes::length(Hosts::token));
+        int at = try Bytes::put(src, 0, "{");
+        for (int i = 0; i <= len(logins); i++) {
+            Login l;
+            if (i < len(logins)) { l = try logins[i]; if (try same(l.name, name) || try same(l.token, Hosts::token)) { continue; } }
+            else { try Bytes::put(l.name, 0, name); try Bytes::put(l.token, 0, Hosts::token); }
+            if (at > 1) { try src[at] = ','; at++; }
+            at = try Json::put(src, at, l.name, 0, try Bytes::length(l.name));
+            try src[at] = ':';
+            at = try Json::put(src, at + 1, l.token, 0, try Bytes::length(l.token));
+        }
+        try src[at] = '}';
+        try Config::keep_json("logins", src, at + 1);
+        fill(src, 0);
+        try read_logins();
+    }
+
+    // Nothing of the account that was here stays.
+    void leave() {
+        try Live::stop(); try Live::forget();
+        trying = 0;
+        App::chat = null; try Live::watch(null);
+        for (Guild@ g in Guild) { try Model::drop_guild(g); }
+        for (Channel@ c in Channel) { try Model::drop_channel(c); }
+        Model::me = null;
+        try Prompt::moved();
+        try Status::forget();
+    }
+
+    // With a token, or the name of an account that was used here.
+    pub void login(const byte[] what, int n) {
+        byte token[256];
+        for (int i = 0; i < len(logins); i++) { Login l = try logins[i]; if (try Bytes::is(what, 0, n, l.name)) { copy(token, l.token); } }
+        if (token[0] == 0) {
+            if (n >= len(token)) { try App::tell("That is no token.", TONE_BAD); return; }
+            try Bytes::move(token, 0, what, 0, n);
+        }
+        if (Hosts::token[0] != 0) { copy(before, Hosts::token); }
+        if (!(try same(token, Hosts::token)) || Live::state == LIVE_REFUSED) { try leave(); } else { try Live::stop(); }
+        copy(Hosts::token, token);
+        try App::tell("Validating token with Discord…", TONE_MUTED);
+        trying = try (try Api::ask(CALL_ASKED, "GET", "/api/v9/users/@me", "", 0)).number;
+    }
+
+    bool answered(long number, int status, const Json1[] parts, const byte[] body) {
+        if (number != trying) { return false; }
+        trying = 0;
+        if (status == 200) {
+            byte name[64];
+            try Json::text(parts, body, try Json::get(parts, body, 1, "username"), name, 0, 63);
+            App::notice[0] = 0;
+            keep(name) catch (e) { try App::tell("Authenticated, but saving failed.", TONE_WARNING); }
+            try go_on();
+            return true;
+        }
+        byte note[512];
+        try Discord::reason(note, 0, status, parts, body);
+        try App::tell(note, TONE_BAD);
+        copy(Hosts::token, before);                                   // still the one of the settings
+        return true;
+    }
+
+    pub void logout() {
+        try leave();
+        fill(Hosts::token, 0); fill(before, 0);
+        try Config::keep_text("token", "", 0);
+        try App::tell("Logged out.", TONE_GOOD);
+    }
+
+    // Everything is asked for again.
+    pub void refresh() {
+        if (Hosts::token[0] == 0) { try App::tell("Login first with /login <token|username>.", TONE_WARNING); return; }
+        try Live::stop(); try Live::forget();
+        try ServerCommands::forget();
+        try go_on();
+    }
+
+    // Discord gives a new token in place of the old one from time to time.
+    pub void step() {
+        if (!Discord::token_changed || !alive(Model::me)) { return; }
+        Discord::token_changed = false;
+        byte name[64];
+        try Store::get(try Model::me.name, name, 0, 63);
+        try keep(name);
+    }
+}
+
+module AccountWork : Works(30) {
+    void begin() { }
+    void step() { try Account::step(); try Status::step(); }
+    int due() { return try Status::due(); }
+}

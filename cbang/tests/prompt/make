@@ -1,0 +1,4 @@
+#!/bin/sh
+# What the current client's editor makes of random keys. Usage: make DIR
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+exec "${BUN:-bun}" "$here/edits.ts" "$1"

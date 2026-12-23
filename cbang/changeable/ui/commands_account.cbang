@@ -1,0 +1,59 @@
+module LoginCommand : Commands(30) {
+    void name(byte[] dst) { copy(dst, "login"); }
+    void about(byte[] dst) { copy(dst, "Log in to Discord"); }
+    int words(byte[] dst) {
+        int at = 0;
+        for (int i = 0; i < len(Account::logins) && at < len(dst) - 100; i++) { Login l = try Account::logins[i]; at = try Bytes::put(dst, at, "!"); at = try Bytes::put(dst, at, l.name); at = try Bytes::put(dst, at, "\tsaved login\n"); }
+        return at;
+    }
+    void run(const byte[] rest, int n) {
+        int from = 0;                                           // "/login discord NAME" is the same as "/login NAME"
+        if (n > 8 && try Bytes::same(rest, 0, "discord ", 0, 8)) { from = 8; while (from < n && try Slash::blank(try rest[from])) { from++; } }
+        if (n == 0 || try Bytes::is(rest, 0, n, "discord") || try Bytes::is(rest, 0, n, "whatsapp") || try Bytes::is(rest, 0, n, "instagram")) { try Typed::usage("Usage: /login <token|username>"); return; }
+        byte what[512]; int at = 0;
+        for (int i = from; i < n && at < 511; i++) { int c = try rest[i]; try what[at] = (byte)c; at++; }
+        try Account::login(what, at);
+    }
+}
+
+module LogoutCommand : Commands(31) {
+    void name(byte[] dst) { copy(dst, "logout"); }
+    void about(byte[] dst) { copy(dst, "Log out of Discord"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) { if (n > 0) { try Typed::usage("Usage: /logout"); return; } try Account::logout(); }
+}
+
+module RefreshCommand : Commands(50) {
+    void name(byte[] dst) { copy(dst, "refresh"); }
+    void about(byte[] dst) { copy(dst, "Reload servers, channels, and messages"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) { if (n > 0) { try Typed::usage("Usage: /refresh"); return; } try Account::refresh(); }
+}
+
+module StatusCommand : Commands(190) {
+    void name(byte[] dst) { copy(dst, "status"); }
+    void about(byte[] dst) { copy(dst, "Set/show your Discord status"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "online\tShow as online\nidle\tShow as idle\ndnd\tShow as Do Not Disturb\ninvisible\tShow as offline\nquote\tSet/show your custom status quote\n"); }
+    bool is(const byte[] rest, int n, const byte[] a, const byte[] b, const byte[] c) { return try Bytes::is(rest, 0, n, a) || try Bytes::is(rest, 0, n, b) || try Bytes::is(rest, 0, n, c); }
+    void run(const byte[] rest, int n) {
+        if (n == 0) { if (Status::known) { try Typed::tell_both("Presence: ", Live::presence, TONE_MUTED); } else { try App::tell("Presence: unknown", TONE_MUTED); } return; }
+        int end = try Typed::word_end(rest, 0, n);
+        if (try Bytes::is(rest, 0, end, "quote")) {
+            int from = end;
+            while (from < n && try Slash::blank(try rest[from])) { from++; }
+            if (from == n) { if (Live::quote[0] != 0) { try Typed::say_both("Status quote: ", Live::quote); } else { try Typed::say("Status quote: none"); } return; }
+            if (try Bytes::is(rest, from, n - from, "clear")) { try Status::say("", 0); return; }
+            int long = 0;
+            for (int i = from; i < n; i++) { if ((try rest[i] & 0xc0) != 0x80) { long++; } }
+            if (long > 128) { try Typed::usage("Status quotes can be at most 128 characters."); return; }
+            byte text[600]; try Bytes::move(text, 0, rest, from, n - from);
+            try Status::say(text, n - from);
+            return;
+        }
+        if (try is(rest, n, "online", "1", "")) { try Status::set("online"); }
+        else if (try is(rest, n, "idle", "2", "")) { try Status::set("idle"); }
+        else if (try is(rest, n, "dnd", "3", "disturb")) { try Status::set("dnd"); }
+        else if (try is(rest, n, "invisible", "4", "offline")) { try Status::set("invisible"); }
+        else { try Typed::usage("Usage: /status [online|idle|dnd|invisible] | /status quote <text|clear>"); }
+    }
+}

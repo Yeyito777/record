@@ -3,6 +3,7 @@ module Paint {
     int from[*]; int to[*]; int ink[*];
     int text_seen; int model_seen; int ink_seen;
 
+    pub void again() { text_seen = 0; }          // what there is to know of the commands has changed
     void add(int a, int b, int which) { try push(from, a); try push(to, b); try push(ink, which); }
 
     // Finds them anew if anything changed.

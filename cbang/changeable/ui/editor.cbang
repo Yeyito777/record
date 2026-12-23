@@ -326,6 +326,7 @@ module Editor {
         try finish(try Motions::line_start(from));
     }
     void operate_motion(int does, int motion, int many) {
+        Rows::want = -1;
         if (motion == 'j' || motion == 'k') {
             Span s = try Motions::lines(at, motion == 'j' ? many : -many);
             if (s.from != try Motions::line_start(at) || s.to != try Motions::line_end(at)) { try operate_lines(does, s.from, s.to); }

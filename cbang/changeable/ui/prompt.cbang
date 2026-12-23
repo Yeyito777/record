@@ -10,6 +10,7 @@ module Prompt {
     pub Message@ reacting;                          // the one /react means: chosen in the history when it was left
     pub bool composing;                             // what is typed is a reaction to it, and the draft is put away
     Message@ was_reply; bool was_ping; Message@ was_editing;
+    byte tried[Editor::SIZE]; int ntried; Message@ tried_as; Message@ tried_to; bool tried_ping;      // what was sent last: it comes back if Discord refuses it
     int scroll;                                     // rows of the text that are above what is seen
     byte out[Editor::SIZE]; int nout; byte full[Editor::SIZE]; byte old[65536];
     Message@ spaced; int spaced_at;                 // Space was pressed once on it
@@ -249,6 +250,8 @@ module Prompt {
         }
         if (alive(editing)) { try send_edit(n); return; }
         if (from == end && Uploads::count == 0) { return; }
+        if (Uploads::count > 0 && end - from > 2 && try out[from] == '/' && try out[from + 1] == '@') { try App::tell("Commands of a server cannot take files yet.", TONE_WARNING); return; }
+        if (Uploads::count > 0 && try Typed::reacts(out, from, end)) { try App::tell("Remove attached images before sending a reaction.", TONE_WARNING); return; }
         int meant = try Slash::resolve(out, from, end, full);
         if (meant >= 0) { try Bytes::move(out, 0, full, 0, meant); from = 0; end = meant; }
         if (Uploads::count == 0 && end > from && try Typed::run(out, from, end)) { return; }
@@ -256,7 +259,7 @@ module Prompt {
         if (!(try may_send())) { return; }
         n = try Mentions::written(full, nout, out);
         if (Uploads::count > 0) { try Uploads::send(App::chat, out, n, reply_to, ping); }
-        else { try Discord::send(App::chat, out, n, reply_to, ping); }
+        else { try remember(try Discord::send(App::chat, out, n, reply_to, ping)); }
         reply_to = null;
         try clear();
         try Chat::scroll(3, 1);
@@ -275,9 +278,38 @@ module Prompt {
         nout = try Macros::expand(out, 0, n, full);
         if (!(try may_send())) { return; }
         int m = try Chat::content(editing, old);
-        if (m != nout || !(try Bytes::same(old, 0, full, 0, m))) { n = try Mentions::written(full, nout, out); try Discord::edit(editing, out, n); }
+        if (m != nout || !(try Bytes::same(old, 0, full, 0, m))) { n = try Mentions::written(full, nout, out); try Discord::edit(editing, out, n); try remember(editing); }
         editing = null;
         try Uploads::clear();
         try clear();
     }
+    void remember(Message@ m) { tried_as = m; tried_to = reply_to; tried_ping = ping; ntried = Editor::n; try Bytes::move(tried, 0, Editor::words, 0, ntried); }
+
+    // Discord did not take it: it is in the prompt again, but only where it was written and if nothing else is being written.
+    pub bool back(Message@ m, bool an_edit) {
+        if (m != tried_as || try m.channel != App::chat || Editor::n > 0 || composing || alive(editing) || alive(reply_to) || Uploads::count > 0) { return false; }
+        if (an_edit) { editing = m; } else { reply_to = alive(tried_to) ? tried_to : null; ping = tried_ping; }
+        try Editor::set(tried, 0, ntried);
+        return true;
+    }
+}
+
+module Refusals : Works(41) {
+    void begin() { }
+    void step() {
+        Message@ m = Discord::unedited; Discord::unedited = null;
+        if (alive(m)) { try Prompt::back(m, true); try App::redraw(); }
+        m = Discord::unsent; Discord::unsent = null;
+        if (!alive(m)) { return; }
+        if (!(try Prompt::back(m, false))) {
+            byte note[300];
+            int at = try Bytes::put(note, 0, "Message to ");
+            Channel@ c = try m.channel;
+            if (try c.name != 0) { try note[at] = '#'; at = try Store::get(try c.name, note, at + 1, 200); } else { at = try Bytes::put(note, at, "another conversation"); }
+            try Bytes::put(note, at, " failed to send; its text stays on the failed message.");
+            try App::tell(note, TONE_WARNING);
+        }
+        try App::redraw();
+    }
+    int due() { return -1; }
 }

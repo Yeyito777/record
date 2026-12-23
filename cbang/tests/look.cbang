@@ -11,7 +11,7 @@
 //
 // A stage that takes longer than 8 s is wrong, and the test ends with a picture of the screen in text.
 module Look {
-    pub int good; pub int bad; pub int stage; int since; bool over; bool entered;
+    pub int good; pub int bad; pub int stage; pub int since; bool over; bool entered;
     byte name[64]; byte line[8192]; byte truth[4096]; int ntruth; Json1 parts[64];
 
     pub void begin(const byte[] who, int cols, int rows) {
@@ -43,10 +43,12 @@ module Look {
         fail NotFound;
     }
 
-    pub bool ready() {
+    pub bool ready() { return try in_time() && Live::state == LIVE_ON && !Ready::busy; }
+    // The same whether or not we are connected.
+    pub bool in_time() {
         if (over) { return false; }
         if (time_ms() - since > 8000) { bad++; print("WRONG: nothing came of stage", stage, "connection", (int)Live::state, Live::why); try picture(); try done(); return false; }
-        return Live::state == LIVE_ON && !Ready::busy;
+        return true;
     }
 
     pub void next() { stage++; since = time_ms(); entered = false; }

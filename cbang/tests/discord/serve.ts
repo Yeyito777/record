@@ -24,7 +24,32 @@ const message = (channel: any, content: string) => ({
   mentions: [], attachments: [], embeds: [],
 });
 const json = (body: unknown, status = 200) => Response.json(body, { status });
+// the account's settings as the protobuf they are: field 11 has the presence, the custom status, and things of no concern to us
+let settings = Buffer.from("0a0208055a390a080a066f6e6c696e6512220a116f66666c696e652064656d6f206d6f64651a04f09f8cb4210100000000000000", "hex");
+settings = Buffer.concat([settings.subarray(0, 4), Buffer.from([0x5a, settings.length - 6 + 4]), settings.subarray(6), Buffer.from("1a020801", "hex")]);
+// the slash commands of two apps; one of them is only for channels we are not in
+const apps = { applications: [{ id: "900000000000000001", name: "Tune Box" }, { id: "900000000000000002", name: "Night Owl" }], application_commands: [
+  { id: "900000000000000011", application_id: "900000000000000001", version: "7", type: 1, name: "play", description: "Play a song", options: [
+    { type: 3, name: "song", description: "What to play", required: true, max_length: 40 }, { type: 4, name: "volume", description: "How loud", min_value: 1, max_value: 10 },
+    { type: 5, name: "loop", description: "Again and again" }, { type: 6, name: "for", description: "Whose song" }] },
+  { id: "900000000000000012", application_id: "900000000000000001", version: "7", type: 1, name: "queue", description: "What comes next", options: [
+    { type: 1, name: "show", description: "Show it" }, { type: 2, name: "sort", description: "Order it", options: [{ type: 1, name: "by", description: "By what", options: [
+      { type: 3, name: "what", description: "Name or length", required: true, choices: [{ name: "Name", value: "name" }, { name: "Length", value: "length" }] }] }] }] },
+  { id: "900000000000000013", application_id: "900000000000000001", version: "7", type: 1, name: "find", description: "Find a song", options: [{ type: 3, name: "title", description: "Its title", autocomplete: true }] },
+  { id: "900000000000000014", application_id: "900000000000000002", version: "1", type: 1, name: "hoot", description: "Hoot", nsfw: true },
+] };
+const interact = (payload: any) => {
+  const { data } = payload;
+  if (data.version !== data.application_command.version || !payload.session_id || !payload.nonce) return json({ message: "Invalid Form Body", code: 50035 }, 400);
+  const typed = (options: any[]): string => options.map((o) => o.options ? `${o.name} ${typed(o.options)}` : o.type < 3 ? o.name : `${o.name}=${JSON.stringify(o.value)}`).join(" ");
+  if (payload.type === 4) {
+    const word = data.options.find((o: any) => o.focused).value;
+    server.dispatch("APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE", { nonce: payload.nonce, choices: [{ name: `${word} in the rain`, value: `${word}-1` }, { name: `${word} at night`, value: `${word}-2` }] });
+  } else if (typed(data.options).includes("nothing")) return json({ message: "This app did not answer", code: 10062 }, 404);
+  else server.dispatch("MESSAGE_CREATE", message({ id: payload.channel_id }, `${data.name} ${typed(data.options)}`));
+};
 const tricks: Record<string, () => Response | void> = {
+  settings: () => json({ hex: settings.toString("hex") }),
   incoming: () => { const m = message(dm, "are you there?"); world.histories; server.dispatch("MESSAGE_CREATE", m); dm.last_message_id = m.id; },
   typing: () => server.dispatch("TYPING_START", { channel_id: dm.id, user_id: other.id, timestamp: Math.floor(Date.now() / 1000) }),
   cut: () => { missed = true; line?.ws.terminate(); },
@@ -59,9 +84,16 @@ const web = Bun.serve({
     if (path === "/api/v9/gateway") return json({ url: "wss://gateway.discord.gg" });
     if (request.headers.get("host") === "discord.com" && request.headers.get("authorization") !== DEMO_TOKEN) return json({ message: "401: Unauthorized" }, 401);
     if (path.startsWith("/api/v9/test/")) return tricks[path.slice(13)]!() ?? new Response(null, { status: 204 });
+    if (request.method === "PATCH" && /\/messages\/\d+$/.test(path) && refuse.length > 0) return refuse.shift()!();
     if (/\/messages$/.test(path) && refuse.length > 0) return refuse.shift()!();
     const body = request.method === "GET" || request.method === "DELETE" ? undefined : await request.text();
     if (body === "" && request.headers.has("content-type")) return json({ message: "The request body contains invalid JSON.", code: 50109 }, 400);
+    if (path === "/api/v9/users/@me/settings-proto/1") {
+      if (request.method === "PATCH") settings = Buffer.from(JSON.parse(body!).settings, "base64");
+      return json({ settings: settings.toString("base64") });
+    }
+    if (path.endsWith("/application-command-index")) return json(apps);
+    if (path === "/api/v9/interactions") return interact(JSON.parse(body!)) ?? new Response(null, { status: 204 });
     return server.fetch(`https://${request.headers.get("host")}${path}${url.search}`, { method: request.method, body, headers: { "content-type": request.headers.get("content-type") ?? "", authorization: request.headers.get("authorization") ?? "" } });
   },
   websocket: {
@@ -106,6 +138,7 @@ writeFileSync(`${dir}/truth.txt`, Object.entries({
   wide: wide.channel.id,
   middle: wide.messages[80].id,
   direct: dm.id,
+  text: world.guilds[0].channels.find((channel: any) => channel.type === 0).id,
   someone: other.id,
   left: world.guilds[1].id,
 }).map(([name, value]) => `${name} ${value}\n`).join(""));

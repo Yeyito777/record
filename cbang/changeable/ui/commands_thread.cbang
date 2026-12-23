@@ -1,0 +1,71 @@
+// /thread NAME: a thread of the message that is being answered, or one of the channel.
+module ThreadCommand : Commands(80) {
+    void name(byte[] dst) { copy(dst, "thread"); }
+    void about(byte[] dst) { copy(dst, "Create a thread, anchored to the active reply when present"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) {
+        int long = 0;
+        for (int i = 0; i < n; i++) { if ((try rest[i] & 0xc0) != 0x80) { long++; } }
+        if (long < 1 || long > 100) { try Typed::usage("Usage: /thread <name> (1-100 characters)"); return; }
+        try NewThread::ask(rest, n);
+    }
+}
+
+module NewThread : Answers(20) {
+    byte title[512]; int ntitle; Channel@ parent; Message@ of; bool ping;
+    long asking;
+    byte path[256]; byte body[4096]; byte note[1024];
+
+    pub void ask(const byte[] name, int n) {
+        Channel@ c = App::chat; Message@ m = alive(Prompt::reply_to) ? Prompt::reply_to : null;
+        if (Hosts::token[0] == 0) { try Typed::say("Login first with /login <token|username> to create a thread."); return; }
+        int kind = alive(c) && alive(try c.guild) ? try c.kind : -1;
+        if (m != null && kind != 0 && kind != 5) { try Typed::say("Open a server text or announcement channel before creating a thread from a message."); return; }
+        if (m == null && kind != 0) { try Typed::say("Open a server text channel before creating a thread."); return; }
+        if (m != null && try m.state != MESSAGE_SENT) { try Typed::say("Wait for that message to finish sending before creating a thread from it."); return; }
+        try Bytes::move(title, 0, name, 0, n); ntitle = n;
+        parent = c; of = m; ping = Prompt::ping;
+        Prompt::reply_to = null;
+        fill(path, 0);
+        int at = try Bytes::put(path, 0, "/api/v9/channels/");
+        at = try Bytes::put_number(path, at, try c.id);
+        if (m != null) { at = try Bytes::put(path, at, "/messages/"); at = try Bytes::put_number(path, at, try m.id); }
+        try Bytes::put(path, at, "/threads");
+        at = try Bytes::put(body, 0, "{\"name\":");
+        at = try Json::put(body, at, title, 0, ntitle);
+        at = try Bytes::put(body, at, ",\"auto_archive_duration\":1440,\"rate_limit_per_user\":0");
+        if (m == null) { at = try Bytes::put(body, at, ",\"type\":11"); }
+        at = try Bytes::put(body, at, "}");
+        asking = try (try Api::ask(CALL_ASKED, "POST", path, body, at)).number;
+    }
+
+    bool answered(long number, int status, const Json1[] list, const byte[] src) {
+        if (number != asking) { return false; }
+        asking = 0;
+        bool here = App::chat == parent && alive(parent);
+        if (status < 200 || status >= 300) {
+            if (here && Editor::n == 0) {                       // to be tried again
+                int at = try Bytes::put(note, 0, "/thread ");
+                try Bytes::move(note, at, title, 0, ntitle);
+                try Editor::complete(0, 0, note, 0, at + ntitle);
+            }
+            if (here && alive(of) && !alive(Prompt::reply_to)) { Prompt::reply_to = of; Prompt::ping = ping; }
+            fill(note, 0);
+            int at = try Bytes::put(note, 0, "Could not create thread: ");
+            try Discord::reason(note, at, status, list, src);
+            try Typed::say(note);
+            return true;
+        }
+        Channel@ c = try Model::channel_from(null, list, src, 1);
+        if (c == null || !here) { return true; }
+        try App::go(c);
+        if (of == null) {
+            fill(note, 0);
+            int at = try Bytes::put(note, 0, "Created thread “");
+            try Bytes::move(note, at, title, 0, ntitle);
+            try Bytes::put(note, at + ntitle, "”. Send the first message below.");
+            try Typed::say(note);
+        }
+        return true;
+    }
+}
