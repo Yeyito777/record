@@ -86,6 +86,7 @@ module Test {
                 try Look::same(b.w * 1000 + b.h, (try cases[i + 6]) * 1000 + try cases[i + 7], "columns and rows of a picture");
             }
             App::cell_w = 0; App::cell_h = 0;
+            App::side_open = false;             // its icons are pictures too
             Gallery::on = true; try App::redraw();
             try Look::next();
         } else if (Look::stage == 1) {
@@ -228,7 +229,7 @@ module Test {
             n = try Bytes::put(line, 0, "[{\"extensions\":[\"txt\"],\"command\":\"cp\",\"args\":[\"{path}\",\"");
             int k = try Downloads::full_path("sent/opened", path); try Bytes::move(line, n, path, 0, k);
             n = try Bytes::put(line, n + k, "\"]}]");
-            try Config::keep_json("openers", line, n);
+            try Config::keep_json("openers.rules", line, n);
             byte url[] = { 'h', 't', 't', 'p', 's', ':', '/', '/', 'c', 'd', 'n', '.', 'd', 'i', 's', 'c', 'o', 'r', 'd', 'a', 'p', 'p', '.', 'c', 'o', 'm', '/', 'a', 't', 't', 'a', 'c', 'h', 'm', 'e', 'n', 't', 's', '/', '1', '/', '2', '/', 'n', '.', 't', 'x', 't' };
             byte named[] = { 'n', '.', 't', 'x', 't' };
             file_remove("sent/opened") catch { }
