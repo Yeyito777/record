@@ -1,8 +1,111 @@
-// Pictures: loading, keeping, sending and placing them.
+// Pictures: loading, keeping, sending and placing them. What it draws over the chat can be looked at as
+// well: tests/pictures/look NAME shows it in the nested screen NAME.
+struct Seen { int placed; int dropped; int data; int cut; }     // codes in the last frame that drew something
+
+module Gallery : Overlays {
+    byte words[4096]; int nwords; int lines[8]; bool read;
+    pub bool on; pub int down; pub bool covered; pub bool broken; pub Picture@ large; pub Picture@ icon; pub Rect r;
+
+    void load() {
+        nwords = try asset_read("pictures.txt", words);
+        int k = 1;
+        for (int i = 0; i < nwords && k < 8; i++) { if (try words[i] == '\n') { try lines[k] = i + 1; k++; } }
+        read = true;
+    }
+    int number(int k) { return (int)(try long_number(k)); }
+    pub long long_number(int k) { long v = 0; for (int i = try lines[k]; try words[i] != '\n'; i++) { v = v * 10 + try words[i] - '0'; } return v; }
+    Picture@ get(int k) { return try Pictures::of(words, try lines[k], try lines[k + 1] - try lines[k] - 1); }
+
+    bool open() { return on; }
+    void draw(Rect screen, Rect chat, int prompt_row) {
+        if (!read) { try load(); }
+        try Screen::clip(3, 10, 30, 100);
+        try Screen::block(3, 10, 27, 90, try Theme::on(Theme::text, Theme::page));
+        int wide = try number(1); int tall = try number(2);
+        r = try Pictures::box(wide, tall, 60, 16);
+        large = try Pictures::fitting(words, 0, try lines[1] - 1, wide, tall, r);
+        icon = try get(3);
+        try Pictures::place(large, 5 + down, 12, r.h, r.w, false);
+        try Pictures::place(icon, 4, 80, 1, 2, false);
+        byte text[64]; int n = try Bytes::put(text, 0, "before ");
+        n = try Width::put(text, n, try Pictures::emoji(try long_number(4), false));
+        n = try Bytes::put(text, n, " after");
+        try Screen::text(28, 12, text, 0, n, try Theme::ink(Theme::text));
+        try Screen::text(29, 12, text, 0, n, try Theme::on(Theme::text, Theme::selected));
+        if (covered) { try Screen::block(8, 20, 3, 10, try Theme::on(Theme::text, Theme::ping)); try Screen::say(9, 21, "over it", try Theme::ink(Theme::text)); }
+        if (broken) { byte bad[] = { 'h', 't', 't', 'p', 's', ':', '/', '/', 'c', 'd', 'n', '.', 'd', 'i', 's', 'c', 'o', 'r', 'd', 'a', 'p', 'p', '.', 'c', 'o', 'm', '/', 'x' }; try gone_picture(bad); }
+    }
+    pub Picture@ nothing;
+    void gone_picture(const byte[] bad) { nothing = try Pictures::of(bad, 0, len(bad)); }
+    void key(Input e) { if (e.text == 'j') { down++; } if (e.text == 'k') { down--; } if (e.text == 'c') { covered = !covered; } }
+    void mouse(Input e, Hit h) { }
+}
+
 module Test {
+    Seen last; int frames; int first_id;
+
+    bool code_at(int i, const byte[] what) { return i + len(what) <= Screen::nout && try Bytes::same(Screen::out, i, what, 0, len(what)); }
+    void look() {
+        if (Screen::frames == frames) { return; }
+        frames = Screen::frames;
+        Seen s;
+        for (int i = 0; i < Screen::nout; i++) {
+            if (try Screen::out[i] != 27) { continue; }
+            if (try code_at(i, "\e_Ga=p")) { s.placed++; for (int k = i; try Screen::out[k] != '\\'; k++) { if (try code_at(k, ",x=")) { s.cut++; } } }
+            if (try code_at(i, "\e_Ga=d,d=i")) { s.dropped++; }
+        }
+        last = s;
+    }
+    Rect box(int w, int h, int cols, int rows) { return try Pictures::box(w, h, cols, rows); }
+
     pub void step() {
-        if (Look::stage == 0) { try Look::check(true, "began"); try Look::done(); }
+        try look();
+        if (Look::stage == 0) {
+            Rect b = try box(1600, 900, 72, 16);                    // cells of 8 x 16: 256 pixels high are 455 wide
+            try Look::same(b.w, 57, "columns of a wide picture"); try Look::same(b.h, 16, "its rows");
+            b = try box(100, 40, 72, 16);
+            try Look::same(b.w, 13, "columns of a small one"); try Look::same(b.h, 3, "its rows");
+            b = try box(20, 4000, 72, 16);
+            try Look::same(b.w, 1, "columns of a thin one"); try Look::same(b.h, 16, "its rows");
+            Gallery::on = true; try App::redraw();
+            try Look::next();
+        } else if (Look::stage == 1) {
+            if (PictureLayer::shown < 4) { return; }
+            try Look::check(try Gallery::large.there && try Gallery::icon.there, "both are in the terminal");
+            try Look::same(try Gallery::large.w, Gallery::r.w * 8, "it came in the size it is shown in");
+            try Look::same(PictureLayer::shown, 4, "two pictures and an emoji twice");
+            try App::redraw(); Gallery::covered = true;
+            try Look::next();
+        } else if (Look::stage == 2) {
+            if (PictureLayer::shown == 4) { return; }
+            try Look::same(last.dropped, 1, "the whole one is taken away");
+            try Look::same(last.placed, 4, "what is left of it");
+            try Look::same(last.cut, 4, "each a part of it");
+            Gallery::covered = false; Gallery::down = -6; try App::redraw();
+            try Look::next();
+        } else if (Look::stage == 3) {
+            if (PictureLayer::shown != 4) { return; }
+            try Look::same(last.dropped, 4, "the parts are taken away"); try Look::same(last.placed, 1, "one that goes on above the clip"); try Look::same(last.cut, 1, "and is cut there");
+            Screen::lost = true; try App::redraw();
+            try Look::next();
+        } else if (Look::stage == 4) {
+            if (last.placed != 4) { return; }
+            try PictureSender::missing(try Gallery::icon.id);
+            try Look::next();
+        } else if (Look::stage == 5) {
+            if (last.placed != 1 || !(try Gallery::icon.there)) { return; }
+            try Look::check(true, "one the terminal lost is sent again");
+            Gallery::broken = true; try App::redraw();
+            try Look::next();
+        } else if (Look::stage == 6) {
+            if (!alive(Gallery::nothing) || try Gallery::nothing.state != PICTURE_FAILED) { return; }
+            try Look::same(try Pictures::emoji_id(try Pictures::emoji(try Gallery::long_number(4), false)), try Gallery::long_number(4), "an emoji's number");
+            byte text[8]; int n = try Width::put(text, 0, try Pictures::emoji(77L, true));
+            try Look::same(try Width::of(text, 0, n), 2, "its columns"); try Look::check(try Pictures::emoji_moves(try Pictures::emoji(77L, true)), "that it moves");
+            try Look::done();
+        }
     }
 }
+
 void init() { try Look::begin("pictures:", 120, 40); }
 void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

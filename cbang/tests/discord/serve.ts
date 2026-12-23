@@ -109,5 +109,9 @@ writeFileSync(`${dir}/truth.txt`, Object.entries({
   someone: other.id,
   left: world.guilds[1].id,
 }).map(([name, value]) => `${name} ${value}\n`).join(""));
+// addresses of pictures, one in a line: a large attachment and its size, a server's icon, an emoji's id
+const pictures = channels.flatMap((channel: any) => (server as any).history(channel.id) ?? []).flatMap((m: any) => m.attachments ?? []).filter((a: any) => a.content_type === "image/png" && a.width > 700);
+const iconed = world.guilds.find((guild: any) => guild.icon);
+writeFileSync(`${dir}/pictures.txt`, [pictures[0].url, pictures[0].width, pictures[0].height, `https://cdn.discordapp.com/icons/${iconed.id}/${iconed.icon}.png?size=64`, [...world.emojisById.keys()][0]].join("\n") + "\n");
 writeFileSync(`${dir}/token.txt`, DEMO_TOKEN);
 writeFileSync(`${dir}/ready`, "1");
