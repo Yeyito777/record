@@ -1,0 +1,39 @@
+// One page from each of a few well-known sites, whose certificates come from different authorities.
+module Test {
+    int which; int good; int bad; int got; int began; int worst;
+    byte back[8000000]; byte host[64];
+    Http@ h;
+
+    bool site() {
+        fill(host, 0);
+        if (which == 0) { copy(host, "example.com"); } else if (which == 1) { copy(host, "www.cloudflare.com"); }
+        else if (which == 2) { copy(host, "www.google.com"); } else if (which == 3) { copy(host, "github.com"); }
+        else if (which == 4) { copy(host, "www.wikipedia.org"); } else if (which == 5) { copy(host, "letsencrypt.org"); }
+        else if (which == 6) { copy(host, "wrong.host.badssl.com"); }
+        else { return false; }
+        return true;
+    }
+
+    pub void step() {
+        if (h == null) {
+            if (!(try site())) { print("internet:", good, "right,", bad, "wrong"); quit(); return; }
+            h = try Web::open(host);
+            try Web::start(h, "GET", "/", "User-Agent: curl/8\nAccept: */*\n", -1);
+            got = 0; began = time_ms(); worst = 0;
+        }
+        int before = tick_us();
+        got += try Web::read(h, back, got, len(back));
+        if (tick_us() - before > worst) { worst = tick_us() - before; }
+        HttpState s = try h.state;
+        if (s != HTTP_DONE && s != HTTP_FAILED) { return; }
+        bool ok = s == HTTP_DONE && try h.status >= 200 && try h.status < 500;
+        if (which == 6) { ok = s == HTTP_FAILED; }
+        print(host, try h.state, try h.why, try h.status, "bytes", got, "ms", time_ms() - began, "tls", try h.t.alert);
+        if (ok) { good++; } else { bad++; }
+        try Web::close(h);
+        h = null;
+        which++;
+    }
+}
+void init() { }
+void tick() { Test::step() catch (e) { print("stopped:", e); quit(); } }

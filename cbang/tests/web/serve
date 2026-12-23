@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""An HTTP and a WebSocket server for tests/web. Usage: serve DIR"""
+import base64, datetime as dt, gzip, hashlib, os, random, socket, ssl, struct, sys, threading, zlib
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from cryptography.hazmat.primitives import hashes, serialization as ser
+from cryptography.hazmat.primitives.asymmetric import ec
+D = sys.argv[1]; NOW = dt.datetime.now(dt.timezone.utc)
+key = ec.generate_private_key(ec.SECP256R1()); name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "web test")])
+cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(5)
+        .not_valid_before(NOW - dt.timedelta(1)).not_valid_after(NOW + dt.timedelta(9))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("web.test")]), False).sign(key, hashes.SHA256()))
+n = name.public_bytes(); k = key.public_key().public_bytes(ser.Encoding.DER, ser.PublicFormat.SubjectPublicKeyInfo)
+open(D + "/roots.bin", "wb").write(struct.pack(">H", len(n)) + n + struct.pack(">H", len(k)) + k)
+pem = D + "/../../data/web.pem"
+open(pem, "wb").write(key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()) + cert.public_bytes(ser.Encoding.PEM))
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(pem)
+# the client knows this text too: line after line of a counter
+text = b"".join(b"line %d of the text\n" % i for i in range(12000))
+def chunks(b, r):
+    out = b""; i = 0
+    while i < len(b):
+        n = r.randint(1, 9000); piece = b[i:i + n]; i += n
+        out += b"%x%s\r\n" % (len(piece), r.choice([b"", b";note=1"])) + piece + b"\r\n"
+    return out + b"0\r\n" + r.choice([b"", b"X-After: 1\r\n"]) + b"\r\n"
+def http(c, f, first):
+    r = random.Random(1); line = first
+    while line:
+        method, path, _ = line.decode().split(" "); h = {}
+        while (l := f.readline().strip()): a, b = l.decode().split(":", 1); h[a.lower()] = b.strip()
+        body = f.read(int(h.get("content-length", 0)))
+        assert h["host"] == "web.test"
+        def say(head, b=b"", status=b"200 OK"): c.sendall(b"HTTP/1.1 " + status + b"\r\nX-Path: " + path.encode() + b"\r\n" + head + b"\r\n" + (b if method != "HEAD" else b""))
+        size = lambda b: b"Content-Length: %d\r\n" % len(b)
+        z = gzip.compress(text); Z = b"Content-Encoding: gzip\r\n"; C = b"Transfer-Encoding: chunked\r\n"
+        if path == "/length": say(size(text), text)
+        elif path == "/chunked": say(C, chunks(text, r))
+        elif path == "/gzip": say(size(z) + Z, z)
+        elif path == "/both": say(C + Z, chunks(z, r))
+        elif path == "/empty": say(b"", status=b"204 No Content")
+        elif path == "/emptygzip": say(b"Content-Length: 0\r\n" + Z)
+        elif path == "/note": c.sendall(b"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n"); say(size(text), text, b"404 Not Found")
+        elif path == "/echo": say(size(body), body)
+        elif path == "/agent": b = h.get("x-mine", "").encode(); say(size(b), b)
+        elif path == "/until": say(b"", text); c.unwrap(); return
+        elif path == "/bye": say(size(text) + b"Connection: close\r\n", text); c.unwrap(); return
+        elif path == "/cut": say(size(text), text[:-1]); c.unwrap(); return
+        elif path == "/cutgzip": say(size(z[:-3000]) + Z, z[:-3000])
+        elif path == "/cutuntil": say(b"", text); c._sslobj = None; return      # gone without a goodbye
+        elif path == "/badchunk": say(C, b"zz\r\nabc\r\n0\r\n\r\n")
+        elif path == "/badgzip": say(size(text) + Z, text)
+        elif path == "/head": say(size(text), text)
+        line = f.readline()
+def ws(c, f, first):
+    r = random.Random(2); h = {}
+    while (l := f.readline().strip()): a, b = l.decode().split(":", 1); h[a.lower()] = b.strip()
+    accept = base64.b64encode(hashlib.sha1(h["sec-websocket-key"].encode() + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+    if b"/wrongkey" in first: accept = b"A" + accept[1:]
+    if b"/refuse" in first: c.sendall(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n"); return
+    c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+    def frame(kind, b, last=True):
+        n = len(b); head = bytes([kind | (128 if last else 0)]) + (bytes([n]) if n < 126 else b"\x7e" + struct.pack(">H", n) if n < 65536 else b"\x7f" + struct.pack(">Q", n))
+        return head + b
+    def get():
+        a, b = f.read(2); n = b & 127
+        if n == 126: n = struct.unpack(">H", f.read(2))[0]
+        assert b & 128; m = f.read(4); return a & 15, bytes(x ^ m[i & 3] for i, x in enumerate(f.read(n)))
+    if b"/cutline" in first: c.sendall(frame(1, b"half")[:-2]); c.unwrap(); return
+    if b"/masked" in first: c.sendall(b"\x81\x81abcde"); get(); return
+    # a compressed stream like Discord's: every message in pieces, with pings between
+    pack = zlib.compressobj()
+    for i in range(300):
+        m = pack.compress(b"message %d " % i + b"x" * (i * i % 3000)) + pack.flush(zlib.Z_SYNC_FLUSH)
+        cut = sorted(r.randint(0, len(m)) for _ in range(i % 4)); parts = [m[a:b] for a, b in zip([0] + cut, cut + [len(m)])]
+        for j, p in enumerate(parts):
+            c.sendall(frame(2 if j == 0 else 0, p, j == len(parts) - 1))
+            if j == 0 and i % 50 == 0: c.sendall(frame(9, b"ping%d" % i)); 
+    for i in range(0, 300, 50): kind, b = get(); assert (kind, b) == (10, b"ping%d" % i), (kind, b)
+    big = r.randbytes(200000); c.sendall(frame(2, zlib.compress(b"")))
+    for i in range(20):                                         # what the client sends comes back
+        kind, b = get(); assert kind == 1; c.sendall(frame(1, b))
+    c.sendall(frame(8, struct.pack(">H", 4004) + b"Authentication failed")); kind, b = get(); assert (kind, b) == (8, b"\x0f\xa4"), (kind, b)
+def serve(c):
+    try:
+        c = ctx.wrap_socket(c, server_side=True); f = c.makefile("rb"); first = f.readline()
+        (ws if b"/ws" in first else http)(c, f, first)
+    except Exception as e: print(type(e).__name__, e, file=sys.stderr)
+    finally: c.close()
+s = socket.create_server(("127.0.0.1", 0)); open(D + "/port.txt", "w").write(str(s.getsockname()[1])); open(D + "/ready", "w").write("1")
+while True: threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()

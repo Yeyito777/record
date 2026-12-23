@@ -1,0 +1,302 @@
+// JSON. A text is read once into a flat list of values, which then point into
+// the text:
+//
+//     JsonReader@ r = try new JsonReader;
+//     try Json::begin(r, from, end);
+//     while (!(try Json::parse(r, src, list, steps))) { ... }    // may take several ticks
+//     int user = try Json::get(list, src, 1, "user");            // value 1 is the whole text
+//     long id = try Json::id(list, src, try Json::get(list, src, user, "id"));
+//
+// A value is its place in the list. 0 stands for one that is not there, and
+// everything can be asked of it: it has no members and is null, 0 and "".
+// So a chain of `get`s needs no checks along the way.
+//
+//     int each = try Json::first(list, a);  while (each != 0) { ...; each = try Json::next(list, each); }
+//
+// goes through an array or an object; Json::key_is tells an object's members apart.
+
+error BadJson;
+
+enum JsonKind { JSON_NONE, JSON_NULL, JSON_FALSE, JSON_TRUE, JSON_NUMBER, JSON_TEXT, JSON_ARRAY, JSON_OBJECT }
+
+struct Json1 {
+    JsonKind kind;
+    int at; int n;          // where in the text it is, without quotes; for arrays and objects n counts what they hold
+    int key_at; int key_n;  // its name, inside an object
+    int next;               // the value after it in the same array or object, or 0
+}
+
+struct JsonRead {
+    int at; int end;
+    int used;               // of the list, counting value 0
+    int inside[64];         // the arrays and objects being read, outermost first
+    int before[64];         // the last value read in each
+    int deep;
+    int key_at; int key_n;
+    int want;               // what may come next: 0 a value, 1 a value or ']', 2 a name or '}', 3 a name, 4 ',' or an end, 5 nothing
+}
+
+module Json {
+    pub void begin(JsonReader@ box, int from, int end) {
+        JsonRead r;
+        r.at = from; r.end = end; r.used = 1;
+        try box.r = r;
+    }
+
+    int skip(const byte[] src, int at, int end) {
+        while (at < end) {
+            int c = try src[at];
+            if (c != ' ' && c != '\n' && c != Bytes::CR && c != '\t') { break; }
+            at++;
+        }
+        return at;
+    }
+
+    // Where the text that begins at `at` ends: the place of its closing quote.
+    int quote(const byte[] src, int at, int end) {
+        while (at < end) {
+            int c = try src[at];
+            if (c == '"') { return at; }
+            at += c == '\\' ? 2 : 1;
+        }
+        fail BadJson;
+    }
+
+    // Reads on for up to `steps` values; true once the whole text is read.
+    pub bool parse(JsonReader@ box, const byte[] src, Json1[] list, int steps) {
+        JsonRead r = try box.r;
+        if (r.used == 1) { Json1 none; try list[0] = none; }
+        int at = r.at; int end = r.end;
+        for (int step = 0; step < steps && r.want != 5; step++) {
+            at = try skip(src, at, end);
+            if (at >= end) { fail BadJson; }
+            int c = try src[at];
+            int parent = r.deep == 0 ? 0 : try r.inside[r.deep - 1];
+            if (r.want == 4 || (c == ']' && r.want == 1) || (c == '}' && r.want == 2)) {
+                bool object = try list[parent].kind == JSON_OBJECT;
+                at++;
+                if (c == ',' && r.want == 4) { r.want = object ? 3 : 0; continue; }
+                if (c != (object ? '}' : ']')) { fail BadJson; }
+                r.deep--;
+                r.want = r.deep == 0 ? 5 : 4;
+                continue;
+            }
+            if (r.want == 2 || r.want == 3) {
+                if (c != '"') { fail BadJson; }
+                r.key_at = at + 1;
+                at = try quote(src, at + 1, end);
+                r.key_n = at - r.key_at;
+                at = try skip(src, at + 1, end);
+                if (at >= end || try src[at] != ':') { fail BadJson; }
+                at = try skip(src, at + 1, end);
+                if (at >= end) { fail BadJson; }
+                c = try src[at];
+            }
+            // a value
+            int me = r.used;
+            if (me >= len(list)) { fail TooBig; }
+            r.used++;
+            Json1 v;
+            v.at = at; v.key_at = r.key_at; v.key_n = r.key_n;
+            r.key_n = 0;
+            if (r.deep > 0) {
+                try list[parent].n += 1;
+                int last = try r.before[r.deep - 1];
+                if (last != 0) { try list[last].next = me; }
+                try r.before[r.deep - 1] = me;
+            }
+            r.want = r.deep == 0 ? 5 : 4;
+            if (c == '{' || c == '[') {
+                if (r.deep == 64) { fail BadJson; }
+                v.kind = c == '{' ? JSON_OBJECT : JSON_ARRAY;
+                try r.inside[r.deep] = me; try r.before[r.deep] = 0;
+                r.deep++;
+                r.want = c == '{' ? 2 : 1;
+                at++;
+            } else if (c == '"') {
+                v.kind = JSON_TEXT; v.at = at + 1;
+                at = try quote(src, at + 1, end);
+                v.n = at - v.at;
+                at++;
+            } else {
+                int from = at;
+                while (at < end) {
+                    int d = try src[at];
+                    if (d == ',' || d == '}' || d == ']' || d <= ' ') { break; }
+                    at++;
+                }
+                v.n = at - from;
+                v.kind = c == 't' ? JSON_TRUE : c == 'f' ? JSON_FALSE : c == 'n' ? JSON_NULL : JSON_NUMBER;
+                if (v.kind == JSON_NUMBER) { if (c != '-' && (c < '0' || c > '9')) { fail BadJson; } }
+                else if (!(try text_is(src, from, v.n, c == 't' ? 0 : c == 'f' ? 1 : 2))) { fail BadJson; }
+            }
+            try list[me] = v;
+        }
+        if (r.want == 5) { if (try skip(src, at, end) != end) { fail BadJson; } }
+        r.at = at;
+        try box.r = r;
+        return r.want == 5;
+    }
+
+    bool text_is(const byte[] src, int at, int n, int which) {
+        if (which == 0) { return n == 4 && try Bytes::same(src, at, "true", 0, 4); }
+        if (which == 1) { return n == 5 && try Bytes::same(src, at, "false", 0, 5); }
+        return n == 4 && try Bytes::same(src, at, "null", 0, 4);
+    }
+
+    // ---- finding values ----
+
+    pub int first(const Json1[] list, int v) {
+        JsonKind k = try list[v].kind;
+        return (k == JSON_OBJECT || k == JSON_ARRAY) && try list[v].n > 0 ? v + 1 : 0;
+    }
+
+    pub int next(const Json1[] list, int v) { return try list[v].next; }
+
+    pub bool key_is(const Json1[] list, const byte[] src, int v, const byte[] name) {
+        Json1 j = try list[v];
+        return j.key_n == len(name) && try Bytes::same(src, j.key_at, name, 0, j.key_n);
+    }
+
+    // The member of an object with this name. Discord's names never need escapes, so they are compared as written.
+    pub int get(const Json1[] list, const byte[] src, int v, const byte[] name) {
+        if (try list[v].kind != JSON_OBJECT) { return 0; }
+        int each = try first(list, v);
+        while (each != 0) {
+            if (try key_is(list, src, each, name)) { return each; }
+            each = try list[each].next;
+        }
+        return 0;
+    }
+
+    // How many values an array or object holds, or how long a text is as written.
+    pub int count(const Json1[] list, int v) { return try list[v].n; }
+
+    // ---- what they are ----
+
+    pub bool there(const Json1[] list, int v) { return try list[v].kind != JSON_NONE && try list[v].kind != JSON_NULL; }
+    pub bool yes(const Json1[] list, int v) { return try list[v].kind == JSON_TRUE; }
+
+    // A whole number, also one written as text, as Discord writes its ids.
+    pub long id(const Json1[] list, const byte[] src, int v) {
+        Json1 j = try list[v];
+        if (j.kind != JSON_NUMBER && j.kind != JSON_TEXT) { return 0; }
+        long x = 0; int i = 0;
+        bool minus = j.n > 0 && try src[j.at] == '-';
+        if (minus) { i = 1; }
+        while (i < j.n) {
+            int d = try src[j.at + i] - '0';
+            if (d < 0 || d > 9) { break; }
+            x = x * 10 + d;
+            i++;
+        }
+        return minus ? -x : x;
+    }
+
+    pub int number(const Json1[] list, const byte[] src, int v) { return (int)(try id(list, src, v)); }
+
+    // With a fraction and an exponent, if it has them.
+    pub double real(const Json1[] list, const byte[] src, int v) {
+        Json1 j = try list[v];
+        double x = 0; int i = 0; int point = 0; int power = 0; bool minus = false; bool down = false; int part = 0;
+        if (j.kind != JSON_NUMBER && j.kind != JSON_TEXT) { return 0; }
+        while (i < j.n) {
+            int c = try src[j.at + i];
+            i++;
+            if (c == '-') { if (part == 2) { down = true; } else { minus = true; } }
+            else if (c == '.') { part = 1; }
+            else if (c == 'e' || c == 'E') { part = 2; }
+            else if (c >= '0' && c <= '9') {
+                if (part == 2) { if (power < 400) { power = power * 10 + c - '0'; } }
+                else { x = x * 10 + (c - '0'); if (part == 1) { point++; } }
+            }
+        }
+        x = x * pow(10.0d, (double)((down ? -power : power) - point));
+        return minus ? -x : x;
+    }
+
+    int hex(const byte[] src, int at) {
+        int x = 0;
+        for (int i = 0; i < 4; i++) {
+            int c = try Bytes::lower(try src[at + i]);
+            int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (d < 0) { fail BadJson; }
+            x = x * 16 + d;
+        }
+        return x;
+    }
+
+    // Copies a text into dst[at..limit) as UTF-8 with its escapes undone and returns where it ends.
+    // One too long for the room is cut between characters.
+    pub int text(const Json1[] list, const byte[] src, int v, byte[] dst, int at, int limit) {
+        Json1 j = try list[v];
+        if (j.kind != JSON_TEXT) { return at; }
+        int i = j.at; int end = j.at + j.n;
+        while (i < end) {
+            int c = try src[i];
+            if (c != '\\') {
+                int n = c < 128 ? 1 : c < 224 ? 2 : c < 240 ? 3 : 4;
+                if (at + n > limit || i + n > end) { break; }
+                for (int k = 0; k < n; k++) { try dst[at + k] = try src[i + k]; }
+                at += n; i += n;
+                continue;
+            }
+            if (i + 1 >= end) { break; }
+            c = try src[i + 1];
+            i += 2;
+            if (c == 'u') {
+                if (i + 4 > end) { fail BadJson; }
+                c = try hex(src, i);
+                i += 4;
+                if (c >= 0xd800 && c < 0xdc00 && i + 6 <= end && try src[i] == '\\' && try src[i + 1] == 'u') {
+                    int low = try hex(src, i + 2);
+                    if (low >= 0xdc00 && low < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00; i += 6; }
+                }
+                if (c >= 0xd800 && c < 0xe000) { c = 0xfffd; }      // half a character
+            } else { c = c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? Bytes::CR : c == 'b' ? 8 : c == 'f' ? 12 : c; }
+            int size = c < 128 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+            if (at + size > limit) { break; }
+            at = try utf8(dst, at, c);
+        }
+        return at;
+    }
+
+    pub int utf8(byte[] dst, int at, int c) {
+        if (c < 128) { try dst[at] = (byte)c; return at + 1; }
+        int size = c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+        for (int k = size - 1; k > 0; k--) { try dst[at + k] = (byte)(0x80 | (c & 63)); c = c >> 6; }
+        try dst[at] = (byte)((size == 2 ? 0xc0 : size == 3 ? 0xe0 : 0xf0) | c);
+        return at + size;
+    }
+
+    // Whether a text says exactly this (which must not need escapes).
+    pub bool is(const Json1[] list, const byte[] src, int v, const byte[] what) {
+        Json1 j = try list[v];
+        return j.kind == JSON_TEXT && j.n == len(what) && try Bytes::same(src, j.at, what, 0, j.n);
+    }
+
+    // ---- writing ----
+
+    // Writes src[from..from + n) as a JSON text, quotes and all, and returns where it ends.
+    pub int put(byte[] dst, int at, const byte[] src, int from, int n) {
+        try dst[at] = '"';
+        at++;
+        for (int i = 0; i < n; i++) {
+            int c = try src[from + i];
+            if (c == '"' || c == '\\') { try dst[at] = '\\'; try dst[at + 1] = (byte)c; at += 2; }
+            else if (c == '\n') { try dst[at] = '\\'; try dst[at + 1] = 'n'; at += 2; }
+            else if (c < 32) {
+                at = try Bytes::put(dst, at, "\\u00");
+                try dst[at] = (byte)('0' + (c >> 4));
+                int low = c & 15;
+                try dst[at + 1] = (byte)(low < 10 ? '0' + low : 'a' + low - 10);
+                at += 2;
+            } else { try dst[at] = (byte)c; at++; }
+        }
+        try dst[at] = '"';
+        return at + 1;
+    }
+}
+
+// Where a JsonRead lives between ticks.
+struct JsonReader { JsonRead r; }

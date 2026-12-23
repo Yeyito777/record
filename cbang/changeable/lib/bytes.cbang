@@ -1,5 +1,7 @@
 // Moving and comparing stretches of byte arrays.
 module Bytes {
+    pub const int CR = 13;          // C! text has no escape for it
+
     // dst[at..at + n) = src[from..from + n). They must not overlap, unless dst's stretch starts lower.
     pub void move(byte[] dst, int at, const byte[] src, int from, int n) {
         int i = 0;
@@ -12,6 +14,16 @@ module Bytes {
         int n = try length(text);
         try move(dst, at, text, 0, n);
         return at + n;
+    }
+
+    // The same for lines that go over the network, where each \n is written as CR LF.
+    pub int put_lines(byte[] dst, int at, const byte[] text) {
+        for (int i = 0; i < len(text) && try text[i] != 0; i++) {
+            if (try text[i] == '\n') { try dst[at] = CR; at++; }
+            try dst[at] = try text[i];
+            at++;
+        }
+        return at;
     }
 
     // Text held in a larger array ends at its first zero byte.

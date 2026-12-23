@@ -1,0 +1,67 @@
+// Texts are read, written out again in one fixed form and compared; broken ones must be refused.
+module Test {
+    byte all[16000000]; byte src[8000000]; byte want[8000000]; byte got[8000000]; Json1 list[1000000]; byte part_of[4096];
+    int at; int good; int bad; int number; int nsrc; int nwant; int kind; int ticks;
+    JsonReader@ r;
+
+    int part(byte[] dst) {
+        int n = try get_int(all, at);
+        try Bytes::move(dst, 0, all, at + 4, n);
+        at += 4 + n;
+        return n;
+    }
+
+    depth(70) int write(int v, int to) {
+        Json1 j = try list[v];
+        if (j.kind == JSON_ARRAY || j.kind == JSON_OBJECT) {
+            bool object = j.kind == JSON_OBJECT;
+            try got[to] = (byte)(object ? '{' : '['); to++;
+            int each = try Json::first(list, v); int seen = 0;
+            while (each != 0) {
+                if (seen > 0) { try got[to] = ','; to++; }
+                if (object) {
+                    Json1 m = try list[each];
+                    to = try Json::put(got, to, src, m.key_at, m.key_n);
+                    try got[to] = ':'; to++;
+                }
+                to = try write(each, to);
+                each = try Json::next(list, each);
+                seen++;
+            }
+            if (seen != j.n) { print("WRONG count", seen, j.n); bad++; }
+            try got[to] = (byte)(object ? '}' : ']');
+            return to + 1;
+        }
+        if (j.kind == JSON_TEXT) {
+            int n = try Json::text(list, src, v, part_of, 0, 4096);
+            return try Json::put(got, to, part_of, 0, n);
+        }
+        if (j.kind == JSON_NUMBER) { return try Bytes::put_number(got, to, try Json::id(list, src, v)); }
+        return try Bytes::put(got, to, j.kind == JSON_TRUE ? "true" : j.kind == JSON_FALSE ? "false" : "null");
+    }
+
+    pub void begin() { try asset_read("cases.bin", all); r = try new JsonReader; }
+
+    pub void step() {
+        if (nsrc == 0 && kind == 0) {
+            kind = try all[at];
+            if (kind == 0) { print("json:", good, "right,", bad, "wrong"); quit(); return; }
+            at++;
+            number++;
+            nsrc = try part(src); nwant = try part(want);
+            try Json::begin(r, 0, nsrc);
+        }
+        bool done = false; bool refused = false;
+        done = Json::parse(r, src, list, number % 2 == 0 ? 50000 : 7) catch (e) { if (e != BadJson) { fail e; } refused = true; }
+        if (!done && !refused) { return; }
+        bool right = false;
+        if (kind == 2) { right = refused; }
+        else if (!refused && kind == 3) { right = (int)round(try Json::real(list, src, 1) * 1000000) == try get_int(want, 0); }
+        else if (!refused) { int n = try write(1, 0); right = n == nwant && try Bytes::same(got, 0, want, 0, n); }
+        if (right) { good++; } else { bad++; print("WRONG number", number, "kind", kind, "refused", refused); }
+        kind = 0; nsrc = 0;
+    }
+}
+
+void init() { try Test::begin(); }
+void tick() { Test::step() catch (e) { print("stopped:", e); quit(); } }

@@ -1,0 +1,289 @@
+// HTTP/1.1 over TLS, one request at a time on a connection that is kept for the next.
+//
+//     Http@ h = try Web::open("example.com");
+//     try Web::start(h, "POST", "/path", "Content-Type: text/plain\n", size);
+//     each tick:
+//         sent += try Web::body(h, src, sent, size - sent);
+//         got += try Web::read(h, dst, got, len(dst));         // also moves everything else along
+//     until h.state is HTTP_DONE (then `start` may be called again if h.again) or HTTP_FAILED (h.why)
+//
+// Bodies arrive as the server meant them: pieces joined, gzip undone.
+// h.status and Web::header are there from HTTP_BODY on.
+
+enum HttpState { HTTP_IDLE, HTTP_HEAD, HTTP_BODY, HTTP_DONE, HTTP_SWITCHED, HTTP_FAILED }
+enum HttpFrame { FRAME_LENGTH, FRAME_CHUNK_SIZE, FRAME_CHUNK, FRAME_CHUNK_END, FRAME_TRAILER, FRAME_CLOSE }
+
+const int HTTP_HEAD_MAX = 32768;
+
+struct Http {
+    HttpState state;
+    Error why;
+    int status;
+    bool again;                     // the connection may be used for another request
+    bool no_body;
+    Tls@ t;
+    byte host[256];
+    byte head[HTTP_HEAD_MAX];       // the answer's first line and headers
+    int head_n;
+    HttpFrame frame;
+    long left;                      // of the body, or of the chunk under way
+    int digits;                     // seen of a chunk's size
+    int line;                       // length of the line being skipped
+    bool ended;                     // the last byte of the body has come out of buf
+    bool packed;
+    bool spill;                     // and the inflater holds more than there was room for
+    Inflater@ z;
+    byte ask[HTTP_HEAD_MAX];        // the request, until TLS is ready to take it
+    int ask_at; int ask_n;
+    long owed;                      // bytes of the request's body still to come from the caller
+    byte buf[16384];                // read from TLS and not used yet
+    int buf_at; int buf_n;
+}
+
+module Web {
+    pub Http@ open(const byte[] host) { return try open_via(host, host, 443); }
+
+    pub Http@ open_via(const byte[] host, const byte[] via, int port) {
+        Tls@ t = try Tlsc::open_via(host, via, port);
+        Http@ h = try new Http;
+        try h.t = t;
+        try Bytes::put(h.host, 0, host);
+        return h;
+    }
+
+    pub void close(Http@ h) {
+        if (alive(try h.t)) { try Tlsc::close(try h.t); }
+        if (alive(try h.z)) { try free h.z; }
+        try free h;
+    }
+
+    void failed(Http@ h, Error why) { try h.state = HTTP_FAILED; try h.why = why; try h.again = false; }
+
+    // Begins a request. headers is any number of "Name: value\n"; size is of the body, -1 for a request without one.
+    pub void start(Http@ h, const byte[] method, const byte[] path, const byte[] headers, long size) {
+        if (try h.state != HTTP_IDLE && !(try h.state == HTTP_DONE && try h.again)) { fail Busy; }
+        if (try Bytes::length(path) + try Bytes::length(headers) > HTTP_HEAD_MAX - 2000) { fail TooBig; }
+        int at = try Bytes::put(h.ask, 0, method);
+        at = try Bytes::put(h.ask, at, " ");
+        at = try Bytes::put(h.ask, at, path);
+        at = try Bytes::put_lines(h.ask, at, " HTTP/1.1\nHost: ");
+        at = try Bytes::put(h.ask, at, h.host);
+        at = try Bytes::put_lines(h.ask, at, "\nAccept-Encoding: gzip\n");
+        at = try Bytes::put_lines(h.ask, at, headers);
+        if (size >= 0) {
+            at = try Bytes::put(h.ask, at, "Content-Length: ");
+            at = try Bytes::put_number(h.ask, at, size);
+            at = try Bytes::put_lines(h.ask, at, "\n");
+        }
+        at = try Bytes::put_lines(h.ask, at, "\n");
+        try h.ask_at = 0; try h.ask_n = at;
+        try h.owed = size < 0 ? 0 : size;
+        try h.no_body = try Bytes::is(method, 0, try Bytes::length(method), "HEAD");
+        try h.state = HTTP_HEAD; try h.status = 0; try h.head_n = 0; try h.again = false;
+    }
+
+    // Takes some of the request's body and returns how much.
+    pub int body(Http@ h, const byte[] src, int from, int n) {
+        if (try h.ask_at < try h.ask_n || try h.owed == 0) { return 0; }
+        if (n > try h.owed) { n = (int)(try h.owed); }
+        int took = try Tlsc::write(try h.t, src, from, n);
+        try h.owed -= took;
+        return took;
+    }
+
+    // Where the value of a header is in h.head, as start * 65536 + length; -1 if there is none.
+    int find(Http@ h, const byte[] name) {
+        int n = try h.head_n; int size = try Bytes::length(name);
+        int at = 0;
+        while (at < n) {
+            int end = at;
+            while (end < n && try h.head[end] != '\n') { end++; }
+            if (at > 0 && end - at > size && try h.head[at + size] == ':' && try Bytes::is(h.head, at, size, name)) {
+                int from = at + size + 1; int to = end;
+                while (from < to && try h.head[from] <= ' ') { from++; }
+                while (to > from && try h.head[to - 1] <= ' ') { to--; }
+                return from * 65536 + to - from;
+            }
+            at = end + 1;
+        }
+        return -1;
+    }
+
+    // Copies a header's value into dst, which ends with a zero byte; returns its length, or -1 if there is none.
+    pub int header(Http@ h, const byte[] name, byte[] dst) {
+        fill(dst, 0);
+        int f = try find(h, name);
+        if (f < 0) { return -1; }
+        int n = f & 65535;
+        if (n > len(dst) - 1) { n = len(dst) - 1; }
+        try Bytes::move(dst, 0, h.head, f >> 16, n);
+        return n;
+    }
+
+    bool says(Http@ h, const byte[] name, const byte[] value) {
+        int f = try find(h, name);
+        return f >= 0 && try Bytes::is(h.head, f >> 16, f & 65535, value);
+    }
+
+    void answered(Http@ h) {
+        // "HTTP/1.1 200 OK"
+        if (try h.head_n < 14 || !(try Bytes::is(h.head, 0, 7, "HTTP/1.")) || try h.head[8] != ' ') { fail BadMessage; }
+        int code = 0;
+        for (int i = 9; i < 12; i++) {
+            int d = try h.head[i] - '0';
+            if (d < 0 || d > 9) { fail BadMessage; }
+            code = code * 10 + d;
+        }
+        if (code == 101) { try h.status = code; try h.state = HTTP_SWITCHED; return; }
+        if (code < 200) { try h.head_n = 0; return; }          // a note before the real answer
+        try h.status = code;
+        try h.again = try h.head[7] == '1' && !(try says(h, "connection", "close"));
+        try h.packed = try says(h, "content-encoding", "gzip");
+        if (try h.packed) {
+            if (!alive(try h.z)) { Inflater@ z = try new Inflater; try h.z = z; }
+            try Inflate::begin(try h.z, INFLATE_GZIP);
+        }
+        try h.state = HTTP_BODY;
+        int size = try find(h, "content-length");
+        if (try h.no_body || code == 204 || code == 304) { try h.frame = FRAME_LENGTH; try h.left = 0; }
+        else if (try says(h, "transfer-encoding", "chunked")) { try h.frame = FRAME_CHUNK_SIZE; try h.left = 0; try h.digits = 0; }
+        else if (size >= 0) {
+            long n = 0;
+            int from = size >> 16; int count = size & 65535;
+            if (count < 1 || count > 15) { fail BadMessage; }
+            for (int i = 0; i < count; i++) {
+                int d = try h.head[from + i] - '0';
+                if (d < 0 || d > 9) { fail BadMessage; }
+                n = n * 10 + d;
+            }
+            try h.frame = FRAME_LENGTH; try h.left = n;
+        } else { try h.frame = FRAME_CLOSE; try h.left = 0x7fffffffL; try h.again = false; }
+        try h.ended = try h.frame == FRAME_LENGTH && try h.left == 0;
+        try h.spill = false;
+    }
+
+    // The whole body has come; is what it was packed into whole as well?
+    void over(Http@ h) {
+        if (try h.packed) {
+            Inflater@ z = try h.z;
+            if (try z.step != INF_END && !(try z.step == INF_HEADER && try z.head == 0)) { try failed(h, CutOff); return; }
+        }
+        try h.state = HTTP_DONE;
+        if (try h.owed > 0 || try h.ask_at < try h.ask_n) { try h.again = false; }     // it answered before hearing us out
+    }
+
+    // Moves `frame` over whatever in buf is not the body itself.
+    void framing(Http@ h) {
+        while (try h.state == HTTP_BODY && try h.buf_at < try h.buf_n) {
+            HttpFrame f = try h.frame;
+            if (f == FRAME_LENGTH || f == FRAME_CLOSE) { return; }
+            if (f == FRAME_CHUNK) { if (try h.left > 0) { return; } try h.frame = FRAME_CHUNK_END; continue; }
+            int c = try h.buf[try h.buf_at];
+            try h.buf_at += 1;
+            if (f == FRAME_CHUNK_SIZE) {
+                int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+                if (c == '\n') {
+                    if (try h.digits <= 0 && try h.digits > -2) { fail BadMessage; }
+                    try h.digits = 0;
+                    try h.frame = try h.left == 0 ? FRAME_TRAILER : FRAME_CHUNK;
+                    try h.line = 0;
+                } else if (try h.digits < 0) { }                // the rest of the line means nothing
+                else if (d < 0) { if (try h.digits == 0) { fail BadMessage; } try h.digits = -2; }
+                else {
+                    try h.digits += 1;
+                    if (try h.digits > 12) { fail BadMessage; }
+                    try h.left = h.left * 16 + d;
+                }
+            } else if (f == FRAME_CHUNK_END) {
+                if (c == '\n') { try h.frame = FRAME_CHUNK_SIZE; } else if (c != Bytes::CR) { fail BadMessage; }
+            } else {                                            // lines after the last chunk, up to an empty one
+                if (c == '\n') { if (try h.line == 0) { try h.ended = true; return; } try h.line = 0; }
+                else if (c != Bytes::CR) { try h.line += 1; }
+            }
+        }
+    }
+
+    // Moves the request along and copies what has arrived of the body to dst[at..limit). Returns how many bytes.
+    pub int read(Http@ h, byte[] dst, int at, int limit) {
+        HttpState s = try h.state;
+        if (s == HTTP_FAILED || s == HTTP_SWITCHED) { return 0; }
+        Tls@ t = try h.t;
+        try Tlsc::step(t);
+        if (s == HTTP_IDLE || s == HTTP_DONE) {
+            if (try t.state == TLS_CLOSED) { try h.again = false; if (s == HTTP_IDLE) { try failed(h, try t.why); } }
+            return 0;
+        }
+        if (try h.ask_at < try h.ask_n && try t.state == TLS_OPEN) {
+            try h.ask_at += try Tlsc::write(t, h.ask, try h.ask_at, try h.ask_n - try h.ask_at);
+        }
+        int out = at;
+        while (true) {
+            s = try h.state;
+            if (s != HTTP_HEAD && s != HTTP_BODY) { break; }
+            if (s == HTTP_BODY) {
+                if (try h.spill) {
+                    Inflater@ z = try h.z;
+                    InflateState i = try Inflate::run(z, h.buf, 0, 0, dst, out, limit);
+                    out = try z.wrote;
+                    if (i == INFLATE_FULL) { break; }
+                    try h.spill = false;
+                }
+                if (try h.ended) { try over(h); break; }
+            }
+            if (try h.buf_at == try h.buf_n) {
+                try h.buf_at = 0;
+                try h.buf_n = 0;
+                int got = try Tlsc::read(t, h.buf, 0, 16384);
+                try h.buf_n = got;
+                if (got == 0) {
+                    if (try t.state != TLS_CLOSED) { break; }
+                    if (s == HTTP_BODY && try h.frame == FRAME_CLOSE && try t.why == NoError) { try h.ended = true; continue; }
+                    else { try failed(h, try t.why == NoError ? CutOff : t.why); }
+                    break;
+                }
+            }
+            if (s == HTTP_HEAD) {
+                while (try h.buf_at < try h.buf_n) {
+                    int n = try h.head_n;
+                    if (n >= HTTP_HEAD_MAX) { try failed(h, TooBig); break; }
+                    byte c = try h.buf[h.buf_at];
+                    try h.buf_at += 1;
+                    try h.head[n] = c;
+                    try h.head_n = n + 1;
+                    if (c == '\n' && n >= 3 && try h.head[n - 1] == Bytes::CR && try h.head[n - 2] == '\n') {
+                        answered(h) catch (e) { try failed(h, e); }
+                        break;
+                    }
+                }
+                continue;
+            }
+            framing(h) catch (e) { try failed(h, e); break; }
+            if (try h.ended || try h.buf_at == try h.buf_n) { continue; }
+            // buf now starts with bytes of the body
+            int from = try h.buf_at; int n = try h.buf_n - from;
+            if (n > try h.left) { n = (int)(try h.left); }
+            int used = n;
+            if (try h.packed) {
+                Inflater@ z = try h.z;
+                InflateState i = INFLATE_MORE;
+                i = Inflate::run(z, h.buf, from, from + n, dst, out, limit) catch (e) {
+                    if (e == OutOfBudget) { fail e; }
+                    try failed(h, e);
+                    break;
+                }
+                out = try z.wrote;
+                if (i != INFLATE_DONE) { used = try z.read - from; }
+                try h.spill = i == INFLATE_FULL;
+            } else {
+                if (used > limit - out) { used = limit - out; }
+                if (used == 0) { break; }
+                try Bytes::move(dst, out, h.buf, from, used);
+                out += used;
+            }
+            try h.buf_at += used;
+            if (try h.frame != FRAME_CLOSE) { try h.left -= used; }
+            if (try h.frame == FRAME_LENGTH && try h.left == 0) { try h.ended = true; }
+        }
+        return out - at;
+    }
+}

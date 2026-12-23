@@ -1,0 +1,142 @@
+// Requests of every shape on one connection after another, then WebSockets.
+module Test {
+    int port; int which; int good; int bad; int got; int sent; int size; int opened; int began; int last_which = -1;
+    byte text[400000]; int ntext; byte back[400000]; byte mine[300000];
+    Http@ h; Socket@ w; Inflater@ z;
+    byte wire[70000]; int wired; int message; int echoed; int out; bool asked;
+
+    void check(bool right, const byte[] what) { if (right) { good++; } else { bad++; print("WRONG", what, "number", which); } }
+
+    pub void begin() {
+        byte p[8];
+        int n = try asset_read("port.txt", p);
+        for (int i = 0; i < n; i++) { port = port * 10 + (try p[i]) - '0'; }
+        for (int i = 0; i < 12000; i++) {
+            ntext = try Bytes::put(text, ntext, "line ");
+            ntext = try Bytes::put_number(text, ntext, i);
+            ntext = try Bytes::put(text, ntext, " of the text\n");
+        }
+        try System::random(mine, 0, len(mine));
+        z = try new Inflater;
+    }
+
+    // path, status, whether the text comes back, whether the connection stays, the Error wanted
+    bool next_case(byte[] path) {
+        fill(path, 0);
+        if (which == 0 || which == 9) { copy(path, "/length"); } else if (which == 1) { copy(path, "/chunked"); }
+        else if (which == 2) { copy(path, "/gzip"); } else if (which == 3) { copy(path, "/both"); }
+        else if (which == 4) { copy(path, "/empty"); } else if (which == 5) { copy(path, "/emptygzip"); }
+        else if (which == 6) { copy(path, "/note"); } else if (which == 7) { copy(path, "/echo"); }
+        else if (which == 8) { copy(path, "/agent"); } else if (which == 10) { copy(path, "/head"); }
+        else if (which == 11) { copy(path, "/bye"); } else if (which == 12) { copy(path, "/until"); }
+        else if (which == 13) { copy(path, "/cut"); } else if (which == 14) { copy(path, "/cutgzip"); }
+        else if (which == 15) { copy(path, "/badchunk"); } else if (which == 16) { copy(path, "/badgzip"); }
+        else if (which == 17) { copy(path, "/cutuntil"); }
+        else { return false; }
+        return true;
+    }
+
+    void request() {
+        byte path[16];
+        if (h == null) { h = try Web::open_via("web.test", "127.0.0.1", port); opened++; }
+        if (try h.state == HTTP_IDLE || (try h.state == HTTP_DONE && !asked)) {
+            try next_case(path);
+            size = which == 7 ? len(mine) : -1;
+            try Web::start(h, which == 7 ? "POST" : which == 10 ? "HEAD" : "GET", path, which == 8 ? "X-Mine: a value\n" : "", size);
+            asked = true; got = 0; sent = 0;
+        }
+        if (sent < size) { sent += try Web::body(h, mine, sent, size - sent); }
+        // small rooms now and then, to stop in the middle of everything
+        int room = which == 2 || which == 3 ? got + 1777 : len(back);
+        got += try Web::read(h, back, got, room);
+        HttpState s = try h.state;
+        if (s != HTTP_DONE && s != HTTP_FAILED) { return; }
+        byte v[32]; byte sent_path[16];
+        try next_case(sent_path);
+        bool whole = got == ntext && try Bytes::same(back, 0, text, 0, got);
+        bool ok = s == HTTP_DONE;
+        try Web::header(h, "X-PATH", v);
+        bool same_path = try Bytes::same(v, 0, sent_path, 0, 16);
+        if (which <= 3 || which == 9 || which == 11 || which == 12) { try check(ok && whole && same_path && try h.status == 200, "text"); }
+        else if (which == 4) { try check(ok && got == 0 && try h.status == 204, "empty"); }
+        else if (which == 5 || which == 10) { try check(ok && got == 0 && try h.status == 200, "no body"); }
+        else if (which == 6) { try check(ok && whole && try h.status == 404, "note"); }
+        else if (which == 7) { try check(ok && got == size && try Bytes::same(back, 0, mine, 0, size), "echo"); }
+        else if (which == 8) { try check(ok && got == 7 && try Bytes::same(back, 0, "a value", 0, 7), "header"); }
+        else {
+            Error e = try h.why;
+            try check(!ok && e == (which == 15 ? BadMessage : which == 16 ? BadDeflate : CutOff), "broken");
+        }
+        if (!ok && which < 13) { print("  failed with", try h.why); }
+        if (!(try h.again)) { try Web::close(h); h = null; }
+        which++;
+        asked = false;
+        if (which == 18) { try check(opened == 7, "connections kept"); if (opened != 7) { print("  opened", opened); } }
+    }
+
+    void socket() {
+        if (w == null) {
+            w = try Ws::open_via("web.test", "127.0.0.1", port, which == 18 ? "/ws" : which == 19 ? "/ws/wrongkey" : which == 20 ? "/ws/refuse" : which == 21 ? "/ws/cutline" : "/ws/masked", "");
+            try Inflate::begin(z, INFLATE_ZLIB);
+        }
+        if (which == 18 && try w.state == WS_OPEN && message == 300 && out < 20) {
+            // from nothing to 60000 bytes, over every way to write a length
+            int n = out < 10 ? out : out * 3000;
+            for (int i = 0; i < n; i++) { try back[i] = (byte)('a' + (i + out) % 26); }
+            bool busy = false;
+            Ws::send(w, back, n) catch (e) { if (e != Busy) { fail e; } busy = true; }
+            if (!busy) { out++; }
+        }
+        while (true) {
+            int n = try Ws::read(w, wire, wired, len(wire));
+            wired += n;
+            if (try w.whole) { try whole_message(); wired = 0; continue; }
+            if (n == 0) { break; }
+        }
+        if (try w.state != WS_CLOSED) { return; }
+        Error e = try w.why;
+        if (which == 18) {
+            try check(message == 300, "all messages"); try check(echoed == 20, "all echoes");
+            try check(e == NoError && try w.code == 4004, "the server's reason");
+        } else { try check(e == (which == 19 || which == 22 ? BadMessage : which == 20 ? Refused : CutOff), "refused"); }
+        if (which == 20) { try check(try w.code == 429, "status"); }
+        try Ws::close(w, 1000);
+        w = null;
+        which++;
+    }
+
+    void whole_message() {
+        if (try w.text) {
+            bool right = wired == (echoed < 10 ? echoed : echoed * 3000);
+            for (int i = 0; i < wired && right; i++) { right = try wire[i] == 'a' + (i + echoed) % 26; }
+            try check(right, "echo");
+            echoed++;
+            return;
+        }
+        if (message == 300) { return; }
+        try Inflate::run(z, wire, 0, wired, back, 0, len(back));
+        byte want[32];
+        int n = try Bytes::put(want, 0, "message ");
+        n = try Bytes::put_number(want, n, message);
+        try want[n] = ' '; n++;
+        try check(try z.wrote == n + message * message % 3000 && try Bytes::same(back, 0, want, 0, n), "message");
+        message++;
+    }
+
+    pub void step() {
+        if (which != last_which) { last_which = which; began = time_ms(); }
+        if (time_ms() - began > 8000) {
+            print("STUCK at number", which, "message", message, "got", got, "sent", sent, "out", out, "echoed", echoed);
+            if (h != null) { print("  http", try h.state, "tls", try h.t.state, "ask", try h.ask_at, try h.ask_n, "owed", try h.owed, "left", try h.left, try h.frame); }
+            if (w != null) { print("  socket", try w.state, "http", try w.h.state, "tls", try w.h.t.state, "kind", try w.kind, "left", try w.left, "inside", try w.inside, "wired", wired); }
+            quit();
+            return;
+        }
+        if (which < 18) { try request(); }
+        else if (which < 23) { try socket(); }
+        else { print("web:", good, "right,", bad, "wrong"); quit(); }
+    }
+}
+
+void init() { try Test::begin(); }
+void tick() { Test::step() catch (e) { print("stopped:", e); quit(); } }

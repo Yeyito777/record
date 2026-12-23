@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+# JSON texts, with what they mean written the one way Test::write writes it. Usage: make DIR
+import json, random, struct, sys
+r = random.Random(5); out = bytearray()
+def part(b): out.extend(struct.pack("<i", len(b)) + b)
+def quote(t): return '"' + "".join("\\" + c if c in '"\\' else "\\n" if c == "\n" else "\\u%04x" % ord(c) if c < " " else c for c in t) + '"'
+def tidy(o):
+    def go(o):
+        if isinstance(o, str): return quote(o)
+        if isinstance(o, list): return "[" + ",".join(map(go, o)) + "]"
+        if isinstance(o, dict): return "{" + ",".join(quote(k) + ":" + go(v) for k, v in o.items()) + "}"
+        return json.dumps(o)
+    return go(o).encode()
+chars = 'ab "\\/\n\r\t\b\f\x01é漢😀\u200d'
+def value(d):
+    k = r.random()
+    if d > 5 or k < .5:
+        return r.choice([None, True, False, r.randint(-9**18, 9**18), 0, "".join(r.choices(chars, k=r.randint(0, 12))), str(r.getrandbits(62))])
+    if k < .75: return [value(d + 1) for _ in range(r.randint(0, 6))]
+    return {f"k{i}{r.choice(['', '_x'])}": value(d + 1) for i in range(r.randint(0, 6))}
+for i in range(300):
+    v = value(0)
+    out.append(1); part(json.dumps(v, ensure_ascii=r.random() < .5, indent=r.choice([None, 2])).encode()); part(tidy(v))
+deep = 1
+for _ in range(64): deep = [deep]
+out.append(1); part(json.dumps(deep).encode()); part(tidy(deep))
+out.append(1); part(rb'"\ud83d\ude00 \ud83d x \u00e9\/"'); part('"😀 \ufffd x é/"'.encode())
+for bad in ["", " ", "{", "[", "[1", "[1,", "[1,]", '{"a"}', '{"a":}', '{"a":1,}', "{1:2}", "[1 2]", '"abc', '"abc\\"', "tru", "nul", "}", "]", "[}", "{]", "1 2", "[" * 65 + "]" * 65, '{"a":1]', "x", '[,1]', '{,}']:
+    out.append(2); part(bad.encode()); part(b"")
+for f in ["0.5", "-12.25", "1e3", "2.5E-3", "1234.789", "0", "-0.001"]:
+    out.append(3); part(f.encode()); part(struct.pack("<i", round(float(f) * 1e6)))
+big = [{"id": str(r.getrandbits(62)), "name": f"user {i}", "roles": [str(r.getrandbits(62)) for _ in range(5)], "on": i % 3 == 0} for i in range(20000)]
+out.append(1); part(json.dumps(big).encode()); part(tidy(big))
+out.append(0); open(sys.argv[1] + "/cases.bin", "wb").write(out)

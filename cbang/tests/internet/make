@@ -1,0 +1,3 @@
+#!/bin/sh
+# The real roots. Run only when named: ./test internet
+exec cp "$(dirname "$0")/../../changeable/assets/roots.bin" "$1/roots.bin"
