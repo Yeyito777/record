@@ -95,7 +95,10 @@ export class VoiceServer {
   close(ws: any): void { if (this.ws === ws) this.ws = null; }
   say(op: number, d: unknown): void { const data = JSON.stringify({ op, d, seq: ++this.seq }); this.sent.push({ seq: this.seq, data }); this.ws?.send(data); }
   bytes(op: number, ...parts: Buffer[]): void { const data = Buffer.concat([u16(++this.seq), u8(op), ...parts]); this.sent.push({ seq: this.seq, data }); this.ws?.send(data); }
-  next(match: (op: number, d: any) => boolean): Promise<any> { return new Promise((done) => this.waiting.push({ match, done })); }
+  next(match: (op: number, d: any) => boolean): Promise<any> {
+    const from = new Error("the client did not answer within 25 s");
+    return new Promise((done, fail) => { const late = setTimeout(() => fail(from), 25000); this.waiting.push({ match, done: (d) => { clearTimeout(late); done(d); } }); });
+  }
   private arrived(op: number, d: any): void { const at = this.waiting.findIndex((w) => w.match(op, d)); if (at >= 0) this.waiting.splice(at, 1)[0]!.done(d); }
 
   message(ws: any, data: string | Buffer): void {
@@ -201,11 +204,13 @@ export class VoiceServer {
     for (const p of first ? (won.by === "me" ? [] : [won.by as Person]) : members) p.dave.processCommit(won.commit);
     for (const p of comes) if (p !== won.by) p.dave.processWelcome(won.welcome);
     this.epoch += 1n;
-    if (me !== "away" && id) this.say(22, { transition_id: id });
+    if (me !== "away") { if (id) this.say(22, { transition_id: id }); else if (this.ws) await this.taken(); }
     if (me === "comes") this.leaf = this.places();
     this.inside = me !== "away" && !lost;
     return lost;
   }
+  /** Until the client has worked through all that was said to it. */
+  taken(): Promise<void> { this.say(3, null); const now = this.seq; return this.next((op, d) => op === 3 && d.seq_ack >= now); }
   /** Our client's leaf: the one that nobody else has. */
   private places(): number { const taken = new Set(this.people.map((p) => p.dave.ownLeafIndex)); let i = 0; while (taken.has(i)) i++; return i; }
   /** Takes the client out of the group, as it left or lost its way. */

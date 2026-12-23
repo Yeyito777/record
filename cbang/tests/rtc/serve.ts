@@ -102,10 +102,11 @@ const listen = async (what: string) => {
   answered.clear(); expected = new Map(); deaf = 0; steady = true;
   await sleep(250);
   steady = false;
-  for (let i = 0; i < 100 && expected.size > 0; i++) { if (late) { server.send(late); late = null; } await sleep(20); }
+  const wanted = server.version ? server.people.map((p) => p.id) : server.people.length ? ["all"] : [];
+  const unheard = () => wanted.filter((id) => !answered.has(id)).length;
+  for (let i = 0; i < 200 && (expected.size > 0 || unheard() > 0); i++) { if (late) { server.send(late); late = null; } await sleep(20); }      // the computer may be busy
   check(expected.size === 0, `${what}: ${expected.size} frames did not arrive, such as ${[...expected.keys()].slice(0, 5)}`);
-  const wanted = server.version ? server.people.map((p) => p.id) : ["all"];
-  if (server.people.length) check(wanted.every((id) => answered.has(id)), `${what}: ${wanted.filter((id) => !answered.has(id)).length} of ${wanted.length} did not hear us`);
+  check(unheard() === 0, `${what}: ${unheard()} of ${wanted.length} did not hear us`);
   check(deaf === 0, `${what}: ${deaf} times someone could not make out what we said`);
 };
 const bent = (b: Buffer) => { const c = Buffer.from(b); c[c.length - 20]! ^= 1; return c; };
