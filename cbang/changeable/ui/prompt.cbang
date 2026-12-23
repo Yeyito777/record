@@ -263,7 +263,7 @@ module Prompt {
     }
 
     bool may_send() {
-        if (Wire::token[0] == 0) { try App::tell("Login first with /login <token|username>.", TONE_WARNING); return false; }
+        if (Hosts::token[0] == 0) { try App::tell("Login first with /login <token|username>.", TONE_WARNING); return false; }
         if (!alive(App::chat)) { try App::tell("Open a channel before sending a message.", TONE_WARNING); return false; }
         int long = 0;                                               // counted as Discord does, where most emojis are two
         for (int i = 0; i < nout; i++) { int c = try full[i]; if ((c & 0xc0) != 0x80) { long += c >= 0xf0 ? 2 : 1; } }

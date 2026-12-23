@@ -26,7 +26,7 @@ struct Line { Http@ h; Call@ call; int got; int sent; int size; int idle_since; 
 const int LINES = 4;
 
 // Where connections go. Tests answer for Discord themselves: then every host is at `via`, on `port`.
-module Wire {
+module Hosts {
     pub byte via[256]; pub int port;
     pub byte token[256];                // the account's; never printed
     pub Http@ open(const byte[] host) {
@@ -85,9 +85,9 @@ module Api {
         at = try Bytes::put(headers, at, "\nX-Super-Properties: ");
         at = try Bytes::put(headers, at, coded);
         at = try Bytes::put(headers, at, "\n");
-        if (try c.kind != CALL_GATEWAY && Wire::token[0] != 0) {
+        if (try c.kind != CALL_GATEWAY && Hosts::token[0] != 0) {
             at = try Bytes::put(headers, at, "Authorization: ");
-            at = try Bytes::put(headers, at, Wire::token);
+            at = try Bytes::put(headers, at, Hosts::token);
             at = try Bytes::put(headers, at, "\n");
         }
         if (try c.body != 0) { at = try Bytes::put(headers, at, "Content-Type: application/json\n"); }
@@ -96,7 +96,7 @@ module Api {
 
     void begin(int i, Call@ c) {
         if (!alive(lines[i].h catch null)) {
-            try lines[i].h = try Wire::open("discord.com");
+            try lines[i].h = try Hosts::open("discord.com");
         }
         fill(method, 0); fill(path, 0);
         try Store::get(try c.method, method, 0, len(method));

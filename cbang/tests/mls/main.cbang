@@ -14,7 +14,7 @@ module Test {
 
     bool proposals(int at, int n) {
         int end = at + n;
-        Span list = try Wire::vector(held, at + 1, end);
+        Part list = try Wire::vector(held, at + 1, end);
         int p = list.at;
         if (try held[at] == 0) { while (p < list.at + list.n) { p = try Mls::propose(0, held, p, list.at + list.n - p); } }
         else { while (p < list.at + list.n) { int ref = try Wire::fixed(held, p, end, 32); try Mls::revoke(0, held, ref); p = ref + 32; } }

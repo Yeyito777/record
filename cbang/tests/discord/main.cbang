@@ -26,9 +26,9 @@ module Test {
 
     pub void begin() {
         ntruth = try asset_read("truth.txt", truth);
-        copy(Wire::via, "127.0.0.1");
-        Wire::port = (int)(try known("port"));
-        try asset_read("token.txt", Wire::token);
+        copy(Hosts::via, "127.0.0.1");
+        Hosts::port = (int)(try known("port"));
+        try asset_read("token.txt", Hosts::token);
         reader = try new JsonReader;
         try Live::start();
         since = time_ms();

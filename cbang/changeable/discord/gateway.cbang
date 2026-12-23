@@ -111,7 +111,7 @@ module Live {
         byte there[256];
         try Bytes::put(there, 0, place);
         if (back) { fill(there, 0); try Bytes::put(there, 0, resume_place); }
-        w = Wire::socket(there, "/?v=9&encoding=json", headers) catch (e) {
+        w = Hosts::socket(there, "/?v=9&encoding=json", headers) catch (e) {
             if (e == OutOfBudget) { fail e; }
             why = e;
             try again(0, false);
@@ -232,7 +232,7 @@ module Live {
 
     void resume() {
         try begin("{\"op\":6,\"d\":{\"token\":");
-        try add_text(Wire::token);
+        try add_text(Hosts::token);
         try add(",\"session_id\":");
         try add_text(session);
         try add(",\"seq\":");
@@ -245,7 +245,7 @@ module Live {
     void identify() {
         try forget();
         try begin("{\"op\":2,\"d\":{\"token\":");
-        try add_text(Wire::token);
+        try add_text(Hosts::token);
         try add(",\"capabilities\":30717,\"properties\":{\"os\":\"Linux\",\"browser\":\"Discord Client\",\"release_channel\":\"stable\",\"os_version\":\"\",\"os_arch\":\"x64\",\"app_arch\":\"x64\",\"system_locale\":\"en-US\",\"has_client_mods\":false,\"browser_user_agent\":\"");
         out_n = try Agent::put(out, out_n);
         try add("\",\"browser_version\":\"138.0.7204.251\",\"runtime_environment\":\"native\",\"client_build_number\":null,\"native_build_number\":null,\"client_event_source\":null,\"client_app_state\":\"unfocused\",\"is_fast_connect\":false},\"presence\":{\"status\":");

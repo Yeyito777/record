@@ -22,7 +22,7 @@ module Ready {
         Model::premium = try Json::number(list, src, try Json::get(list, src, me, "premium_type"));
         byte fresh[256];
         int n = try Json::text(list, src, try Json::get(list, src, d, "auth_token"), fresh, 0, 255);
-        if (n > 0) { fill(Wire::token, 0); try Bytes::move(Wire::token, 0, fresh, 0, n); Discord::token_changed = true; }
+        if (n > 0) { fill(Hosts::token, 0); try Bytes::move(Hosts::token, 0, fresh, 0, n); Discord::token_changed = true; }
         each = try Json::first(list, try Json::get(list, src, d, "users"));
     }
 

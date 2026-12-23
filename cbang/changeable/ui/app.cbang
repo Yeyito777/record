@@ -77,9 +77,9 @@ module App {
         try send("\e[?1049h\e[>27u\e[?1003h\e[?1006h\e[?1004h\e[?2004h\e[16t\e[?2032$p\e[?2033$p");
         try color_cursor();
         for (int i = 0; i < Works::count; i++) { try Works::begin(i); }
-        if (try Config::number("test.port", 0) > 0) { try Config::text("test.host", Wire::via); Wire::port = try Config::number("test.port", 0); }      // ./demo
-        if (try Config::there("token")) { try Config::text("token", Wire::token); }
-        if (Wire::token[0] != 0) { try Live::start(); }
+        if (try Config::number("test.port", 0) > 0) { try Config::text("test.host", Hosts::via); Hosts::port = try Config::number("test.port", 0); }      // ./demo
+        if (try Config::there("token")) { try Config::text("token", Hosts::token); }
+        if (Hosts::token[0] != 0) { try Live::start(); }
     }
 
     // Gives the terminal's cursor the colour of the theme.

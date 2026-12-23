@@ -194,7 +194,7 @@ module PictureLoads {
         if (line < 0) { return; }
         if (alive(try loads[line].h) && !(try same_host(line))) { try hang_up(line); }
         if (!alive(try loads[line].h)) {
-            try loads[line].h = try Wire::open(host);
+            try loads[line].h = try Hosts::open(host);
             try Store::drop(try loads[line].host);
             try loads[line].host = try Store::put(host, 0, try Bytes::length(host));
         }

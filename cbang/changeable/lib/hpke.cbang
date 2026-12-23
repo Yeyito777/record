@@ -78,7 +78,7 @@ module Hpke {
     pub int open(const byte[] secret, const byte[] info, const byte[] src, int at, int end, byte[] dst) {
         byte mine[65]; byte dh[32]; byte key[16]; byte nonce[12]; byte none[1];
         int enc = try Wire::fixed(src, at, end, 65);
-        Span s = try Wire::vector(src, enc + 65, end);
+        Part s = try Wire::vector(src, enc + 65, end);
         if (s.n < 16) { fail BadTag; }
         try Ec::public(secret, 0, mine, 0);
         try Ec::shared(secret, src, enc, dh);

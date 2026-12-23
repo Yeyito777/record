@@ -12,7 +12,7 @@
 // Read from any array: `Wire::vector` gives where the vector at src[at] begins
 // and how long it is, BadWire if it does not end before `end`.
 
-struct Span { int at; int n; }
+struct Part { int at; int n; }
 
 error BadWire;
 
@@ -51,12 +51,12 @@ module Wire {
         n += k;
     }
 
-    pub Span vector(const byte[] src, int at, int end) {
+    pub Part vector(const byte[] src, int at, int end) {
         if (at >= end) { fail BadWire; }
         int first = try src[at];
         int k = first < 64 ? 1 : first < 128 ? 2 : 4;
         if (first >= 192 || at + k > end) { fail BadWire; }
-        Span s;
+        Part s;
         s.n = first & 63;
         for (int i = 1; i < k; i++) { s.n = (s.n << 8) | try src[at + i]; }
         s.at = at + k;
@@ -66,7 +66,7 @@ module Wire {
 
     // A vector that must have this length: a key, a hash, an id. Gives where it begins.
     pub int fixed(const byte[] src, int at, int end, int many) {
-        Span s = try vector(src, at, end);
+        Part s = try vector(src, at, end);
         if (s.n != many) { fail BadWire; }
         return s.at;
     }

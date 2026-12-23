@@ -286,16 +286,16 @@ module Mls {
         if (p + 2 > end || try Bytes::get16(src, p) != 1) { fail BadGroup; }        // a plain id
         l.id = try Wire::fixed(src, p + 2, end, 8);
         p = l.id + 8;
-        for (int i = 0; i < 5; i++) { Span s = try Wire::vector(src, p, end); p = s.at + s.n; }     // what it can do
+        for (int i = 0; i < 5; i++) { Part s = try Wire::vector(src, p, end); p = s.at + s.n; }     // what it can do
         if (p >= end) { fail BadWire; }
         l.source = try src[p];
         p++;
         if (l.source == 1) { p += 16; }
-        else if (l.source == 3) { Span s = try Wire::vector(src, p, end); l.up = s.at; l.nup = s.n; p = s.at + s.n; }
+        else if (l.source == 3) { Part s = try Wire::vector(src, p, end); l.up = s.at; l.nup = s.n; p = s.at + s.n; }
         else if (l.source != 2) { fail BadGroup; }
-        Span e = try Wire::vector(src, p, end);
+        Part e = try Wire::vector(src, p, end);
         l.body = e.at + e.n;
-        Span g = try Wire::vector(src, l.body, end);
+        Part g = try Wire::vector(src, l.body, end);
         l.sig = g.at; l.nsig = g.n;
         l.end = g.at + g.n;
         if (try src[l.key] != 4 || try src[l.sign] != 4 || (l.nup != 0 && l.nup != 32)) { fail BadGroup; }
@@ -592,7 +592,7 @@ module Mls {
         if (p + 14 > end || !(try Bytes::same(m, id, group[g].id, 0, 8)) || try Wire::get64(m, p) != try group[g].epoch) { fail BadGroup; }
         int who = try m[p + 8]; int which = try Wire::get32(m, p + 9);
         if (who == 1) { from_leaf = which; } else if (who == 2 && which == 0) { from_leaf = -1; } else { fail BadGroup; }
-        Span data = try Wire::vector(m, p + 13, end);
+        Part data = try Wire::vector(m, p + 13, end);
         p = data.at + data.n;
         if (p >= end || try m[p] != content) { fail BadGroup; }
         return p + 1;
@@ -618,8 +618,8 @@ module Mls {
             if (p + 4 > end || try Bytes::get16(m, p) != 1 || try Bytes::get16(m, p + 2) != 2) { fail BadGroup; }
             it.start = try Wire::fixed(m, p + 4, end, 65);
             it.leaf = try read_leaf(m, it.start + 65, end);
-            Span ext = try Wire::vector(m, it.leaf.end, end);
-            Span sig = try Wire::vector(m, ext.at + ext.n, end);
+            Part ext = try Wire::vector(m, it.leaf.end, end);
+            Part sig = try Wire::vector(m, ext.at + ext.n, end);
             try check("KeyPackageTBS", m, from, ext.at + ext.n - from, m, it.leaf.sign, m, sig.at, sig.n);
             if (it.leaf.source != 1) { fail BadGroup; }
             try check_leaf(s, 0, m, it.start + 65, it.leaf);
@@ -632,12 +632,12 @@ module Mls {
             it.start -= from;
         } else { fail BadGroup; }
         int body = p;
-        Span sig = try Wire::vector(m, p, end);
+        Part sig = try Wire::vector(m, p, end);
         // the server's signature, with the key that the group has for it
         int start = Wire::n;
         try Wire::bytes(m, at, body - at);
-        Span ext = try Wire::vector(group[s].ext, 2, group[s].next);
-        Span one = try Wire::vector(group[s].ext, ext.at, group[s].next);
+        Part ext = try Wire::vector(group[s].ext, 2, group[s].next);
+        Part one = try Wire::vector(group[s].ext, ext.at, group[s].next);
         int key = try Wire::fixed(group[s].ext, one.at, group[s].next, 65);
         check("FramedContentTBS", Wire::b, start, Wire::n - start, group[s].ext, key, m, sig.at, sig.n) catch (e) { Wire::n = start; fail e; }
         Wire::n = start;
@@ -869,7 +869,7 @@ module Mls {
         int p = try read_head(s, m, at, end, 3);
         int from = from_leaf;
         if (from < 0 || from >= try group[s].leaves || try group[s].node[from * 2].kind != 1) { fail BadGroup; }
-        Span list = try Wire::vector(m, p, end);
+        Part list = try Wire::vector(m, p, end);
         fill(taken, false);
         p = list.at;
         while (p < list.at + list.n) {
@@ -887,14 +887,14 @@ module Mls {
         int path_at = p + 1;
         // to its end, for the signature comes after it
         p = path_at;
-        MlsLeaf leaf; Span nodes;
+        MlsLeaf leaf; Part nodes;
         if (renew) {
             leaf = try read_leaf(m, path_at, end);
             nodes = try Wire::vector(m, leaf.end, end);
             p = nodes.at + nodes.n;
         }
         int body = p;
-        Span sig = try Wire::vector(m, p, end);
+        Part sig = try Wire::vector(m, p, end);
         int tag_at = try Wire::fixed(m, sig.at + sig.n, end, 32);
         int mac_at = try Wire::fixed(m, tag_at + 32, end, 32);
         if (mac_at + 32 != end) { fail BadWire; }
@@ -919,7 +919,7 @@ module Mls {
     }
 
     // The new keys above `from`, and the secret that was encrypted to one of ours.
-    void read_path(int g, int from, const byte[] m, int at, MlsLeaf leaf, Span nodes, byte[] secret) {
+    void read_path(int g, int from, const byte[] m, int at, MlsLeaf leaf, Part nodes, byte[] secret) {
         byte low[32]; byte info[32]; byte step[600];
         int me = try group[g].me; int end = nodes.at + nodes.n;
         if (leaf.source != 3 || try Wire::get64(m, leaf.id) != try id_at(g, from)) { fail BadGroup; }
@@ -933,7 +933,7 @@ module Mls {
         for (int i = 0; i < npath; i++) {
             int x = try path[i];
             int key = try Wire::fixed(m, p, end, 65);
-            Span each = try Wire::vector(m, key + 65, end);
+            Part each = try Wire::vector(m, key + 65, end);
             try sealed[i] = each.at; try nsealed[i] = each.n;
             p = each.at + each.n;
             try group[g].node[x].kind = 2;
@@ -955,7 +955,7 @@ module Mls {
         for (int j = 0; j < nres; j++) {
             int x = try res[j];
             int enc = try Wire::fixed(m, p, end, 65);
-            Span text = try Wire::vector(m, enc + 65, end);
+            Part text = try Wire::vector(m, enc + 65, end);
             if (x == me * 2 || ((x & 1) == 1 && try over(x, me) && try group[g].knows[try level(x) - 1])) {
                 if (text.n > 600) { fail BadGroup; }
                 int n = x == me * 2 ? try Hpke::open(group[g].secret, info, m, p, end, step)
@@ -984,14 +984,14 @@ module Mls {
         int g = SPARE;
         byte info[32]; byte secrets[600]; byte none[1]; byte key[16]; byte nonce[12]; byte joiner[32]; byte welcome_secret[32]; byte tag[32];
         if (at + 2 > end || try Bytes::get16(m, at) != 2) { fail BadGroup; }
-        Span list = try Wire::vector(m, at + 2, end);
-        Span sealed = try Wire::vector(m, list.at + list.n, end);
+        Part list = try Wire::vector(m, at + 2, end);
+        Part sealed = try Wire::vector(m, list.at + list.n, end);
         if (sealed.n < 16) { fail BadWire; }
         int p = list.at; int got = -1;
         while (p < list.at + list.n && got < 0) {
             int ref = try Wire::fixed(m, p, end, 32);
             int enc = try Wire::fixed(m, ref + 32, end, 65);
-            Span text = try Wire::vector(m, enc + 65, end);
+            Part text = try Wire::vector(m, enc + 65, end);
             if (try Bytes::same(m, ref, pack_ref[s], 0, 32)) {
                 if (text.n > 600) { fail BadGroup; }
                 try Hpke::about("Welcome", m, sealed.at, sealed.n, info);
@@ -1024,20 +1024,20 @@ module Mls {
         int confirmed = try Wire::fixed(opened, tree_hash + 32, size, 32);
         try Bytes::move(group[g].confirmed, 0, opened, confirmed, 32);
         try group[g].nconfirmed = 32;
-        Span ext = try Wire::vector(opened, confirmed + 32, size);
+        Part ext = try Wire::vector(opened, confirmed + 32, size);
         // with the server's key in it, and nothing else, just as in the group that we began
         if (ext.n != try group[s].next || !(try Bytes::same(opened, ext.at, group[s].ext, 0, ext.n))) { fail BadGroup; }
         try Bytes::move(group[g].ext, 0, opened, ext.at, ext.n); try group[g].next = ext.n;
-        Span more = try Wire::vector(opened, ext.at + ext.n, size);
+        Part more = try Wire::vector(opened, ext.at + ext.n, size);
         int tag_at = try Wire::fixed(opened, more.at + more.n, size, 32);
         if (tag_at + 36 > size) { fail BadWire; }
         int from = try Wire::get32(opened, tag_at + 32);
         int body = tag_at + 36;
-        Span sig = try Wire::vector(opened, body, size);
-        Span tree;
+        Part sig = try Wire::vector(opened, body, size);
+        Part tree;
         p = more.at;
         while (p + 2 <= more.at + more.n) {
-            Span data = try Wire::vector(opened, p + 2, more.at + more.n);
+            Part data = try Wire::vector(opened, p + 2, more.at + more.n);
             if (try Bytes::get16(opened, p) == 2) { tree = try Wire::vector(opened, data.at, data.at + data.n); }
             p = data.at + data.n;
         }
@@ -1078,7 +1078,7 @@ module Mls {
         try group[g].on = true;
     }
 
-    void read_tree(int g, Span tree) {
+    void read_tree(int g, Part tree) {
         int p = tree.at; int end = tree.at + tree.n;
         int x = 0;
         try group[g].leaves = LEAVES;
@@ -1097,8 +1097,8 @@ module Mls {
                     p = l.end;
                 } else {
                     int key = try Wire::fixed(opened, p, end, 65);
-                    Span up = try Wire::vector(opened, key + 65, end);
-                    Span later = try Wire::vector(opened, up.at + up.n, end);
+                    Part up = try Wire::vector(opened, key + 65, end);
+                    Part later = try Wire::vector(opened, up.at + up.n, end);
                     if ((up.n != 0 && up.n != 32) || later.n % 4 != 0) { fail BadGroup; }
                     try group[g].node[x].kind = 2;
                     try Bytes::move(group[g].node[x].key, 0, opened, key, 65);
