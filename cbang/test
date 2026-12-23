@@ -1,0 +1,20 @@
+#!/bin/sh
+# Runs the tests of dc's C! code: ./test [NAME...]. Each directory in tests/ is a
+# program that is built with everything in changeable/lib and prints "NAME: n right, 0 wrong".
+cd "$(dirname "$0")" || exit 1
+CB="${CBANG:-$HOME/Workspace/active-development/cbang/cbang}"
+T="${DC_TEST_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-tests}"
+bad=0
+[ $# -gt 0 ] || set -- $(ls tests)
+for name; do
+    d="$T/$name"
+    mkdir -p "$d/changeable/assets" "$d/data"
+    rm -rf "$d/changeable/lib"
+    cp -r changeable/lib "$d/changeable/lib"
+    cp tests/"$name"/*.cbang "$d/changeable/"
+    [ ! -x "tests/$name/make" ] || "tests/$name/make" "$d/changeable/assets" || { echo "$name: could not make its files"; bad=1; continue; }
+    out=$(CBANG_NO_BACKGROUND_BUILD=1 timeout "${DC_TEST_SECONDS:-120}" "$CB" "$d" --headless --fps 0 2>&1)
+    echo "$out" | grep -v "^cbang: " | head -20
+    echo "$out" | grep -q "^$name: [0-9]* right, 0 wrong" || { bad=1; echo "$name: FAILED"; echo "$out" | tail -8; }
+done
+exit $bad

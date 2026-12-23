@@ -1,0 +1,80 @@
+// Every case in assets/cases.txt is undone whole, and again in small uneven pieces.
+module Test {
+byte list[8192]; int listed; int at;
+byte src[2000000]; byte want[2000000]; byte dst[2000000];
+byte name[64]; byte file[80];
+int good; int bad;
+Inflater@ z;
+int tick_no;
+
+void name_with(const byte[] tail) {
+    fill(file, 0);
+    int n = 0;
+    while (try name[n] != 0) { try file[n] = try name[n]; n++; }
+    for (int i = 0; i < len(tail); i++) { try file[n + i] = try tail[i]; }
+}
+
+bool same(int n) {
+    for (int i = 0; i < n; i++) { if (try dst[i] != try want[i]) { return false; } }
+    return true;
+}
+
+void one(int kind) {
+    try name_with(".z");
+    int n = try asset_read(file, src);
+    try name_with(".raw");
+    int size = try asset_read(file, want);
+    InflateKind k = kind == 2 ? INFLATE_GZIP : INFLATE_ZLIB;
+    for (int pass = 0; pass < 2; pass++) {
+        fill(dst, 0);
+        try Inflate::begin(z, k);
+        int took = 0; int out = 0; int calls = 0;
+        InflateState s = INFLATE_MORE;
+        while (s != INFLATE_DONE) {
+            int end = pass == 0 ? n : took + 1 + calls % 37;
+            if (end > n) { end = n; }
+            int limit = pass == 0 ? size : out + calls % 91;
+            if (limit > size) { limit = size; }
+            s = Inflate::run(z, src, took, end, dst, out, limit) catch (e) { print("  error", e, "in", name); break; }
+            took = try z.read; out = try z.wrote; calls++;
+            if (s == INFLATE_MORE && took >= n) { break; }
+            if (s == INFLATE_FULL && pass == 0) { break; }
+        }
+        bool right = out == size && try same(size) && (kind == 3 ? s == INFLATE_MORE : s == INFLATE_DONE);
+        if (right) { good++; } else { bad++; print("WRONG", name, "pass", pass, "state", s, "wrote", out, "of", size, "read", took, "of", n); }
+    }
+}
+
+// Damaged data must be refused or give wrong bytes, but always end.
+void damaged() {
+    fill(name, 0);
+    copy(name, "text9");
+    try name_with(".z");
+    int n = try asset_read(file, src);
+    int i = 2 + rand() % 5000;
+    try src[i] = (byte)(rand() & 255);
+    try Inflate::begin(z, INFLATE_ZLIB);
+    Inflate::run(z, src, 0, n, dst, 0, len(dst)) catch { }
+}
+
+pub void begin() { listed = try asset_read("cases.txt", list); z = try new Inflater; }
+
+pub void step() {
+    if (at >= listed) {
+        if (tick_no < 60) { tick_no++; damaged() catch (e) { bad++; print("WRONG damaged", e); } return; }
+        print("inflate:", good, "right,", bad, "wrong");
+        quit();
+        return;
+    }
+    int kind = (try list[at]) - '0';
+    at += 2;
+    fill(name, 0);
+    int n = 0;
+    while (try list[at] != '\n') { try name[n] = try list[at]; n++; at++; }
+    at++;
+    one(kind) catch (e) { bad++; print("WRONG", name, e); }
+}
+}
+
+void init() { try Test::begin(); }
+void tick() { try Test::step(); }

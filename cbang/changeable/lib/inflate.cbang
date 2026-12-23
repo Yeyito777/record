@@ -1,0 +1,329 @@
+// Inflate: undoes deflate, the compression inside gzip, zlib and PNG files and
+// Discord's gateway stream.
+//
+//     Inflater@ z = try new Inflater;
+//     try Inflate::begin(z, INFLATE_ZLIB);
+//     int state = try Inflate::run(z, src, from, end, dst, to, len(dst));
+//
+// It can stop anywhere and go on later, because a tick has only so much time
+// and a connection delivers data in pieces. `run` reads src[from..end) and
+// writes dst[to..limit), then says why it stopped:
+//
+//     INFLATE_MORE   all of the input is used up; call again with what follows
+//     INFLATE_FULL   dst is written up to `limit`; call again with more room
+//     INFLATE_DONE   the end of the compressed data
+//
+// z.read is where in src to go on from and z.wrote is where in dst the output
+// ends. The last 32 KB written are remembered in the Inflater itself, so dst
+// may be a different array each time, or the same one from the start.
+//
+// The checksum after the data is skipped, not checked: over TLS the bytes are
+// already known to be intact, and PNG has checksums of its own.
+
+error BadDeflate;
+
+enum InflateKind { INFLATE_RAW, INFLATE_ZLIB, INFLATE_GZIP }
+enum InflateState { INFLATE_MORE, INFLATE_FULL, INFLATE_DONE }
+enum InflateStep { INF_HEADER, INF_BLOCK, INF_STORED_LEN, INF_STORED, INF_COUNTS, INF_LENS, INF_CODES, INF_COPY, INF_END }
+
+// One set of Huffman codes. A code of up to 10 bits is found in one look; a
+// longer one is followed bit by bit.
+struct InflateCodes {
+    int fast[1024];         // symbol * 16 + length, or 0
+    int counts[16];         // how many codes have each length
+    int symbols[288];       // in the order of their codes
+}
+
+struct Inflater {
+    InflateStep step;
+    InflateKind kind;
+    long bits;              // input read but not used yet, the next bit lowest
+    int nbits;
+    bool last;              // the block being read is the last one
+    int read;
+    int wrote;
+    int head;               // how many bytes of the gzip header have been read
+    int flags;
+    int skip;
+    int left;               // bytes left of a stored block or of the copy under way
+    int back;               // how far back that copy reads
+    int nlit; int ndist; int ncode; int nlens;
+    int lens[320];
+    InflateCodes lit;
+    InflateCodes dist;
+    byte window[32768];
+    int at;                 // where in the window the next byte goes
+    long total;             // bytes written since `begin`
+}
+
+module Inflate {
+    pub void begin(Inflater@ z, InflateKind kind) {
+        try z.kind = kind;
+        try z.step = kind == INFLATE_RAW ? INF_BLOCK : INF_HEADER;
+        try z.bits = 0; try z.nbits = 0; try z.last = false;
+        try z.read = 0; try z.wrote = 0;
+        try z.head = 0; try z.flags = 0; try z.skip = 0;
+        try z.left = 0; try z.back = 0; try z.nlens = 0;
+        try z.at = 0; try z.total = 0;
+    }
+
+    // Works out the codes from their lengths: lens[from..from + n).
+    void codes(const int[] lens, int from, int n, int[] fast, int[] counts, int[] symbols) {
+        fill(fast, 0);
+        fill(counts, 0);
+        for (int i = 0; i < n; i++) { try counts[try lens[from + i]] += 1; }
+        try counts[0] = 0;
+        int start[16];
+        int next[16];
+        int code = 0;
+        int room = 1;
+        for (int l = 1; l < 16; l++) {
+            try start[l] = l == 1 ? 0 : try start[l - 1] + try counts[l - 1];
+            code = (code + (try counts[l - 1])) << 1;
+            try next[l] = code;
+            room = (room << 1) - try counts[l];
+            if (room < 0) { fail BadDeflate; }      // more codes than there can be
+        }
+        for (int s = 0; s < n; s++) {
+            int l = try lens[from + s];
+            if (l == 0) { continue; }
+            try symbols[try start[l]] = s;
+            try start[l] += 1;
+            int c = try next[l];
+            try next[l] += 1;
+            if (l > 10) { continue; }
+            int r = 0;                              // codes arrive highest bit first
+            for (int b = 0; b < l; b++) { r = (r << 1) | ((c >> b) & 1); }
+            while (r < 1024) { try fast[r] = s * 16 + l; r += 1 << l; }
+        }
+    }
+
+    // The next symbol in `bits`, as symbol * 16 + length; -1 if there are not enough bits.
+    int symbol(long bits, int nbits, const int[] fast, const int[] counts, const int[] symbols) {
+        int f = try fast[(int)bits & 1023];
+        if (f != 0) { return (f & 15) <= nbits ? f : -1; }
+        int code = 0; int first = 0; int index = 0;
+        for (int l = 1; l < 16; l++) {
+            if (l > nbits) { return -1; }
+            code |= (int)(bits >> (l - 1)) & 1;
+            int n = try counts[l];
+            if (code - n < first) { return (try symbols[index + code - first]) * 16 + l; }
+            index += n;
+            first = (first + n) << 1;
+            code = code << 1;
+        }
+        fail BadDeflate;
+    }
+
+    void fixed_codes(Inflater@ z) {
+        for (int i = 0; i < 288; i++) { try z.lens[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8; }
+        try codes(z.lens, 0, 288, z.lit.fast, z.lit.counts, z.lit.symbols);
+        for (int i = 0; i < 30; i++) { try z.lens[i] = 5; }
+        try codes(z.lens, 0, 30, z.dist.fast, z.dist.counts, z.dist.symbols);
+    }
+
+    // One byte of a zlib or gzip header; true once the header is over.
+    bool header(Inflater@ z, int b) {
+        int h = try z.head;
+        try z.head = h + 1;
+        if (try z.kind == INFLATE_ZLIB) {
+            if (h == 0) { if ((b & 15) != 8) { fail BadDeflate; } return false; }
+            if ((b & 32) != 0) { fail BadDeflate; }     // a preset dictionary: nobody uses them
+            return true;
+        }
+        if (h == 0) { if (b != 0x1f) { fail BadDeflate; } return false; }
+        if (h == 1) { if (b != 0x8b) { fail BadDeflate; } return false; }
+        if (h == 2) { if (b != 8) { fail BadDeflate; } return false; }
+        if (h == 3) { try z.flags = b; return false; }
+        if (h < 9) { return false; }
+        if (h == 9) { return ((try z.flags) & 0x1e) == 0; }
+        // the optional parts, in order: extra data, a name, a comment, a checksum
+        if (((try z.flags) & 4) != 0) {
+            if (h == 10) { try z.skip = b; return false; }
+            if (h == 11) { try z.skip += b << 8; }
+            else { try z.skip -= 1; }
+            if (try z.skip == 0) { try z.flags &= ~4; }
+            return ((try z.flags) & 0x1e) == 0;
+        }
+        if (((try z.flags) & 8) != 0) { if (b == 0) { try z.flags &= ~8; } }
+        else if (((try z.flags) & 16) != 0) { if (b == 0) { try z.flags &= ~16; } }
+        else { try z.flags = (z.flags & 0x100) != 0 ? 0 : z.flags | 0x100; }
+        return ((try z.flags) & 0x11e) == 0;
+    }
+
+    pub InflateState run(Inflater@ z, const byte[] src, int from, int end, byte[] dst, int to, int limit) {
+        int order[] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+        int took = from; int out = to;
+        long bits = try z.bits; int nbits = try z.nbits;
+        int at = try z.at;
+        int left = try z.left; int back = try z.back;
+        InflateStep step = try z.step;
+        InflateState why = INFLATE_MORE;
+        bool going = true;
+        while (going) {
+            while (nbits <= 48 && took < end) { bits |= (long)(try src[took]) << nbits; nbits += 8; took++; }
+            switch (step) {
+                case INF_CODES: {
+                    // the inner loop: literals and copies until something runs out
+                    while (true) {
+                        while (nbits <= 48 && took < end) { bits |= (long)(try src[took]) << nbits; nbits += 8; took++; }
+                        int s = try symbol(bits, nbits, z.lit.fast, z.lit.counts, z.lit.symbols);
+                        if (s < 0) { going = false; break; }
+                        int used = s & 15;
+                        s = s >> 4;
+                        if (s < 256) {
+                            if (out >= limit) { why = INFLATE_FULL; going = false; break; }
+                            try dst[out] = (byte)s;
+                            try z.window[at] = (byte)s;
+                            out++; at = (at + 1) & 32767;
+                            bits = bits >> used; nbits -= used;
+                            continue;
+                        }
+                        if (s == 256) {
+                            bits = bits >> used; nbits -= used;
+                            step = try z.last ? INF_END : INF_BLOCK;
+                            break;
+                        }
+                        if (s > 285) { fail BadDeflate; }
+                        // a copy: its length, then how far back it starts
+                        int length = s - 254; int extra = 0;
+                        if (s == 285) { length = 258; }
+                        else if (s >= 265) { extra = (s - 261) >> 2; length = ((4 + ((s - 261) & 3)) << extra) + 3; }
+                        length += (int)(bits >> used) & ((1 << extra) - 1);
+                        used += extra;
+                        if (used > nbits) { going = false; break; }
+                        int d = try symbol(bits >> used, nbits - used, z.dist.fast, z.dist.counts, z.dist.symbols);
+                        if (d < 0) { going = false; break; }
+                        used += d & 15;
+                        d = d >> 4;
+                        if (d > 29) { fail BadDeflate; }
+                        int far = d + 1; extra = 0;
+                        if (d >= 4) { extra = (d >> 1) - 1; far = ((2 + (d & 1)) << extra) + 1; }
+                        far += (int)(bits >> used) & ((1 << extra) - 1);
+                        used += extra;
+                        if (used > nbits) { going = false; break; }
+                        bits = bits >> used; nbits -= used;
+                        if (far > try z.total + (out - to)) { fail BadDeflate; }     // before the beginning
+                        left = length; back = far;
+                        step = INF_COPY;
+                        break;
+                    }
+                }
+                case INF_COPY: {
+                    int n = left < limit - out ? left : limit - out;
+                    for (int i = 0; i < n; i++) {
+                        byte b = try z.window[(at - back) & 32767];
+                        try dst[out] = b;
+                        try z.window[at] = b;
+                        out++; at = (at + 1) & 32767;
+                    }
+                    left -= n;
+                    if (left > 0) { why = INFLATE_FULL; going = false; }
+                    else { step = INF_CODES; }
+                }
+                case INF_STORED: {
+                    while (left > 0) {
+                        if (out >= limit) { why = INFLATE_FULL; going = false; break; }
+                        byte b;
+                        if (nbits >= 8) { b = (byte)(int)bits; bits = bits >> 8; nbits -= 8; }
+                        else if (took < end) { b = try src[took]; took++; }
+                        else { going = false; break; }
+                        try dst[out] = b;
+                        try z.window[at] = b;
+                        out++; at = (at + 1) & 32767;
+                        left--;
+                    }
+                    if (left == 0) { step = try z.last ? INF_END : INF_BLOCK; }
+                }
+                case INF_HEADER: {
+                    if (nbits < 8) { going = false; break; }
+                    int b = (int)bits & 255;
+                    bits = bits >> 8; nbits -= 8;
+                    if (try header(z, b)) { step = INF_BLOCK; }
+                }
+                case INF_BLOCK: {
+                    if (nbits < 3) { going = false; break; }
+                    try z.last = (bits & 1) != 0;
+                    int kind = (int)(bits >> 1) & 3;
+                    bits = bits >> 3; nbits -= 3;
+                    if (kind == 0) { step = INF_STORED_LEN; }
+                    else if (kind == 1) { try fixed_codes(z); step = INF_CODES; }
+                    else if (kind == 2) { step = INF_COUNTS; }
+                    else { fail BadDeflate; }
+                }
+                case INF_STORED_LEN: {
+                    int odd = nbits & 7;                // a stored block starts on a whole byte
+                    if (nbits - odd < 32) { going = false; break; }
+                    bits = bits >> odd; nbits -= odd;
+                    left = (int)bits & 65535;
+                    if (((int)(bits >> 16) & 65535) != (left ^ 65535)) { fail BadDeflate; }
+                    bits = bits >> 32; nbits -= 32;
+                    step = INF_STORED;
+                }
+                case INF_COUNTS: {
+                    if (nbits < 14) { going = false; break; }
+                    try z.nlit = ((int)bits & 31) + 257;
+                    try z.ndist = ((int)(bits >> 5) & 31) + 1;
+                    try z.ncode = ((int)(bits >> 10) & 15) + 4;
+                    bits = bits >> 14; nbits -= 14;
+                    if (try z.nlit > 286 || try z.ndist > 30) { fail BadDeflate; }
+                    // 19 lengths of 3 bits are 57 bits: more than are held at once, so they are read one by one
+                    try z.nlens = -(try z.ncode);
+                    try fill(z.lens, 0);
+                    step = INF_LENS;
+                }
+                case INF_LENS: {
+                    int have = try z.nlens;
+                    if (have < 0) {
+                        if (nbits < 3) { going = false; break; }
+                        int slot = try order[try z.ncode + have];
+                        try z.lens[slot] = (int)bits & 7;
+                        bits = bits >> 3; nbits -= 3;
+                        try z.nlens = have + 1;
+                        if (have == -1) {
+                            // the codes for the lengths live in `dist` until its own are known
+                            try codes(z.lens, 0, 19, z.dist.fast, z.dist.counts, z.dist.symbols);
+                        }
+                        continue;
+                    }
+                    int total = try z.nlit + try z.ndist;
+                    if (have < total) {
+                        int s = try symbol(bits, nbits, z.dist.fast, z.dist.counts, z.dist.symbols);
+                        if (s < 0) { going = false; break; }
+                        int used = s & 15;
+                        s = s >> 4;
+                        int value = s; int times = 1;
+                        if (s >= 16) {
+                            int extra = s == 16 ? 2 : s == 17 ? 3 : 7;
+                            if (used + extra > nbits) { going = false; break; }
+                            times = (s == 18 ? 11 : 3) + ((int)(bits >> used) & ((1 << extra) - 1));
+                            used += extra;
+                            value = 0;
+                            if (s == 16) { if (have == 0) { fail BadDeflate; } value = try z.lens[have - 1]; }
+                        }
+                        bits = bits >> used; nbits -= used;
+                        if (have + times > total) { fail BadDeflate; }
+                        for (int i = 0; i < times; i++) { try z.lens[have + i] = value; }
+                        try z.nlens = have + times;
+                        continue;
+                    }
+                    if (try z.lens[256] == 0) { fail BadDeflate; }      // no way to end the block
+                    try codes(z.lens, 0, try z.nlit, z.lit.fast, z.lit.counts, z.lit.symbols);
+                    try codes(z.lens, try z.nlit, try z.ndist, z.dist.fast, z.dist.counts, z.dist.symbols);
+                    step = INF_CODES;
+                }
+                case INF_END: {
+                    why = INFLATE_DONE; going = false;
+                }
+            }
+        }
+        if (step == INF_END) { took -= nbits >> 3; bits = 0; nbits = 0; }      // bytes looked at but not part of the data
+        try z.step = step;
+        try z.bits = bits; try z.nbits = nbits;
+        try z.at = at;
+        try z.left = left; try z.back = back;
+        try z.total += out - to;
+        try z.read = took; try z.wrote = out;
+        return why;
+    }
+}

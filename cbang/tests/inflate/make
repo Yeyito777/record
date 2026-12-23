@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+# Compressed files with their originals, for tests/inflate. Usage: make DIR
+import gzip, io, os, random, sys, zlib
+out = sys.argv[1]
+r = random.Random(7)
+words = [bytes(r.choices(b"etaoinshrdlu", k=r.randint(2, 9))) for _ in range(900)]
+text = b" ".join(r.choice(words) for _ in range(60000))
+cases = {
+    "empty": b"", "one": b"x", "run": b"a" * 100000, "text": text,
+    "noise": r.randbytes(70000), "far": (lambda h: h + b"z" * 200 + h)(r.randbytes(32568)),
+    "json": b'{"t":"MESSAGE_CREATE","s":12,"op":0,"d":{"content":"hi"}}' * 300,
+}
+names = []
+def put(name, kind, packed, plain):
+    open(f"{out}/{name}.z", "wb").write(packed); open(f"{out}/{name}.raw", "wb").write(plain)
+    names.append(f"{kind} {name}")
+for name, plain in cases.items():
+    for level in (0, 1, 9):
+        put(f"{name}{level}", 1, zlib.compress(plain, level), plain)
+    c = zlib.compressobj(9, zlib.DEFLATED, 15, 8, zlib.Z_FIXED)
+    put(name + "f", 1, c.compress(plain) + c.flush(), plain)
+b = io.BytesIO()
+with gzip.GzipFile("a name.txt", "wb", 9, b) as g: g.write(text)
+put("gz", 2, b.getvalue(), text)
+g = b.getvalue()
+plain_gz = gzip.compress(text, 9)
+hdr = bytes([0x1f, 0x8b, 8, 4 | 8 | 16 | 2]) + bytes(6) + b"\x03\x00abc" + b"name\0" + b"comment\0" + b"\x12\x34"
+put("gzall", 2, hdr + plain_gz[10:], text)
+# Discord's gateway: one stream for the whole connection, flushed after every message
+c = zlib.compressobj(6)
+packed = plain = b""
+for i in range(400):
+    m = b'{"t":"PRESENCE_UPDATE","s":%d,"op":0,"d":{"user":{"id":"%d"},"status":"idle"}}' % (i, r.getrandbits(62))
+    packed += c.compress(m) + c.flush(zlib.Z_SYNC_FLUSH); plain += m
+put("stream", 3, packed, plain)
+open(f"{out}/cases.txt", "w").write("\n".join(names) + "\n")
