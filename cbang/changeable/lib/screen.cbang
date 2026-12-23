@@ -23,14 +23,17 @@ struct Cell { int ch; int fg; int bg; int attr; int tag; }      // ch: a charact
 
 struct Band { int top; int bottom; int left; int right; }       // of cells, bottom and right not included
 
-// What else belongs to a frame, such as pictures: each adds its codes (Screen::code) once the
-// cells are sent and before the cursor is placed. Screen::moved and moved_band say which rows were moved.
-registry Layers { void add(); }
+// What else belongs to a frame, such as pictures. `before` comes when all cells are drawn and none
+// is sent: characters from Screen::STAND_IN on are not for the terminal, and whoever drew them
+// replaces them there (Screen::stands says in which rows they are). `add` adds codes (Screen::code) once
+// the cells are sent, before the cursor is placed. Screen::moved and moved_band say which rows were moved.
+registry Layers { void before(); void add(); }
 
 module Screen {
     pub const int COLS = 640; pub const int ROWS = 240;         // the most
     pub const int PLAIN = -1; pub const int SEE = -2; pub const int PALETTE = 1 << 24;
     pub const int BOLD = 1; pub const int DIM = 2; pub const int ITALIC = 4; pub const int UNDER = 8; pub const int STRIKE = 16; pub const int REVERSE = 32;
+    pub const int STAND_IN = 0x100000;
     pub const int REST = -1;                                    // the right half of a wide character
     pub const int BAR = 6; pub const int LINE = 4; pub const int BLOCK = 2;    // cursor shapes
     const int NEVER = -1000000000;                              // no character: a cell whose looks are not known
@@ -38,6 +41,7 @@ module Screen {
 
     pub int cols; pub int rows;
     Cell want[ROWS][COLS]; Cell have[ROWS][COLS];
+    pub bool stands[ROWS];
     pub long ids[ROWS]; long had_ids[ROWS];                     // what a row of the band shows; 0 if nothing that could move
     pub Band band;                                              // rows that may be moved together; none if empty
     Band had_band;
@@ -98,7 +102,7 @@ module Screen {
         if (c != cols || r != rows) { cols = c; rows = r; lost = true; }
         Cell blank; blank.ch = ' '; blank.fg = PLAIN; blank.bg = background;
         for (int y = 0; y < rows; y++) { for (int x = 0; x < cols; x++) { try want[y][x] = blank; } }
-        fill(ids, 0);
+        fill(ids, 0); fill(stands, false);
         Band none; band = none; pane = none; must = 0; may_up = true; may_down = true;
         cursor_shape = 0;
         try unclip();
@@ -131,7 +135,20 @@ module Screen {
         if (ch == ' ' && (p.attr & (UNDER | STRIKE | REVERSE)) == 0) { c.fg = PLAIN; c.attr = 0; }
         try want[row][col] = c;
         if (w == 2) { c.ch = REST; try want[row][col + 1] = c; }
+        if (ch >= STAND_IN) { try stands[row] = true; }
     }
+
+    // Fills a block with one character of a column, and leaves the background and tags that are there.
+    pub void stand_in(int row, int col, int h, int w, int ch) {
+        int x0 = col < left ? left : col; int x1 = col + w > right ? right : col + w;
+        if (x0 >= x1) { return; }
+        for (int y = row < top ? top : row; y < row + h && y < bottom; y++) {
+            try part(y, x0); try part(y, x1 - 1);
+            for (int x = x0; x < x1; x++) { try want[y][x].ch = ch; }
+            try stands[y] = true;
+        }
+    }
+    pub void set(int row, int col, Cell c) { try want[row][col] = c; }
 
     pub int text(int row, int col, const byte[] words, int at, int end, Pen p) {
         while (at < end && try words[at] != 0) {
@@ -336,6 +353,7 @@ module Screen {
     // Sends what changed. What goes to the terminal in between belongs to the same frame.
     pub void show() {
         nout = 0;
+        for (int i = 0; i < Layers::count; i++) { try Layers::before(i); }
         now_known = false; at_row = -1;
         try code("\e[?2026h");
         int empty = nout;

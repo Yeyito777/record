@@ -13,6 +13,7 @@ struct Glyph {
 
 module Width {
     const int MARK = 1; const int WIDE = 2;
+    pub const int PICTURES = 0x100000; pub const int PICTURES_END = 0x10c000;      // each stands for a small picture: see ui/pictures.cbang
     int version;
 
     pub void begin() { if (version != WidthTable::VERSION) { try WidthTable::fill_in(); version = WidthTable::VERSION; } }
@@ -63,7 +64,7 @@ module Width {
         c = g.ch;
         if (try mark(c)) { return g; }
         if (c < 32 || c == 127) { return g; }
-        g.w = c < 0x40000 && try WidthTable::kinds[c] == WIDE ? 2 : 1;
+        g.w = (c < 0x40000 && try WidthTable::kinds[c] == WIDE) || (c >= PICTURES && c < PICTURES_END) ? 2 : 1;
         int i = at + g.n;
         if (try flag(c)) {
             if (i < end) {

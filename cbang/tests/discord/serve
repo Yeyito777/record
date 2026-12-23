@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives import hashes, serialization as ser
 from cryptography.hazmat.primitives.asymmetric import ec
 D = sys.argv[1]; now = dt.datetime.now(dt.timezone.utc)
 key = ec.generate_private_key(ec.SECP256R1()); name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "dc test")])
-hosts = ["discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net"]
+hosts = ["discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net", "images-ext-1.discordapp.net", "images-ext-2.discordapp.net"]
 cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(5)
         .not_valid_before(now - dt.timedelta(1)).not_valid_after(now + dt.timedelta(90))
         .add_extension(x509.SubjectAlternativeName([x509.DNSName(h) for h in hosts]), False).sign(key, hashes.SHA256()))

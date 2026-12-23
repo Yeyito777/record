@@ -1,0 +1,8 @@
+// Pictures: loading, keeping, sending and placing them.
+module Test {
+    pub void step() {
+        if (Look::stage == 0) { try Look::check(true, "began"); try Look::done(); }
+    }
+}
+void init() { try Look::begin("pictures:", 120, 40); }
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

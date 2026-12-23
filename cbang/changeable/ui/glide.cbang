@@ -142,6 +142,7 @@ module Glide : Layers(90) {
     }
     bool same(Band a, Band b) { return a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right; }
 
+    void before() { }
     void add() {
         if (!on) { return; }
         if (Screen::lost) { sent_any = false; clip_any = false; away = false; reset = true; moved = 0.0d; eased = 0.0d; }

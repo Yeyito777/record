@@ -31,14 +31,18 @@ struct Socket {
 module Base64 {
     pub int encode(const byte[] src, int from, int n, byte[] dst, int at) {
         int i = 0;
+        byte letters[64]; copy(letters, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+        while (i + 3 <= n) {                                    // pictures go through here
+            int v = (try src[from + i]) << 16 | (try src[from + i + 1]) << 8 | try src[from + i + 2];
+            try put_int(dst, at, (int)(try letters[v >> 18]) | (int)(try letters[v >> 12 & 63]) << 8 | (int)(try letters[v >> 6 & 63]) << 16 | (int)(try letters[v & 63]) << 24);
+            i += 3; at += 4;
+        }
         while (i < n) {
             int left = n - i;
             int v = (try src[from + i]) << 16;
             if (left > 1) { v |= (try src[from + i + 1]) << 8; }
-            if (left > 2) { v |= try src[from + i + 2]; }
             for (int j = 0; j < 4; j++) {
-                int d = (v >> (18 - j * 6)) & 63;
-                try dst[at + j] = (byte)(j > left ? '=' : d < 26 ? 'A' + d : d < 52 ? 'a' + d - 26 : d < 62 ? '0' + d - 52 : d == 62 ? '+' : '/');
+                try dst[at + j] = j > left ? (byte)'=' : try letters[v >> (18 - j * 6) & 63];
             }
             i += 3; at += 4;
         }

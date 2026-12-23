@@ -1,30 +1,235 @@
 // Pictures in the terminal, by Kitty's graphics protocol.
 //
-//     Picture@ p = try Pictures::of(url, 0, n);               // asks for it to be loaded, once
-//     Rect r = Pictures::box(wide, tall, most_cols, most_rows);   // the cells a picture of so many pixels takes
-//     try Pictures::place(p, row, col, r.h, r.w, false);      // in every frame it is to be seen in
+//     Picture@ p = try Pictures::of(url, 0, n);                   // asks for it to be loaded, once
+//     Picture@ p = try Pictures::fitting(url, 0, n, wide, tall, r);   // the same, made to fill r, when its pixels are known
+//     Rect r = try Pictures::box(wide, tall, most_cols, most_rows);   // the cells a picture of so many pixels takes
+//     try Pictures::place(p, row, col, r.h, r.w, false);          // in every frame it is to be seen in
 //
-// A picture may lie partly outside the clip, and what is drawn over it later hides it there.
+// All of it is asked anew in every frame: what no frame asks for any more is not loaded, and forgotten in
+// time. So one may ask for what is not in view yet, saying how many rows away it is with Pictures::far.
+//
+// place() goes over what was drawn there, once the picture can be shown; the cells keep their tags and
+// background. The picture may lie partly outside the clip, and what is drawn over it later hides it there.
+//
 // A custom emoji is a character: Pictures::emoji gives one that takes two columns and can stand in any text.
+//
+// An address may also be asset:NAME. Loading is in pictures_load.cbang, the terminal's side in pictures_show.cbang.
 enum PictureState { PICTURE_LOADING, PICTURE_READY, PICTURE_FAILED }
-struct Picture { int url; PictureState state; int w; int h; }   // w, h: its pixels, once ready
+
+struct Picture {
+    int url; PictureState state; int w; int h;      // w, h: its pixels, once ready
+    long key;                       // of what it shows and how large: also names its file
+    int resized;                    // the address that gives it at the size it is wanted in, or 0
+    int most_w; int most_h;         // the pixels it is to fit in, or 0
+    int frame;                      // the last one that asked for it
+    int far;                        // rows it is away from what can be seen
+    bool loading; int tries; int not_before;
+    int id; bool there;             // its number in the terminal, and whether that has all of it
+}
 
 module Pictures {
-    pub Picture@ of(const byte[] url, int at, int n) { return null; }
+    Picture@ table[*];              // by key; a power of two of them
+    int used;
+    pub Picture@ asked[*];          // by the last frame, and not in the terminal yet
+    int asked_in = -1;
+    pub int numbers;                // given to pictures in the terminal
 
-    pub Rect box(int wide, int tall, int most_cols, int most_rows) {
-        Rect r;
-        int cw = App::cell_w > 0 ? App::cell_w : 10; int ch = App::cell_h > 0 ? App::cell_h : 20;
-        if (wide <= 0 || tall <= 0) { return r; }
-        float scale = 1.0;
-        if ((float)wide * scale > (float)(most_cols * cw)) { scale = (float)(most_cols * cw) / (float)wide catch 1.0; }
-        if ((float)tall * scale > (float)(most_rows * ch)) { scale = (float)(most_rows * ch) / (float)tall catch 1.0; }
-        r.w = (int)ceil((float)wide * scale / (float)cw catch 1.0); r.h = (int)ceil((float)tall * scale / (float)ch catch 1.0);
-        if (r.w < 1) { r.w = 1; } if (r.h < 1) { r.h = 1; }
-        return r;
+    // ---- finding ----
+
+    long mix(long h, const byte[] text, int at, int n) {
+        for (int i = 0; i < n; i++) { h = (h ^ try text[at + i]) * 0x100000001b3L; }
+        return h;
     }
 
-    pub void place(Picture@ p, int row, int col, int h, int w, bool selected) { }
+    int spot(long key) {
+        int mask = len(table) - 1;
+        int i = (int)(key >> 20) & mask;
+        while (alive(try table[i]) && try table[i].key != key) { i = (i + 1) & mask; }
+        return i;
+    }
 
-    pub int emoji(long id, bool moves) { return 0xe000; }
+    // Forgets pictures nobody asked for lately, and makes the table large enough for the rest.
+    void tidy() {
+        int left = 0;
+        for (Picture@ p in Picture) {
+            if (App::frames - try p.frame > 600 && !(try p.there) && !(try p.loading)) { try Store::drop(try p.url); try Store::drop(try p.resized); try free p; }
+            else { left++; }
+        }
+        int size = 1024;
+        while (size < left * 3) { size = size * 2; }
+        try resize(table, 0); try resize(table, size);
+        for (Picture@ p in Picture) { int i = try spot(try p.key); try table[i] = p; }
+        used = left;
+    }
+
+    // What the address says of who may read it changes, and the picture does not.
+    int named(const byte[] url, int at, int n) {
+        for (int i = 0; i + 4 <= n; i++) { if (try url[at + i] == '?') { return try Bytes::same(url, at + i + 1, "ex=", 0, 3) ? i : n; } }
+        return n;
+    }
+
+    Picture@ get(const byte[] url, int at, int n, int most_w, int most_h) {
+        long key = try mix(0x4bf29ce484222325L, url, at, try named(url, at, n));
+        key = ((key ^ most_w) * 0x100000001b3L ^ most_h) * 0x100000001b3L;
+        if (len(table) == 0 || used * 3 > len(table) * 2) { try tidy(); }
+        int i = try spot(key);
+        Picture@ p = try table[i];
+        if (!alive(p)) {
+            p = try new Picture;
+            try table[i] = p; used++;
+            try p.key = key; try p.url = try Store::put(url, at, n);
+            try p.most_w = most_w; try p.most_h = most_h;
+            try PictureFiles::known(p);
+        }
+        try ask(p);
+        return p;
+    }
+
+    pub void ask(Picture@ p) {
+        if (asked_in != App::frames) { asked_in = App::frames; try resize(asked, 0); }
+        try p.far = 0;
+        if (try p.frame == App::frames) { return; }
+        try p.frame = App::frames;
+        if (!(try p.there) && !(try p.state == PICTURE_FAILED && !(try PictureLoads::again(p)))) { try push(asked, p); }
+    }
+
+    pub Picture@ of(const byte[] url, int at, int n) { return n <= 0 ? null : try get(url, at, n, 0, 0); }
+
+    // Whether what the last frame drew asked for it.
+    pub bool wanted(Picture@ p) { return App::frames - try p.frame <= 1; }
+
+    pub void far(Picture@ p, int rows) { if (alive(p)) { try p.far = rows; } }
+
+    // ---- sizes ----
+
+    pub int cell_w() { return App::cell_w > 0 ? App::cell_w : 8; }
+    pub int cell_h() { return App::cell_h > 0 ? App::cell_h : 16; }
+
+    // The whole cells whose shape is closest to the picture's, not larger than it is; of two as good, the larger.
+    pub Rect box(int wide, int tall, int most_cols, int most_rows) { return try grown_box(wide, tall, most_cols, most_rows, 1.0); }
+
+    // The same for one that may be made up to `most` times larger.
+    pub Rect grown_box(int wide, int tall, int most_cols, int most_rows, float most) {
+        Rect best;
+        if (wide <= 0 || tall <= 0 || most_cols <= 0 || most_rows <= 0) { return best; }
+        float cw = (float)(try cell_w()); float ch = (float)(try cell_h());
+        float scale = most; bool whole = true;
+        float fits = try least((float)most_cols * cw / (float)wide, (float)most_rows * ch / (float)tall);
+        if (fits < scale) { scale = fits; whole = false; }
+        float cols = (float)wide * scale / cw; float rows = (float)tall * scale / ch;
+        int limit_w = whole ? (int)ceil(cols - 0.0001) : most_cols; int limit_h = whole ? (int)ceil(rows - 0.0001) : most_rows;
+        limit_w = try within(limit_w, 1, most_cols); limit_h = try within(limit_h, 1, most_rows);
+        float shape = (float)wide / (float)tall;
+        float off = 1000000.0;
+        for (int i = 0; i < 4; i++) {
+            Rect r;
+            if (i < 2) {                            // so many rows, and the columns that go with them
+                r.h = try within((int)floor(rows) + i, 1, limit_h);
+                r.w = try within((int)floor((float)r.h * ch * shape / cw + 0.5), 1, limit_w);
+            } else {
+                r.w = try within((int)floor(cols) + i - 2, 1, limit_w);
+                r.h = try within((int)floor((float)r.w * cw / shape / ch + 0.5), 1, limit_h);
+            }
+            float wrong_by = log((float)r.w * cw / ((float)r.h * ch) / shape);
+            if (wrong_by < 0.0) { wrong_by = -wrong_by; }
+            if (wrong_by < off - 0.005 || (wrong_by <= off + 0.005 && r.w * r.h > best.w * best.h)) { off = wrong_by; best = r; }
+        }
+        return best;
+    }
+
+    int within(int v, int low, int high) { return v > high ? high : v < low ? low : v; }
+    float least(float a, float b) { return a < b ? a : b; }
+
+    // The picture made to fill the cells of r. wide and tall are its own pixels.
+    pub Picture@ fitting(const byte[] url, int at, int n, int wide, int tall, Rect r) {
+        if (n <= 0) { return null; }
+        int w = r.w * try cell_w(); int h = r.h * try cell_h();
+        if (wide <= 0 || tall <= 0 || w <= 0 || h <= 0) { return try of(url, at, n); }
+        float scale = try least(1.0, try least((float)w / (float)wide, (float)h / (float)tall));
+        w = try within((int)floor((float)wide * scale + 0.5), 1, wide); h = try within((int)floor((float)tall * scale + 0.5), 1, tall);
+        Picture@ p = try get(url, at, n, w, h);
+        if (try p.state == PICTURE_LOADING && try p.resized == 0 && try p.tries == 0) { try p.resized = try resizer(url, at, n, w, h); }
+        return p;
+    }
+
+    // Discord's own servers give pictures in any size, as PNG, which the terminal reads by itself. Returns that address, or 0.
+    int resizer(const byte[] url, int at, int n, int w, int h) {
+        byte made[4096];
+        int from = 0;
+        if (n > 3900) { return 0; }
+        if (try starts(url, at, n, "https://cdn.discordapp.com/attachments/")) { from = 26; }
+        else if (try starts(url, at, n, "https://media.discordapp.net/attachments/")) { from = 28; }
+        else if (!(try starts(url, at, n, "https://images-ext-"))) { return 0; }
+        int to = from > 0 ? try Bytes::put(made, 0, "https://media.discordapp.net") : 0;
+        try Bytes::move(made, to, url, at + from, n - from);
+        bool more = false;
+        for (int i = 0; i < n; i++) { if (try url[at + i] == '?') { more = true; } }
+        to += n - from;
+        if (try made[to - 1] != '&' && try made[to - 1] != '?') { try made[to] = (byte)(more ? '&' : '?'); to++; }
+        to = try Bytes::put(made, to, "format=png&width=");
+        to = try Bytes::put_number(made, to, w);
+        to = try Bytes::put(made, to, "&height=");
+        to = try Bytes::put_number(made, to, h);
+        return try Store::put(made, 0, to);
+    }
+
+    pub bool starts(const byte[] text, int at, int n, const byte[] with) { return n >= len(with) && try Bytes::same(text, at, with, 0, len(with)); }
+
+    // ---- showing ----
+
+    pub void place(Picture@ p, int row, int col, int h, int w, bool selected) {
+        if (!alive(p) || h <= 0 || w <= 0) { return; }
+        try ask(p);
+        if (try p.there) { try PictureLayer::wish(p, row, col, h, w, selected); }
+    }
+
+    // ---- custom emoji ----
+
+    pub int emoji(long id, bool moves) { return Width::PICTURES + try Emojis::number(id, moves); }
+
+    // Discord's number for one of these characters, or 0 if it is another.
+    pub long emoji_id(int ch) { int k = ch - Width::PICTURES; return k < 0 || k >= len(Emojis::all) ? 0L : try Emojis::all[k].id; }
+    pub bool emoji_moves(int ch) { int k = ch - Width::PICTURES; return k >= 0 && k < len(Emojis::all) && try Emojis::all[k].moves; }
+}
+
+struct Emoji { long id; bool moves; Picture@ p; }
+
+module Emojis {
+    pub Emoji all[*];
+    int spots[*];                   // by id: a place in `all`, and one
+
+    int spot(long id) {
+        int mask = len(spots) - 1;
+        int i = (int)((id * 0x9e3779b97f4a7c15L) >> 40) & mask;
+        while (try spots[i] != 0 && try all[try spots[i] - 1].id != id) { i = (i + 1) & mask; }
+        return i;
+    }
+
+    pub int number(long id, bool moves) {
+        if (len(all) * 2 >= len(spots)) {
+            int size = len(spots) == 0 ? 1024 : len(spots) * 2;
+            try resize(spots, 0); try resize(spots, size);
+            for (int k = 0; k < len(all); k++) { int s = try spot(try all[k].id); try spots[s] = k + 1; }
+        }
+        int i = try spot(id);
+        if (try spots[i] != 0) { return try spots[i] - 1; }
+        if (Width::PICTURES + len(all) >= Width::PICTURES_END) { return 0; }
+        Emoji e; e.id = id; e.moves = moves;
+        try push(all, e);
+        try spots[i] = len(all);
+        return len(all) - 1;
+    }
+
+    // The picture of one, asked for in this frame.
+    pub Picture@ picture(int k) {
+        Emoji e = try all[k];
+        if (alive(e.p)) { try Pictures::ask(e.p); return e.p; }
+        byte url[96];
+        int n = try Bytes::put(url, 0, "https://cdn.discordapp.com/emojis/");
+        n = try Bytes::put_number(url, n, e.id);
+        n = try Bytes::put(url, n, ".png?size=32&quality=lossless");
+        e.p = try Pictures::of(url, 0, n);
+        try all[k] = e;
+        return e.p;
+    }
 }

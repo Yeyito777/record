@@ -1,0 +1,242 @@
+// The terminal's side of pictures: sending each once, and placing them where the frame has them.
+//
+// A picture's cells, and an emoji's, are drawn with stand-in characters. When a frame is complete, what
+// is left of them says what can be seen of each picture, whatever was drawn over it; the cells are then
+// emptied and every rectangle that is left gets a placement. A placement stays as long as frames agree on
+// it. st keeps what stands under a picture from showing by remembering it when the picture is placed, so
+// those cells must not change afterwards, and a placement that differs in anything gets a new number.
+struct Wish { Picture@ p; int row; int col; int h; int w; bool selected; int bg; }
+
+// Part of a picture that was to take whole_h x whole_w cells: the h x w ones from (down, over) on.
+struct Placed { Picture@ p; int id; int row; int col; int h; int w; int down; int over; int whole_h; int whole_w; bool selected; int bg; }
+
+module PictureLayer : Layers(10) {
+    const int FIRST = Width::PICTURES_END;      // the first stand-in for a wish
+    Wish wishes[*];
+    Placed now[*]; Placed had[*]; bool kept[*]; // what is placed: in this frame, and in the terminal
+    int numbers;
+    pub int shown;                              // placements in the terminal
+
+    pub void wish(Picture@ p, int row, int col, int h, int w, bool selected) {
+        Wish k; k.p = p; k.row = row; k.col = col; k.h = h; k.w = w; k.selected = selected;
+        if (len(wishes) >= 8192) { return; }
+        k.bg = Screen::PLAIN - 1;
+        try push(wishes, k);
+        try Screen::stand_in(row, col, h, w, FIRST + len(wishes) - 1);
+    }
+
+    pub void before() {
+        try resize(now, 0);
+        for (int y = 0; y < Screen::rows; y++) { if (try Screen::stands[y]) { try row(y); } }
+        // st itself cuts pictures off at the pane's edge: one that goes on below it is placed whole, and stays as it is when the rows move
+        int edge = Glide::on && Glide::clips ? Screen::pane.bottom : 0;
+        for (int i = 0; i < len(now) && edge > 0; i++) {
+            Placed q = try now[i];
+            if (q.row + q.h == edge && q.row >= Screen::pane.top && q.down + q.h < q.whole_h) { try now[i].h = q.whole_h - q.down; }
+        }
+        try resize(wishes, 0);
+    }
+
+    void row(int y) {
+        int x = 0;
+        while (x < Screen::cols) {
+            Cell c = try Screen::look(y, x);
+            if (c.ch < Screen::STAND_IN) { x++; continue; }
+            if (c.ch < FIRST) { try emoji(y, x, c); x += 2; continue; }
+            int k = c.ch - FIRST; int from = x;
+            if (k >= len(wishes)) { x++; continue; }
+            Wish w = try wishes[k];
+            if (w.bg < Screen::PLAIN) { w.bg = c.bg; try wishes[k].bg = c.bg; }     // the cells must stay as they are, so a line's highlight does not reach them
+            int ch = c.ch;
+            while (c.ch == ch) {
+                c.ch = ' '; c.fg = Screen::PLAIN; c.bg = w.bg; c.attr = 0;
+                try Screen::set(y, x, c);
+                x++;
+                if (x >= Screen::cols) { break; }
+                c = try Screen::look(y, x);
+            }
+            bool more = false;                          // of a rectangle begun in the row above?
+            for (int i = len(now) - 1; i >= 0 && i > len(now) - 200; i--) {
+                Placed q = try now[i];
+                if (q.p == w.p && q.row + q.h == y && q.col == from && q.w == x - from && q.row - q.down == w.row && q.col - q.over == w.col) { try now[i].h = q.h + 1; more = true; break; }
+            }
+            if (more) { continue; }
+            Placed part;
+            part.p = w.p; part.row = y; part.col = from; part.h = 1; part.w = x - from; part.down = y - w.row; part.over = from - w.col;
+            part.whole_h = w.h; part.whole_w = w.w; part.selected = w.selected; part.bg = w.bg;
+            try push(now, part);
+        }
+    }
+
+    void emoji(int y, int x, Cell c) {
+        int k = c.ch - Width::PICTURES;
+        Picture@ p = k < len(Emojis::all) ? try Emojis::picture(k) : null;
+        bool there = alive(p) && try p.there;
+        c.ch = there ? ' ' : 0x25c7;
+        if (there) { c.fg = Screen::PLAIN; c.attr = 0; }
+        try Screen::set(y, x, c);
+        c.ch = ' '; c.fg = Screen::PLAIN;
+        try Screen::set(y, x + 1, c);
+        if (!there) { return; }
+        Placed all_of; all_of.p = p; all_of.row = y; all_of.col = x; all_of.h = 1; all_of.w = 2; all_of.whole_h = 1; all_of.whole_w = 2;
+        all_of.selected = c.bg == Theme::selected; all_of.bg = c.bg;
+        try push(now, all_of);
+    }
+
+    bool same(Placed a, Placed b) {
+        return a.p == b.p && a.row == b.row && a.col == b.col && a.h == b.h && a.w == b.w && a.down == b.down && a.over == b.over
+            && a.whole_h == b.whole_h && a.whole_w == b.whole_w && a.selected == b.selected && a.bg == b.bg;
+    }
+
+    // Forgets the placements of a picture the terminal no longer has.
+    pub void gone(Picture@ p) {
+        for (int i = len(had) - 1; i >= 0; i--) { if (try had[i].p == p) { try had[i] = try had[len(had) - 1]; try resize(had, len(had) - 1); } }
+    }
+
+    pub void add() {
+        int changes = 0;
+        if (Screen::lost) { try PictureSender::settle(); try Screen::code("\e_Ga=d,d=a,q=2\e\\"); try resize(had, 0); }
+        try resize(kept, 0); try resize(kept, len(had));
+        Band b = Screen::moved_band;
+        for (int i = 0; i < len(had) && Screen::moved != 0; i++) {          // they went along with their first row
+            Placed q = try had[i]; int to = q.row - Screen::moved;
+            if (q.row < b.top || q.row >= b.bottom) { continue; }
+            if (to >= b.top && to < b.bottom) { try had[i].row = to; } else { try had[i].bg = Screen::PLAIN - 1; }      // its first row is gone, and it with it
+        }
+        int at = 0;
+        for (int i = 0; i < len(now); i++) {
+            for (int tries = 0; tries < len(had); tries++) {                // they mostly come in the same order
+                if (at >= len(had)) { at = 0; }
+                if (!(try kept[at]) && try same(try now[i], try had[at])) { try kept[at] = true; try now[i].id = try had[at].id; at++; break; }
+                at++;
+            }
+            if (try now[i].id == 0) { changes++; }
+        }
+        for (int i = 0; i < len(had); i++) { if (!(try kept[i])) { changes++; } }
+        shown = len(now);
+        if (changes == 0) { return; }
+        try PictureSender::settle();
+        for (int i = 0; i < len(had); i++) {
+            if (try kept[i] || !alive(try had[i].p)) { continue; }
+            try Screen::code("\e_Ga=d,d=i,q=2,i="); try Screen::number(try had[i].p.id);
+            try Screen::code(",p="); try Screen::number(try had[i].id); try Screen::code("\e\\");
+        }
+        for (int i = 0; i < len(now); i++) { if (try now[i].id == 0) { numbers++; try now[i].id = numbers; try put(try now[i]); } }
+        try resize(had, 0);
+        for (int i = 0; i < len(now); i++) { try push(had, try now[i]); }
+    }
+
+    void put(Placed q) {
+        try Screen::go(q.row, q.col);
+        try Screen::code("\e_Ga=p,q=1,C=1,z=1,i="); try Screen::number(try q.p.id); try Screen::code(",p="); try Screen::number(q.id);
+        try Screen::code(",c="); try Screen::number(q.w); try Screen::code(",r="); try Screen::number(q.h);
+        if (q.h != q.whole_h || q.w != q.whole_w) {
+            int x0 = try part(try q.p.w, q.over, q.whole_w); int x1 = try part(try q.p.w, q.over + q.w, q.whole_w);
+            int y0 = try part(try q.p.h, q.down, q.whole_h); int y1 = try part(try q.p.h, q.down + q.h, q.whole_h);
+            try Screen::code(",x="); try Screen::number(x0); try Screen::code(",y="); try Screen::number(y0);
+            try Screen::code(",w="); try Screen::number(x1 > x0 ? x1 - x0 : 1); try Screen::code(",h="); try Screen::number(y1 > y0 ? y1 - y0 : 1);
+        }
+        try Screen::code(q.selected ? ",V=1\e\\" : "\e\\");
+    }
+
+    int part(int pixels, int cell, int cells) { return try (int)((long)pixels * cell / cells); }
+}
+
+// Sends pictures to the terminal, a little at a time so that frames and keys do not wait behind them.
+module PictureSender {
+    const int CHUNK = 3072;                     // bytes that make the 4096 letters of one code
+    const int REST = 393216;                    // no more than this is sent at once when a frame has to go out
+    const int MOST = 700; const long MOST_BYTES = 200000000L;      // in the terminal, unpacked; it drops the oldest itself at 1024 and 320 MB
+    Picture@ now; byte body[16777216]; int size; int at;
+    byte code[4400]; int ncode;
+    int count; long bytes; pub int sent;
+
+    pub bool busy() { return alive(now); }
+
+    long weight(Picture@ p) { return (long)(try p.w) * (try p.h) * 4; }
+
+    // The nearest that is ready and asked for.
+    Picture@ next() {
+        Picture@ best = null;
+        for (int i = 0; i < len(Pictures::asked); i++) {
+            Picture@ p = try Pictures::asked[i];
+            if (!alive(p) || try p.state != PICTURE_READY || try p.there) { continue; }
+            if (best == null || try p.far < try best.far) { best = p; }
+        }
+        return best;
+    }
+
+    void begin(Picture@ p) {
+        size = PictureFiles::read(p) catch 0;
+        if (size == 0) { try PictureFiles::lose(try p.key); try p.state = PICTURE_LOADING; return; }
+        try Bytes::move(body, 0, PictureFiles::whole, 0, size);
+        at = 0; now = p;
+        if (try p.id == 0) { Pictures::numbers++; try p.id = Pictures::numbers; }
+    }
+
+    // Writes the next piece of the picture into `code`.
+    void piece() {
+        ncode = 0;
+        if (at == 0) { ncode = try Bytes::put(code, 0, "\e_Ga=t,t=d,f=100,q=2,i="); ncode = try Bytes::put_number(code, ncode, try now.id); ncode = try Bytes::put(code, ncode, ","); }
+        else { ncode = try Bytes::put(code, 0, "\e_G"); }
+        int n = size - at < CHUNK ? size - at : CHUNK;
+        ncode = try Bytes::put(code, ncode, at + n < size ? "m=1;" : "m=0;");
+        ncode = try Base64::encode(body, at, n, code, ncode);
+        ncode = try Bytes::put(code, ncode, "\e\\");
+        at += n;
+    }
+
+    void finished() {
+        try now.there = true; now = null; sent++;
+        count = 0; bytes = 0;
+        for (Picture@ p in Picture) { if (try p.there) { count++; bytes += try weight(p); } }
+        while (count > MOST || bytes > MOST_BYTES) { if (!(try drop_oldest())) { break; } }
+        try App::redraw();
+    }
+
+    bool drop_oldest() {
+        Picture@ old = null;
+        for (Picture@ p in Picture) { if (try p.there && !(try Pictures::wanted(p)) && (old == null || try p.frame < try old.frame)) { old = p; } }
+        if (old == null) { return false; }
+        byte words[64];
+        int n = try Bytes::put(words, 0, "\e_Ga=d,d=I,q=2,i="); n = try Bytes::put_number(words, n, try old.id); n = try Bytes::put(words, n, "\e\\");
+        if (term_ok()) { try term_write(words, n); }
+        try old.there = false; count--; bytes -= try weight(old);
+        return true;
+    }
+
+    // Pieces while the terminal keeps up.
+    pub void step() {
+        if (!alive(now)) {
+            Picture@ p = try next();
+            if (!alive(p)) { return; }
+            try begin(p);
+        }
+        for (int i = 0; i < 24 && alive(now) && term_queued() < 65536; i++) {
+            try piece();
+            if (term_ok()) { try term_write(code, ncode); }
+            if (at >= size) { try finished(); }
+        }
+    }
+
+    pub int due() { return !alive(now) && !alive(try next()) ? -1 : term_queued() < 65536 ? 0 : 4; }
+
+    // Any other code about pictures ends a transfer, so one under way is finished within the frame, or begun anew after it.
+    pub void settle() {
+        if (!alive(now) || at == 0) { return; }
+        if (size - at > REST) { at = 0; return; }
+        while (at < size) { try piece(); try Screen::raw(code, 0, ncode); }
+        try finished();
+    }
+
+    // The terminal says it does not know a picture it was to place.
+    pub void missing(int id) {
+        for (Picture@ p in Picture) { if (try p.id == id && try p.there) { try p.there = false; try PictureLayer::gone(p); try App::redraw(); return; } }
+    }
+}
+
+module PictureWork : Works(10) {
+    pub void begin() { try App::send("\e_Ga=d,d=A,q=2\e\\"); }           // what a dc before this one left behind
+    pub void step() { try PictureLoads::step(); try PictureSender::step(); try PictureFiles::step(); }
+    pub int due() { int a = try PictureLoads::due(); int b = try PictureSender::due(); return a < 0 ? b : b < 0 || a < b ? a : b; }
+}

@@ -1,0 +1,289 @@
+// Getting pictures: from Discord's servers over connections of our own, and from the files kept in
+// data/pictures. What is nearest to the view comes first.
+
+error TimedOut;
+
+// The files. Their names say nothing, so what they are is kept in data/pictures/index.
+struct PictureFile { long key; int w; int h; int size; int used; }     // used: the day it was last looked up
+
+module PictureFiles {
+    const long MOST = 268435456L; const int MOST_FILES = 24000; const int SPOTS = 65536; const int VERSION = 1;
+    PictureFile files[SPOTS];                   // by key
+    int nfiles; long total; bool begun; bool changed; int saved;
+    byte table[MOST_FILES * 32 + 64]; byte path[32];
+    pub byte whole[16777216];                   // one file, on its way in or out
+
+    int day() { return (int)(utc_ms() / 86400000L); }
+
+    int spot(long key) {
+        int i = (int)(key >> 24) & (SPOTS - 1);
+        while (try files[i].key != 0 && try files[i].key != key) { i = (i + 1) & (SPOTS - 1); }
+        return i;
+    }
+
+    void name(long key) {
+        fill(path, 0);
+        int at = try Bytes::put(path, 0, "pictures/");
+        for (int s = 60; s >= 0; s -= 4) { int d = (int)(key >> s) & 15; try path[at] = (byte)(d < 10 ? '0' + d : 'a' + d - 10); at++; }
+    }
+
+    void put_long(int at, long v) { try put_int(table, at, (int)v); try put_int(table, at + 4, (int)(v >> 32)); }
+    long get_long(int at) { return ((long)(try get_int(table, at)) & 0xffffffffL) | (long)(try get_int(table, at + 4)) << 32; }
+
+    void begin() {
+        begun = true;
+        int n = file_read("pictures/index", table) catch 0;
+        if (n < 8 || try get_int(table, 0) != VERSION) { return; }
+        int many = try get_int(table, 4);
+        for (int i = 0; i < many && 8 + (i + 1) * 32 <= n && i < MOST_FILES; i++) {
+            PictureFile f; int at = 8 + i * 32;
+            f.key = try get_long(at); f.w = try get_int(table, at + 8); f.h = try get_int(table, at + 12); f.size = try get_int(table, at + 16); f.used = try get_int(table, at + 20);
+            int s = try spot(f.key);
+            if (f.key == 0 || try files[s].key != 0) { continue; }
+            try files[s] = f; nfiles++; total += f.size;
+        }
+    }
+
+    pub void step() {
+        if (!changed || time_ms() - saved < 3000) { return; }
+        changed = false; saved = time_ms();
+        int at = 8;
+        for (int i = 0; i < SPOTS; i++) {
+            PictureFile f = try files[i];
+            if (f.key == 0) { continue; }
+            try put_long(at, f.key); try put_int(table, at + 8, f.w); try put_int(table, at + 12, f.h); try put_int(table, at + 16, f.size); try put_int(table, at + 20, f.used);
+            at += 32;
+        }
+        try put_int(table, 0, VERSION); try put_int(table, 4, nfiles);
+        try file_write("pictures/index", table, at);
+    }
+
+    // If its file is here, the picture is ready.
+    pub void known(Picture@ p) {
+        if (!begun) { try begin(); }
+        int s = try spot(try p.key);
+        PictureFile f = try files[s];
+        if (f.key == 0) { return; }
+        try p.w = f.w; try p.h = f.h; try p.state = PICTURE_READY;
+        if (f.used != try day()) { try files[s].used = try day(); changed = true; }
+    }
+
+    // Reads its file into `whole` and returns how long it is.
+    pub int read(Picture@ p) { try name(try p.key); return try file_read(path, whole); }
+
+    // Keeps the first n bytes of `whole` as its file.
+    pub void write(Picture@ p, int n) {
+        try name(try p.key);
+        try file_write(path, whole, n);
+        try lose(try p.key);
+        if (total + n > MOST || nfiles >= MOST_FILES - 1) { try make_room(); }
+        PictureFile f; f.key = try p.key; f.w = try p.w; f.h = try p.h; f.size = n; f.used = try day();
+        try files[try spot(f.key)] = f; nfiles++; total += n;
+        changed = true;
+    }
+
+    pub void lose(long key) {
+        int i = try spot(key);
+        if (try files[i].key == 0) { return; }
+        total -= try files[i].size; nfiles--; changed = true;
+        PictureFile none;
+        try files[i] = none;
+        i = (i + 1) & (SPOTS - 1);              // what stood behind it may have to move up
+        while (try files[i].key != 0) {
+            PictureFile f = try files[i];
+            try files[i] = none;
+            try files[try spot(f.key)] = f;
+            i = (i + 1) & (SPOTS - 1);
+        }
+    }
+
+    // Removes the files that were not looked at for longest, until a tenth of the room is free.
+    void make_room() {
+        int limit = 0;
+        while (limit < 400 && (total > MOST / 10 * 9 || nfiles > MOST_FILES / 10 * 9)) {
+            int oldest = 2147483647;
+            for (int i = 0; i < SPOTS; i++) { if (try files[i].key != 0 && try files[i].used < oldest) { oldest = try files[i].used; } }
+            for (int i = 0; i < SPOTS; i++) {
+                while (try files[i].key != 0 && try files[i].used == oldest && (total > MOST / 10 * 9 || nfiles > MOST_FILES / 10 * 9)) {
+                    long key = try files[i].key;
+                    try name(key);
+                    file_remove(path) catch { }
+                    try lose(key);
+                }
+            }
+            limit++;
+        }
+    }
+}
+
+struct PictureLoad { Http@ h; int host; Picture@ p; int got; int heard; }      // host: a text in the Store; heard: when something last came
+
+module PictureLoads {
+    const int LINES = 4; const int ROW = 65536; const int ROWS = 256; const int PATIENCE = 20000;
+    PictureLoad loads[LINES]; int held[LINES][ROWS];                // the rows its body is in
+    byte rows[*][ROW]; int spare[*];                                // spare: rows nobody uses
+    byte url[4096]; byte host[256]; byte path[4096]; byte words[1024];
+    int busy; bool more;                                            // more: some of what came waits for the next tick
+    pub int done; pub int failed;
+
+    pub int due() { return more ? 0 : busy < LINES && alive(try next()) ? 0 : -1; }
+
+    // Whether one that failed may be tried again.
+    pub bool again(Picture@ p) {
+        if (try p.tries < 0 || time_ms() - try p.not_before < 0) { return false; }
+        try p.state = PICTURE_LOADING;
+        return true;
+    }
+
+    // The nearest one that is asked for and nobody is getting. Those asked for last stand lowest, and are seen first.
+    Picture@ next() {
+        Picture@ best = null;
+        for (int i = len(Pictures::asked) - 1; i >= 0; i--) {
+            Picture@ p = try Pictures::asked[i];
+            if (!alive(p) || try p.state != PICTURE_LOADING || try p.loading || time_ms() - try p.not_before < 0) { continue; }
+            if (best == null || try p.far < try best.far) { best = p; }
+        }
+        return best;
+    }
+
+    pub void step() {
+        more = false; busy = 0;
+        int room = 262144;                                          // bytes a tick may take in, so that no frame waits
+        for (int i = 0; i < LINES; i++) { room -= try line(i, room); if (alive(try loads[i].p)) { busy++; } }
+        while (busy < LINES) {
+            Picture@ p = try next();
+            if (!alive(p)) { break; }
+            try start(p);
+        }
+    }
+
+    void drop_rows(int i) {
+        for (int k = 0; k * ROW < try loads[i].got; k++) { try push(spare, try held[i][k]); }
+        try loads[i].got = 0;
+    }
+
+    void hang_up(int i) {
+        if (alive(try loads[i].h)) { try Web::close(try loads[i].h); }
+        try loads[i].h = null;
+    }
+
+    void start(Picture@ p) {
+        fill(url, 0); fill(host, 0); fill(path, 0);
+        int n = try Store::get(try p.resized != 0 ? try p.resized : try p.url, url, 0, len(url) - 1);
+        busy++;
+        if (try Pictures::starts(url, 0, n, "asset:")) {
+            for (int i = 6; i <= n; i++) { try path[i - 6] = try url[i]; }
+            n = asset_read(path, PictureFiles::whole) catch 0;
+            try kept(p, n);
+            busy--;
+            return;
+        }
+        if (!(try Pictures::starts(url, 0, n, "https://"))) { try gave_up(p, true); busy--; return; }
+        int slash = 8;
+        while (slash < n && try url[slash] != '/' && try url[slash] != '?') { slash++; }
+        if (slash - 8 > 255) { try gave_up(p, true); busy--; return; }
+        try Bytes::move(host, 0, url, 8, slash - 8);
+        try path[0] = '/';
+        if (slash < n) { int skip = try url[slash] == '/' ? 1 : 0; try Bytes::move(path, 1, url, slash + skip, n - slash - skip); }
+        int line = -1;
+        for (int i = 0; i < LINES; i++) {                           // an open one to the same place if there is one, else one never used
+            if (alive(try loads[i].p)) { continue; }
+            if (alive(try loads[i].h) && try same_host(i)) { line = i; break; }
+            if (line < 0 || (alive(try loads[line].h) && !alive(try loads[i].h))) { line = i; }
+        }
+        if (line < 0) { return; }
+        if (alive(try loads[line].h) && !(try same_host(line))) { try hang_up(line); }
+        if (!alive(try loads[line].h)) {
+            try loads[line].h = try Wire::open(host);
+            try Store::drop(try loads[line].host);
+            try loads[line].host = try Store::put(host, 0, try Bytes::length(host));
+        }
+        int at = try Bytes::put(words, 0, "Accept: image/png,image/*;q=0.8,*/*;q=0.5\nUser-Agent: ");
+        at = try Agent::put(words, at);
+        at = try Bytes::put(words, at, "\n");
+        try words[at] = 0;
+        try Web::start(try loads[line].h, "GET", path, words, -1);
+        try loads[line].p = p; try loads[line].got = 0; try loads[line].heard = time_ms();
+        try p.loading = true;
+    }
+
+    bool same_host(int i) {
+        byte other[256];
+        int n = try Store::get(try loads[i].host, other, 0, 255);
+        return try Bytes::is(other, 0, n, host);
+    }
+
+    // Moves one along. Returns how many bytes came.
+    int line(int i, int room) {
+        Http@ h = try loads[i].h; Picture@ p = try loads[i].p;
+        if (!alive(h)) { return 0; }
+        if (!alive(p)) {                                            // the other side closes a line that is not used for a while
+            Web::read(h, words, 0, 0) catch { }
+            if (try h.state == HTTP_FAILED || !(try h.again)) { try hang_up(i); }
+            return 0;
+        }
+        int took = 0;
+        while (true) {
+            int at = try loads[i].got;
+            if (at % ROW == 0) {
+                if (at / ROW >= ROWS) { try over(i, TooBig); return took; }
+                if (len(spare) == 0) { try resize(rows, len(rows) + 1); try push(spare, len(rows) - 1); }
+                try held[i][at / ROW] = try spare[len(spare) - 1];
+            }
+            if (took >= room) { more = true; break; }
+            int into = try held[i][at / ROW];
+            int got = try Web::read(h, rows[into], at % ROW, ROW);
+            if (got == 0) { break; }
+            if (at % ROW == 0) { try resize(spare, len(spare) - 1); }       // only now is the row taken
+            took += got;
+            try loads[i].got = at + got; try loads[i].heard = time_ms();
+        }
+        HttpState s = try h.state;
+        if (s == HTTP_DONE) { try over(i, NoError); }
+        else if (s == HTTP_FAILED) { try over(i, try h.why); }
+        else if (time_ms() - try loads[i].heard > PATIENCE) { try over(i, TimedOut); }
+        else if (!(try Pictures::wanted(p)) && try h.state == HTTP_BODY && try h.left > 262144) { try hang_up(i); try leave(i); }
+        return took;
+    }
+
+    void leave(int i) {
+        Picture@ p = try loads[i].p;
+        if (alive(p)) { try p.loading = false; }
+        try drop_rows(i);
+        try loads[i].p = null;
+    }
+
+    void over(int i, Error why) {
+        Http@ h = try loads[i].h; Picture@ p = try loads[i].p;
+        int status = why == NoError ? try h.status : 0;
+        int n = try loads[i].got;
+        if (status == 200) { for (int k = 0; k * ROW < n; k++) { int m = n - k * ROW < ROW ? n - k * ROW : ROW; int from = try held[i][k]; try Bytes::move(PictureFiles::whole, k * ROW, rows[from], 0, m); } }
+        if (why != NoError || !(try h.again)) { try hang_up(i); }
+        try leave(i);
+        if (status == 200) { try kept(p, n); }
+        else { try gave_up(p, status == 404 || status == 410 || status == 403 || status == 415); }
+    }
+
+    // A picture has come, as the first n bytes of PictureFiles::whole.
+    void kept(Picture@ p, int n) {
+        byte head[] = { 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
+        if (n < 45 || !(try Bytes::same(PictureFiles::whole, 0, head, 0, 8))) { try gave_up(p, true); return; }
+        try p.w = (try Bytes::get16(PictureFiles::whole, 16)) << 16 | try Bytes::get16(PictureFiles::whole, 18);
+        try p.h = (try Bytes::get16(PictureFiles::whole, 20)) << 16 | try Bytes::get16(PictureFiles::whole, 22);
+        try PictureFiles::write(p, n);
+        try p.state = PICTURE_READY; try p.tries = 0;
+        done++;
+        if (try Pictures::wanted(p)) { try App::redraw(); }
+    }
+
+    // It could not be had. What a server made smaller for us may still be there as it is.
+    void gave_up(Picture@ p, bool for_good) {
+        if (try p.resized != 0) { try Store::drop(try p.resized); try p.resized = 0; try p.tries = 1; return; }
+        failed++;
+        if (for_good) { try p.tries = -1; try p.state = PICTURE_FAILED; try App::redraw(); return; }
+        try p.tries += 1;
+        int wait = 1000 << (try p.tries > 10 ? 10 : try p.tries);
+        try p.not_before = time_ms() + (wait > 1800000 ? 1800000 : wait);
+        if (try p.tries > 2) { try p.state = PICTURE_FAILED; try App::redraw(); }
+    }
+}
