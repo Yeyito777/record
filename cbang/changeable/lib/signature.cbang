@@ -1,0 +1,378 @@
+// Checking signatures: RSA, and ECDSA on the curves P-256 and P-384. This is
+// how a TLS client knows that it talks to the real server. Only checking is
+// here, so nothing secret passes through and its speed may show what it does.
+//
+// Big numbers are digits of 30 bits, lowest first, and are multiplied
+// Montgomery's way: `mont` gives a * b / 2^(30k) modulo n.
+
+module Big {
+    pub const int MAX = 137;                // digits: 4096 bits
+    const long DIGIT = 0x3fffffffL;
+    long t[139];
+
+    // The n bytes at src[from], highest first, as k digits. Fails if they do not fit.
+    pub void load(const byte[] src, int from, int n, long[] r, int k) {
+        for (int i = 0; i < k; i++) { try r[i] = 0; }
+        long held = 0; int bits = 0; int at = 0;
+        for (int i = n - 1; i >= 0; i--) {
+            held |= (long)(try src[from + i]) << bits;
+            bits += 8;
+            if (bits >= 30) {
+                if (at < k) { try r[at] = held & DIGIT; } else if ((held & DIGIT) != 0) { fail TooBig; }
+                at++; held = held >> 30; bits -= 30;
+            }
+        }
+        if (at < k) { try r[at] = held; } else if (held != 0) { fail TooBig; }
+    }
+
+    // As n bytes, highest first.
+    pub void store(const long[] a, int k, byte[] dst, int n) {
+        long held = 0; int bits = 0; int at = 0;
+        for (int i = n - 1; i >= 0; i--) {
+            if (bits < 8) { if (at < k) { held |= (try a[at]) << bits; } at++; bits += 30; }
+            try dst[i] = (byte)(int)held;
+            held = held >> 8; bits -= 8;
+        }
+    }
+
+    pub int compare(const long[] a, const long[] b, int k) {
+        for (int i = k - 1; i >= 0; i--) {
+            long d = try a[i] - try b[i];
+            if (d != 0) { return d < 0 ? -1 : 1; }
+        }
+        return 0;
+    }
+
+    // r = a - b, for a >= b.
+    pub void sub(long[] r, const long[] a, const long[] b, int k) {
+        long c = 0;
+        for (int i = 0; i < k; i++) { c += try a[i] - try b[i]; try r[i] = c & DIGIT; c = c >> 30; }
+    }
+
+    // r = a + b modulo n, for a and b below n.
+    pub void add_mod(long[] r, const long[] a, const long[] b, const long[] n, int k) {
+        long c = 0;
+        for (int i = 0; i < k; i++) { c += try a[i] + try b[i]; try r[i] = c & DIGIT; c = c >> 30; }
+        if (c != 0 || try compare(r, n, k) >= 0) { try sub(r, r, n, k); }
+    }
+
+    pub void sub_mod(long[] r, const long[] a, const long[] b, const long[] n, int k) {
+        long c = 0;
+        for (int i = 0; i < k; i++) { c += try a[i] - try b[i]; try r[i] = c & DIGIT; c = c >> 30; }
+        if (c != 0) {
+            c = 0;
+            for (int i = 0; i < k; i++) { c += try r[i] + try n[i]; try r[i] = c & DIGIT; c = c >> 30; }
+        }
+    }
+
+    // -1 / n modulo 2^30, for an odd n: every round doubles the bits that are right.
+    pub long inverse_digit(long n) {
+        long x = 1;
+        for (int i = 0; i < 5; i++) { x = (x * (2 - ((n * x) & DIGIT))) & DIGIT; }
+        return (-x) & DIGIT;
+    }
+
+    pub void mont(long[] r, const long[] a, const long[] b, const long[] n, int k, long n0) {
+        for (int i = 0; i <= k; i++) { try t[i] = 0; }
+        for (int i = 0; i < k; i++) {
+            long x = try b[i];
+            long c = try t[0] + try a[0] * x;
+            long m = ((c & DIGIT) * n0) & DIGIT;
+            c = (c + m * try n[0]) >> 30;
+            for (int j = 1; j < k; j++) {
+                c += try t[j] + try a[j] * x + m * try n[j];
+                try t[j - 1] = c & DIGIT;
+                c = c >> 30;
+            }
+            c += try t[k];
+            try t[k - 1] = c & DIGIT;
+            try t[k] = c >> 30;
+        }
+        bool over = try t[k] != 0 || try compare(t, n, k) >= 0;
+        if (over) { try sub(r, t, n, k); }
+        else { for (int i = 0; i < k; i++) { try r[i] = try t[i]; } }
+    }
+}
+
+struct Num { long d[13]; }
+struct EcPoint { Num x; Num y; Num z; }       // stands for (x / z^2, y / z^3); z = 0 is the point at infinity
+
+enum Curve { P256, P384 }
+
+module Ec {
+    // The curve in use: y^2 = x^3 - 3x + b modulo p, with n points. All but p and n are times 2^(30k).
+    int k; int bytes;
+    Num cp; Num cn; Num cb; Num cone; Num rrp; Num rrn;
+    EcPoint g;
+    long p0; long n0;
+
+    void use_curve(Curve c) {
+        if (c == P256) {
+            k = 9; bytes = 32;
+            long p[] = { 0x3fffffffL, 0x3fffffffL, 0x3fffffffL, 0x3fL, 0x0L, 0x0L, 0x1000L,
+                0x3fffc000L, 0xffffL };
+            long n[] = { 0x3c632551L, 0xee72b0bL, 0x3179e84fL, 0x39beab69L, 0x3fffffbcL, 0x3fffffffL, 0xfffL,
+                0x3fffc000L, 0xffffL };
+            long b[] = { 0x2f77f70cL, 0x1f6229c4L, 0x2436273L, 0x1cc9c543L, 0x35ab3c01L, 0x2bf7212eL, 0x1025c882L,
+                0x1e0b7483L, 0x187L };
+            long gx[] = { 0x50f0624L, 0x30d418a9L, 0x1805e79cL, 0x1fc475dbL, 0x41d6ea5L, 0x2b776225L, 0x1985adccL,
+                0x2bdc755cL, 0x17ddL };
+            long gy[] = { 0x1582a15cL, 0x1357ce95L, 0x117377c9L, 0xe434a9eL, 0x962d2aeL, 0x8dd21f3L, 0x1535e21aL,
+                0xaaf85d8L, 0x7fc6L };
+            long one[] = { 0x4000L, 0x0L, 0x0L, 0x3ff00000L, 0x3fffffffL, 0x3fffffffL, 0x3bffffffL,
+                0xfffffffL, 0x0L };
+            long rp[] = { 0x30000000L, 0x0L, 0x0L, 0x3ffffffcL, 0x3fffffbfL, 0x3fffffbfL, 0x3fffffffL,
+                0x3ffff7ffL, 0x4fffL };
+            long rn[] = { 0x887ac57L, 0x5d911a5L, 0x130785e0L, 0x2a328ab8L, 0x19076a9eL, 0x1afb1658L, 0x2484a92bL,
+                0x2a0ebf05L, 0x55abL };
+            p0 = 1L; n0 = 771800143L;
+            copy(cp.d, p); copy(cn.d, n); copy(cb.d, b); copy(g.x.d, gx); copy(g.y.d, gy); copy(g.z.d, one); copy(cone.d, one); copy(rrp.d, rp); copy(rrn.d, rn);
+        } else {
+            k = 13; bytes = 48;
+            long p[] = { 0x3fffffffL, 0x3L, 0x0L, 0x3fffffc0L, 0x3ffffeffL, 0x3fffffffL, 0x3fffffffL,
+                0x3fffffffL, 0x3fffffffL, 0x3fffffffL, 0x3fffffffL, 0x3fffffffL, 0xffffffL };
+            long n[] = { 0xcc52973L, 0x33b065abL, 0xb0a77aeL, 0x6836c92L, 0x372ddf58L, 0xd3607d0L, 0x3ffffc76L,
+                0x3fffffffL, 0x3fffffffL, 0x3fffffffL, 0x3fffffffL, 0x3fffffffL, 0xffffffL };
+            long b[] = { 0x104b7333L, 0x118870d1L, 0x30cbb020L, 0x1add9464L, 0x8bf0caL, 0x209b1920L, 0x2b89dfc8L,
+                0x3ee94938L, 0x2538cdd2L, 0x341f0220L, 0x26d8ac87L, 0x3604fbffL, 0x420452L };
+            long gx[] = { 0x302d4a13L, 0x107565fdL, 0x1b38e0f7L, 0x378e2ecdL, 0x135b9b38L, 0x3afc541bL, 0x3bfe1e70L,
+                0x28459a30L, 0xad91521L, 0x23614edeL, 0xe04bfdcL, 0x2299e151L, 0x4eab70L };
+            long gy[] = { 0xe93f8aL, 0x43dad23L, 0x12a6b08cL, 0x3a8bfa3bL, 0x2c14326fL, 0x27562e83L, 0x3f662eb7L,
+                0x21968f4fL, 0x1031b0d4L, 0x263969a8L, 0x27760008L, 0x25a15c5eL, 0xde2af0L };
+            long one[] = { 0x40L, 0x3fffff00L, 0x3fffffffL, 0xfffL, 0x4000L, 0x0L, 0x0L,
+                0x0L, 0x0L, 0x0L, 0x0L, 0x0L, 0x0L };
+            long rp[] = { 0x1000L, 0x3fff8000L, 0xffffL, 0x80000L, 0x0L, 0x3f800000L, 0xffffffL,
+                0x8000000L, 0x10000000L, 0x0L, 0x0L, 0x0L, 0x0L };
+            long rn[] = { 0x6922e28L, 0x4f998adL, 0x3ebaca0L, 0x30eaaa38L, 0x38a97703L, 0x3c8912ddL, 0x5bf01eeL,
+                0x1d2aac73L, 0x1d40d491L, 0xa099a25L, 0x3fb05b7aL, 0x2ce6fc84L, 0x4ee012L };
+            p0 = 1L; n0 = 680516677L;
+            copy(cp.d, p); copy(cn.d, n); copy(cb.d, b); copy(g.x.d, gx); copy(g.y.d, gy); copy(g.z.d, one); copy(cone.d, one); copy(rrp.d, rp); copy(rrn.d, rn);
+        }
+    }
+
+    Num mul(Num a, Num b) { Num r; try Big::mont(r.d, a.d, b.d, cp.d, k, p0); return r; }
+    Num mul_n(Num a, Num b) { Num r; try Big::mont(r.d, a.d, b.d, cn.d, k, n0); return r; }
+    Num add(Num a, Num b) { Num r; try Big::add_mod(r.d, a.d, b.d, cp.d, k); return r; }
+    Num sub(Num a, Num b) { Num r; try Big::sub_mod(r.d, a.d, b.d, cp.d, k); return r; }
+    bool zero(Num a) { long any = 0; for (int i = 0; i < k; i++) { any |= try a.d[i]; } return any == 0; }
+    bool same(Num a, Num b) { return try Big::compare(a.d, b.d, k) == 0; }
+
+    EcPoint twice(EcPoint p) {
+        Num delta = try mul(p.z, p.z);
+        Num gamma = try mul(p.y, p.y);
+        Num beta = try mul(p.x, gamma);
+        Num alpha = try mul(try sub(p.x, delta), try add(p.x, delta));
+        alpha = try add(alpha, try add(alpha, alpha));
+        Num beta4 = try add(beta, beta);
+        beta4 = try add(beta4, beta4);
+        EcPoint r;
+        r.x = try sub(try mul(alpha, alpha), try add(beta4, beta4));
+        Num yz = try add(p.y, p.z);
+        r.z = try sub(try sub(try mul(yz, yz), gamma), delta);
+        Num gg = try mul(gamma, gamma);
+        gg = try add(gg, gg); gg = try add(gg, gg); gg = try add(gg, gg);
+        r.y = try sub(try mul(alpha, try sub(beta4, r.x)), gg);
+        return r;
+    }
+
+    EcPoint plus(EcPoint a, EcPoint b) {
+        if (try zero(a.z)) { return b; }
+        if (try zero(b.z)) { return a; }
+        Num za = try mul(a.z, a.z); Num zb = try mul(b.z, b.z);
+        Num u1 = try mul(a.x, zb); Num u2 = try mul(b.x, za);
+        Num s1 = try mul(a.y, try mul(zb, b.z)); Num s2 = try mul(b.y, try mul(za, a.z));
+        Num h = try sub(u2, u1); Num w = try sub(s2, s1);
+        EcPoint r;
+        if (try zero(h)) {
+            if (try zero(w)) { return try twice(a); }
+            return r;                               // opposite points: z stays 0
+        }
+        Num hh = try mul(h, h); Num hhh = try mul(hh, h); Num v = try mul(u1, hh);
+        r.x = try sub(try sub(try mul(w, w), hhh), try add(v, v));
+        r.y = try sub(try mul(w, try sub(v, r.x)), try mul(s1, hhh));
+        r.z = try mul(h, try mul(a.z, b.z));
+        return r;
+    }
+
+    int bit(Num a, int i) { return (int)(try a.d[try i / 30] >> try (i % 30)) & 1; }
+
+    // Reads a DER whole number that must be from 1 to n - 1; returns where it ends.
+    int order_number(const byte[] src, int at, int end, long[] r) {
+        if (at + 2 > end || try src[at] != 2) { fail BadSignature; }
+        int size = try src[at + 1];
+        at += 2;
+        if (size > 127 || size == 0 || at + size > end || try src[at] >= 128) { fail BadSignature; }
+        int stop = at + size;
+        while (at < stop && try src[at] == 0) { at++; }
+        if (stop - at > bytes || stop == at) { fail BadSignature; }
+        try Big::load(src, at, stop - at, r, k);
+        if (try Big::compare(r, cn.d, k) >= 0) { fail BadSignature; }
+        return stop;
+    }
+
+    // Whether sig is what the owner of the key made for the digest. The key is the
+    // point as certificates write it: 4, x, y. Fails with BadSignature if not.
+    pub void verify(Curve c, const byte[] keys, int key_at, int key_n, const byte[] digest, int ndigest,
+                    const byte[] sigs, int sig_at, int sig_n) {
+        try use_curve(c);
+        if (key_n != 1 + 2 * bytes || try keys[key_at] != 4) { fail BadSignature; }
+        EcPoint q;
+        try Big::load(keys, key_at + 1, bytes, q.x.d, k);
+        try Big::load(keys, key_at + 1 + bytes, bytes, q.y.d, k);
+        if (try Big::compare(q.x.d, cp.d, k) >= 0 || try Big::compare(q.y.d, cp.d, k) >= 0) { fail BadSignature; }
+        q.x = try mul(q.x, rrp); q.y = try mul(q.y, rrp); q.z = cone;
+        // on the curve at all?
+        Num side = try sub(try mul(q.x, q.x), try add(cone, try add(cone, cone)));
+        side = try add(try mul(side, q.x), cb);
+        if (!(try same(side, try mul(q.y, q.y)))) { fail BadSignature; }
+
+        int end = sig_at + sig_n;
+        if (sig_n < 8 || try sigs[sig_at] != 0x30) { fail BadSignature; }
+        int at = sig_at + 2;
+        if (try sigs[sig_at + 1] != sig_n - 2) { fail BadSignature; }
+        Num r; Num s;
+        at = try order_number(sigs, at, end, r.d);
+        at = try order_number(sigs, at, end, s.d);
+        if (at != end) { fail BadSignature; }
+
+        Num e;
+        try Big::load(digest, 0, ndigest < bytes ? ndigest : bytes, e.d, k);
+        if (try Big::compare(e.d, cn.d, k) >= 0) { try Big::sub(e.d, e.d, cn.d, k); }
+
+        // 1 / s = s^(n - 2) modulo n
+        Num power = cn;
+        power.d[0] -= 2;                            // n is odd and its lowest digit is not 1 on either curve
+        Num sm = try mul_n(s, rrn);
+        Num w = sm;
+        int top = bytes * 8 - 1;
+        for (int i = top - 1; i >= 0; i--) {
+            w = try mul_n(w, w);
+            if (try bit(power, i) == 1) { w = try mul_n(w, sm); }
+        }
+        Num u1 = try mul_n(e, w); Num u2 = try mul_n(r, w);
+
+        EcPoint both = try plus(g, q);
+        EcPoint sum;
+        for (int i = top; i >= 0; i--) {
+            sum = try twice(sum);
+            int pick = try bit(u1, i) + 2 * try bit(u2, i);
+            if (pick == 1) { sum = try plus(sum, g); }
+            else if (pick == 2) { sum = try plus(sum, q); }
+            else if (pick == 3) { sum = try plus(sum, both); }
+        }
+        if (try zero(sum.z)) { fail BadSignature; }
+        // x / z^2 = r modulo n, where x may have been r or r + n
+        Num zz = try mul(sum.z, sum.z);
+        if (try same(try mul(try mul(r, rrp), zz), sum.x)) { return; }
+        long carry = 0;
+        for (int i = 0; i < k; i++) {
+            carry += try r.d[i] + try cn.d[i];
+            try r.d[i] = carry & 0x3fffffffL;
+            carry = carry >> 30;
+        }
+        if (carry == 0 && try Big::compare(r.d, cp.d, k) < 0) {
+            if (try same(try mul(try mul(r, rrp), zz), sum.x)) { return; }
+        }
+        fail BadSignature;
+    }
+}
+
+error BadSignature;
+
+module Rsa {
+    long n[137]; long x[137]; long y[137]; long rr[137];
+    byte em[512]; byte mask[512];
+
+    // sig^e modulo the key, into em: `size` bytes. Returns the number of bits of the key.
+    int raise(const byte[] keys, int mod_at, int mod_n, int exp_at, int exp_n, const byte[] sigs, int sig_at, int sig_n) {
+        while (mod_n > 0 && try keys[mod_at] == 0) { mod_at++; mod_n--; }
+        if (mod_n < 256 || mod_n > 512 || sig_n != mod_n || exp_n < 1 || exp_n > 4) { fail BadSignature; }
+        long e = 0;
+        for (int i = 0; i < exp_n; i++) { e = (e << 8) | try keys[exp_at + i]; }
+        if (e < 3 || (e & 1) == 0 || (try keys[mod_at + mod_n - 1] & 1) == 0) { fail BadSignature; }
+        int k = (mod_n * 8 + 29) / 30;
+        try Big::load(keys, mod_at, mod_n, n, k);
+        try Big::load(sigs, sig_at, sig_n, x, k);
+        if (try Big::compare(x, n, k) >= 0) { fail BadSignature; }
+        long n0 = try Big::inverse_digit(n[0]);
+        // 2^(60k) modulo n, by doubling from the highest power of two below n
+        int bits = mod_n * 8;
+        int first = try keys[mod_at];
+        while (first < 128) { first = first << 1; bits--; }
+        for (int i = 0; i < k; i++) { try rr[i] = 0; }
+        try rr[try (bits - 1) / 30] = 1L << try ((bits - 1) % 30);
+        for (int i = bits - 1; i < 60 * k; i++) { try Big::add_mod(rr, rr, rr, n, k); }
+        try Big::mont(x, x, rr, n, k, n0);
+        for (int i = 0; i < k; i++) { try y[i] = try x[i]; }
+        int top = 31;
+        while (((e >> top) & 1) == 0) { top--; }
+        for (int i = top - 1; i >= 0; i--) {
+            try Big::mont(y, y, y, n, k, n0);
+            if (((e >> i) & 1) == 1) { try Big::mont(y, y, x, n, k, n0); }
+        }
+        for (int i = 0; i < k; i++) { try rr[i] = i == 0 ? 1 : 0; }
+        try Big::mont(y, y, rr, n, k, n0);
+        try Big::store(y, k, em, mod_n);
+        return bits;
+    }
+
+    int whole(int bits) { return (bits + 7) / 8; }
+
+    // The older padding, still what most certificates are signed with.
+    pub void verify_pkcs1(HashKind kind, const byte[] keys, int mod_at, int mod_n, int exp_at, int exp_n,
+                          const byte[] digest, const byte[] sigs, int sig_at, int sig_n) {
+        int size = try whole(try raise(keys, mod_at, mod_n, exp_at, exp_n, sigs, sig_at, sig_n));
+        int h = try Sha::size(kind);
+        // what it must be, byte for byte: 0 1 ff .. ff 0, the name of the hash, the hash
+        byte name[] = { 0x30, 0, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0, 0x05, 0x00, 0x04, 0 };
+        name[1] = (byte)(17 + h);
+        name[14] = (byte)(kind == SHA256 ? 1 : kind == SHA384 ? 2 : 3);
+        name[18] = (byte)h;
+        int body = size - h - 19;
+        int wrong = 0;
+        for (int i = 0; i < size; i++) {
+            int want = i == 0 ? 0 : i == 1 ? 1 : i < body - 1 ? 255 : i == body - 1 ? 0
+                     : i < size - h ? try name[i - body] : try digest[i - (size - h)];
+            wrong |= try em[i] ^ want;
+        }
+        if (wrong != 0) { fail BadSignature; }
+    }
+
+    // The newer one, which TLS 1.3 itself uses; the salt is as long as the hash.
+    pub void verify_pss(HashKind kind, const byte[] keys, int mod_at, int mod_n, int exp_at, int exp_n,
+                        const byte[] digest, const byte[] sigs, int sig_at, int sig_n) {
+        int bits = try raise(keys, mod_at, mod_n, exp_at, exp_n, sigs, sig_at, sig_n);
+        int bytes = try whole(bits);
+        int size = try whole(bits - 1);
+        int off = bytes - size;                     // 1 if the key has one bit more than whole bytes
+        if (off == 1 && try em[0] != 0) { fail BadSignature; }
+        int h = try Sha::size(kind);
+        int db = size - h - 1;
+        if (db < h + 1 || try em[off + size - 1] != 0xbc) { fail BadSignature; }
+        int spare = 8 * size - (bits - 1);
+        if ((try em[off] >> (8 - spare)) != 0) { fail BadSignature; }
+        // the mask is a hash of the hash, as long as it takes
+        byte seed[68];
+        for (int i = 0; i < h; i++) { try seed[i] = try em[off + db + i]; }
+        int made = 0;
+        while (made < db) {
+            byte out[64];
+            try seed[h + 3] = (byte)(try made / h);
+            try Sha::of(kind, seed, 0, h + 4, out, 0);
+            for (int i = 0; i < h && made < db; i++) { try mask[made] = try out[i]; made++; }
+        }
+        for (int i = 0; i < db; i++) { try em[off + i] = (byte)(em[off + i] ^ mask[i]); }
+        try em[off] = (byte)(em[off] & (255 >> spare));
+        int wrong = 0;
+        for (int i = 0; i < db - h - 1; i++) { wrong |= try em[off + i]; }
+        wrong |= try em[off + db - h - 1] ^ 1;
+        byte zeros[8]; byte again[64];
+        Hash s = try Sha::start(kind);
+        s = try Sha::add(s, zeros, 0, 8);
+        s = try Sha::add(s, digest, 0, h);
+        s = try Sha::add(s, em, off + db - h, h);
+        try Sha::finish(s, again, 0);
+        for (int i = 0; i < h; i++) { wrong |= try again[i] ^ try em[off + db + i]; }
+        if (wrong != 0) { fail BadSignature; }
+    }
+}

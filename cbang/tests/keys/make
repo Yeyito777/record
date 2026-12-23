@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+# Key exchanges and signatures made with Python's cryptography. Usage: make DIR
+import hashlib, random, struct, sys
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, x25519
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
+from cryptography.hazmat.primitives import hashes, serialization as ser
+r = random.Random(11)
+out = bytearray()
+def case(kind, *parts):
+    out.append(kind)
+    for p in parts: out.extend(struct.pack("<i", len(p)) + p)
+raw = ser.Encoding.Raw, ser.PublicFormat.Raw
+for i in range(60):
+    a = r.randbytes(32); b = r.randbytes(32)
+    A = x25519.X25519PrivateKey.from_private_bytes(a); B = x25519.X25519PrivateKey.from_private_bytes(b)
+    theirs = B.public_key().public_bytes(*raw)
+    if i == 1: theirs = b"\xe0" + b"\xff" * 30 + b"\x7f"          # not reduced: stands for a small number
+    if i == 2: theirs = theirs[:31] + bytes([theirs[31] | 128])     # the top bit is to be ignored
+    case(1, a, A.public_key().public_bytes(*raw), theirs, A.exchange(x25519.X25519PublicKey.from_public_bytes(theirs)))
+H = [hashes.SHA256(), hashes.SHA384(), hashes.SHA512()]
+D = [hashlib.sha256, hashlib.sha384, hashlib.sha512]
+for c, curve in enumerate((ec.SECP256R1(), ec.SECP384R1())):
+    n = [0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551,
+         0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973][c]
+    for i in range(12):
+        key = ec.derive_private_key(r.choice([1, 2, n - 1, r.randrange(1, n)]) if i < 6 else r.randrange(1, n), curve)
+        m = r.randbytes(50); h = i % 3
+        sig = key.sign(m, ec.ECDSA(H[h]))
+        pub = key.public_key().public_bytes(ser.Encoding.X962, ser.PublicFormat.UncompressedPoint)
+        dig = D[h](m).digest()
+        case(2, bytes([c, 1]), pub, dig, sig)
+        rr, s = decode_dss_signature(sig)
+        case(2, bytes([c, 1]), pub, dig, encode_dss_signature(rr, n - s))       # the twin of a signature is one too
+        case(2, bytes([c, 0]), pub, dig, encode_dss_signature(rr, (s + 1) % n or 1))
+        case(2, bytes([c, 0]), pub, bytes([dig[0] ^ 1]) + dig[1:], sig)
+        case(2, bytes([c, 0]), pub[:-1] + bytes([pub[-1] ^ 1]), dig, sig)
+        for a, b in ((0, s), (rr, 0), (n, s), (rr, n), (rr + n, s)): case(2, bytes([c, 0]), pub, dig, encode_dss_signature(a, b))
+        case(2, bytes([c, 0]), pub, dig, sig + b"\0")
+for bits in (2048, 2049, 3072, 4096):
+    key = rsa.generate_private_key(65537 if bits != 3072 else 3, bits)
+    nums = key.public_key().public_numbers()
+    N = nums.n.to_bytes(bits // 8 + 1, "big"); E = nums.e.to_bytes(3, "big").lstrip(b"\0")
+    for h in range(3):
+        m = r.randbytes(40); dig = D[h](m).digest()
+        p1 = key.sign(m, padding.PKCS1v15(), H[h])
+        ps = key.sign(m, padding.PSS(padding.MGF1(H[h]), H[h].digest_size), H[h])
+        for kind, sig in ((3, p1), (4, ps)):
+            case(kind, bytes([h, 1]), N, E, dig, sig)
+            case(kind, bytes([h, 0]), N, E, bytes([dig[0] ^ 1]) + dig[1:], sig)
+            case(kind, bytes([h, 0]), N, E, dig, sig[:-1] + bytes([sig[-1] ^ 1]))
+            case(7 - kind, bytes([h, 0]), N, E, dig, sig)
+out.append(0)
+open(sys.argv[1] + "/cases.bin", "wb").write(out)

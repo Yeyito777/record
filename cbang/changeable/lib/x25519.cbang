@@ -1,0 +1,171 @@
+// X25519 (RFC 7748): two sides each send 32 bytes in the open and end up with
+// the same 32 secret ones.
+//
+//     X25519::open_half(secret, public)          the 32 bytes to send, from 32 random ones
+//     X25519::shared(secret, theirs, at, out)    the secret both sides now have
+//
+// Numbers modulo 2^255 - 19 are ten digits of 26 and 25 bits in turn, which
+// may be negative. The steps taken do not depend on the secret.
+
+error BadKey;
+
+struct Fe { long v[10]; }
+
+module X25519 {
+    Fe mul(Fe a, Fe b) {
+        long a0 = a.v[0]; long a1 = a.v[1]; long a2 = a.v[2]; long a3 = a.v[3]; long a4 = a.v[4];
+        long a5 = a.v[5]; long a6 = a.v[6]; long a7 = a.v[7]; long a8 = a.v[8]; long a9 = a.v[9];
+        long b0 = b.v[0]; long b1 = b.v[1]; long b2 = b.v[2]; long b3 = b.v[3]; long b4 = b.v[4];
+        long b5 = b.v[5]; long b6 = b.v[6]; long b7 = b.v[7]; long b8 = b.v[8]; long b9 = b.v[9];
+        long h0 = a0 * b0 + a1 * b9 * 38 + a2 * b8 * 19 + a3 * b7 * 38 + a4 * b6 * 19 + a5 * b5 * 38 + a6 * b4 * 19 + a7 * b3 * 38 + a8 * b2 * 19 + a9 * b1 * 38;
+        long h1 = a0 * b1 + a1 * b0 + a2 * b9 * 19 + a3 * b8 * 19 + a4 * b7 * 19 + a5 * b6 * 19 + a6 * b5 * 19 + a7 * b4 * 19 + a8 * b3 * 19 + a9 * b2 * 19;
+        long h2 = a0 * b2 + a1 * b1 * 2 + a2 * b0 + a3 * b9 * 38 + a4 * b8 * 19 + a5 * b7 * 38 + a6 * b6 * 19 + a7 * b5 * 38 + a8 * b4 * 19 + a9 * b3 * 38;
+        long h3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b9 * 19 + a5 * b8 * 19 + a6 * b7 * 19 + a7 * b6 * 19 + a8 * b5 * 19 + a9 * b4 * 19;
+        long h4 = a0 * b4 + a1 * b3 * 2 + a2 * b2 + a3 * b1 * 2 + a4 * b0 + a5 * b9 * 38 + a6 * b8 * 19 + a7 * b7 * 38 + a8 * b6 * 19 + a9 * b5 * 38;
+        long h5 = a0 * b5 + a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1 + a5 * b0 + a6 * b9 * 19 + a7 * b8 * 19 + a8 * b7 * 19 + a9 * b6 * 19;
+        long h6 = a0 * b6 + a1 * b5 * 2 + a2 * b4 + a3 * b3 * 2 + a4 * b2 + a5 * b1 * 2 + a6 * b0 + a7 * b9 * 38 + a8 * b8 * 19 + a9 * b7 * 38;
+        long h7 = a0 * b7 + a1 * b6 + a2 * b5 + a3 * b4 + a4 * b3 + a5 * b2 + a6 * b1 + a7 * b0 + a8 * b9 * 19 + a9 * b8 * 19;
+        long h8 = a0 * b8 + a1 * b7 * 2 + a2 * b6 + a3 * b5 * 2 + a4 * b4 + a5 * b3 * 2 + a6 * b2 + a7 * b1 * 2 + a8 * b0 + a9 * b9 * 38;
+        long h9 = a0 * b9 + a1 * b8 + a2 * b7 + a3 * b6 + a4 * b5 + a5 * b4 + a6 * b3 + a7 * b2 + a8 * b1 + a9 * b0;
+        long c;
+        c = (h0 + (1L << 25)) >> 26; h1 += c; h0 -= c << 26; c = (h4 + (1L << 25)) >> 26; h5 += c; h4 -= c << 26;
+        c = (h1 + (1L << 24)) >> 25; h2 += c; h1 -= c << 25; c = (h5 + (1L << 24)) >> 25; h6 += c; h5 -= c << 25;
+        c = (h2 + (1L << 25)) >> 26; h3 += c; h2 -= c << 26; c = (h6 + (1L << 25)) >> 26; h7 += c; h6 -= c << 26;
+        c = (h3 + (1L << 24)) >> 25; h4 += c; h3 -= c << 25; c = (h7 + (1L << 24)) >> 25; h8 += c; h7 -= c << 25;
+        c = (h4 + (1L << 25)) >> 26; h5 += c; h4 -= c << 26; c = (h8 + (1L << 25)) >> 26; h9 += c; h8 -= c << 26;
+        c = (h9 + (1L << 24)) >> 25; h0 += c * 19; h9 -= c << 25; c = (h0 + (1L << 25)) >> 26; h1 += c; h0 -= c << 26;
+        Fe r;
+        r.v[0] = h0; r.v[1] = h1; r.v[2] = h2; r.v[3] = h3; r.v[4] = h4;
+        r.v[5] = h5; r.v[6] = h6; r.v[7] = h7; r.v[8] = h8; r.v[9] = h9;
+        return r;
+    }
+
+    Fe sq(Fe a) {
+        long a0 = a.v[0]; long a1 = a.v[1]; long a2 = a.v[2]; long a3 = a.v[3]; long a4 = a.v[4];
+        long a5 = a.v[5]; long a6 = a.v[6]; long a7 = a.v[7]; long a8 = a.v[8]; long a9 = a.v[9];
+        long h0 = a0 * a0 + a1 * a9 * 76 + a2 * a8 * 38 + a3 * a7 * 76 + a4 * a6 * 38 + a5 * a5 * 38;
+        long h1 = a0 * a1 * 2 + a2 * a9 * 38 + a3 * a8 * 38 + a4 * a7 * 38 + a5 * a6 * 38;
+        long h2 = a0 * a2 * 2 + a1 * a1 * 2 + a3 * a9 * 76 + a4 * a8 * 38 + a5 * a7 * 76 + a6 * a6 * 19;
+        long h3 = a0 * a3 * 2 + a1 * a2 * 2 + a4 * a9 * 38 + a5 * a8 * 38 + a6 * a7 * 38;
+        long h4 = a0 * a4 * 2 + a1 * a3 * 4 + a2 * a2 + a5 * a9 * 76 + a6 * a8 * 38 + a7 * a7 * 38;
+        long h5 = a0 * a5 * 2 + a1 * a4 * 2 + a2 * a3 * 2 + a6 * a9 * 38 + a7 * a8 * 38;
+        long h6 = a0 * a6 * 2 + a1 * a5 * 4 + a2 * a4 * 2 + a3 * a3 * 2 + a7 * a9 * 76 + a8 * a8 * 19;
+        long h7 = a0 * a7 * 2 + a1 * a6 * 2 + a2 * a5 * 2 + a3 * a4 * 2 + a8 * a9 * 38;
+        long h8 = a0 * a8 * 2 + a1 * a7 * 4 + a2 * a6 * 2 + a3 * a5 * 4 + a4 * a4 + a9 * a9 * 38;
+        long h9 = a0 * a9 * 2 + a1 * a8 * 2 + a2 * a7 * 2 + a3 * a6 * 2 + a4 * a5 * 2;
+        long c;
+        c = (h0 + (1L << 25)) >> 26; h1 += c; h0 -= c << 26; c = (h4 + (1L << 25)) >> 26; h5 += c; h4 -= c << 26;
+        c = (h1 + (1L << 24)) >> 25; h2 += c; h1 -= c << 25; c = (h5 + (1L << 24)) >> 25; h6 += c; h5 -= c << 25;
+        c = (h2 + (1L << 25)) >> 26; h3 += c; h2 -= c << 26; c = (h6 + (1L << 25)) >> 26; h7 += c; h6 -= c << 26;
+        c = (h3 + (1L << 24)) >> 25; h4 += c; h3 -= c << 25; c = (h7 + (1L << 24)) >> 25; h8 += c; h7 -= c << 25;
+        c = (h4 + (1L << 25)) >> 26; h5 += c; h4 -= c << 26; c = (h8 + (1L << 25)) >> 26; h9 += c; h8 -= c << 26;
+        c = (h9 + (1L << 24)) >> 25; h0 += c * 19; h9 -= c << 25; c = (h0 + (1L << 25)) >> 26; h1 += c; h0 -= c << 26;
+        Fe r;
+        r.v[0] = h0; r.v[1] = h1; r.v[2] = h2; r.v[3] = h3; r.v[4] = h4;
+        r.v[5] = h5; r.v[6] = h6; r.v[7] = h7; r.v[8] = h8; r.v[9] = h9;
+        return r;
+    }
+
+    Fe sq_n(Fe a, int n) { for (int i = 0; i < n; i++) { a = try sq(a); } return a; }
+    Fe add(Fe a, Fe b) { for (int i = 0; i < 10; i++) { try a.v[i] += b.v[i]; } return a; }
+    Fe sub(Fe a, Fe b) { for (int i = 0; i < 10; i++) { try a.v[i] -= b.v[i]; } return a; }
+
+    // a to the power 2^255 - 21, which is 1 / a.
+    Fe invert(Fe a) {
+        Fe a2 = try sq(a);
+        Fe a9 = try mul(try sq_n(a2, 2), a);
+        Fe a11 = try mul(a9, a2);
+        Fe e5 = try mul(try sq(a11), a9);               // 2^5 - 1
+        Fe e10 = try mul(try sq_n(e5, 5), e5);
+        Fe e20 = try mul(try sq_n(e10, 10), e10);
+        Fe e40 = try mul(try sq_n(e20, 20), e20);
+        Fe e50 = try mul(try sq_n(e40, 10), e10);
+        Fe e100 = try mul(try sq_n(e50, 50), e50);
+        Fe e200 = try mul(try sq_n(e100, 100), e100);
+        Fe e250 = try mul(try sq_n(e200, 50), e50);
+        return try mul(try sq_n(e250, 5), a11);
+    }
+
+    int width(int i) { return 26 - (i & 1); }
+
+    Fe load(const byte[] src, int from) {
+        Fe r;
+        int bit = 0;
+        for (int i = 0; i < 10; i++) {
+            long x = 0;
+            for (int j = 4; j >= 0; j--) {
+                int p = (bit >> 3) + j;
+                x = (x << 8) | (p < 32 ? try src[from + p] : 0);
+            }
+            int w = try width(i);
+            try r.v[i] = (x >> (bit & 7)) & ((1L << w) - 1);
+            bit += w;
+        }
+        return r;
+    }
+
+    void store(Fe a, byte[] dst) {
+        // the one answer between 0 and 2^255 - 20
+        long q = (a.v[9] * 19 + (1L << 24)) >> 25;
+        for (int i = 0; i < 10; i++) { q = (try a.v[i] + q) >> try width(i); }
+        long c = q * 19;
+        for (int i = 0; i < 10; i++) {
+            int w = try width(i);
+            long x = try a.v[i] + c;
+            c = x >> w;
+            try a.v[i] = x & ((1L << w) - 1);
+        }
+        long held = 0; int bits = 0; int at = 0;
+        for (int i = 0; i < 10; i++) {
+            held |= (try a.v[i]) << bits;
+            bits += try width(i);
+            while (bits >= 8 || (i == 9 && at < 32)) { try dst[at] = (byte)(int)held; at++; held = held >> 8; bits -= 8; }
+        }
+    }
+
+    pub void shared(const byte[] secret, const byte[] theirs, int from, byte[] out) {
+        byte k[32];
+        for (int i = 0; i < 32; i++) { try k[i] = try secret[i]; }
+        k[0] = (byte)(k[0] & 248);
+        k[31] = (byte)(k[31] & 127 | 64);
+        Fe x1 = try load(theirs, from);
+        Fe x2; Fe z2; Fe x3 = x1; Fe z3; Fe small;
+        x2.v[0] = 1; z3.v[0] = 1; small.v[0] = 121665;
+        int swapped = 0;
+        for (int t = 254; t >= 0; t--) {
+            int bit = (try k[t >> 3] >> (t & 7)) & 1;
+            long mask = -(long)(swapped ^ bit);
+            swapped = bit;
+            for (int i = 0; i < 10; i++) {
+                long d = (try x2.v[i] ^ try x3.v[i]) & mask;
+                try x2.v[i] = x2.v[i] ^ d; try x3.v[i] = x3.v[i] ^ d;
+                d = (try z2.v[i] ^ try z3.v[i]) & mask;
+                try z2.v[i] = z2.v[i] ^ d; try z3.v[i] = z3.v[i] ^ d;
+            }
+            Fe a = try add(x2, z2); Fe b = try sub(x2, z2);
+            Fe c = try add(x3, z3); Fe d1 = try sub(x3, z3);
+            Fe da = try mul(d1, a); Fe cb = try mul(c, b);
+            Fe aa = try sq(a); Fe bb = try sq(b);
+            Fe e = try sub(aa, bb);
+            x3 = try sq(try add(da, cb));
+            z3 = try mul(x1, try sq(try sub(da, cb)));
+            x2 = try mul(aa, bb);
+            z2 = try mul(e, try add(aa, try mul(small, e)));
+        }
+        long mask = -(long)swapped;
+        for (int i = 0; i < 10; i++) {
+            try x2.v[i] = x2.v[i] ^ ((x2.v[i] ^ x3.v[i]) & mask);
+            try z2.v[i] = z2.v[i] ^ ((z2.v[i] ^ z3.v[i]) & mask);
+        }
+        try store(try mul(x2, try invert(z2)), out);
+        int any = 0;
+        for (int i = 0; i < 32; i++) { any |= try out[i]; }
+        if (any == 0) { fail BadKey; }              // their half was one that gives everyone the same secret
+    }
+
+    pub void open_half(const byte[] secret, byte[] public) {
+        byte nine[32];
+        nine[0] = 9;
+        try shared(secret, nine, 0, public);
+    }
+}

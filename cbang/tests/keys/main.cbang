@@ -1,0 +1,54 @@
+module Test {
+    byte all[4000000]; int at; int good; int bad; int kind; int slowest; int num;
+    byte a[1000]; byte b[1000]; byte c[1000]; byte d[1000]; byte want[1000]; byte got[1000]; byte how[8];
+
+    int part(byte[] dst) {
+        int n = try get_int(all, at);
+        at += 4;
+        for (int i = 0; i < n; i++) { try dst[i] = try all[at + i]; }
+        at += n;
+        return n;
+    }
+
+    void check(bool same) { if (same) { good++; } else { bad++; print("WRONG kind", kind, "case", num); } }
+    bool same32(const byte[] x, const byte[] y) {
+        for (int i = 0; i < 32; i++) { if (try x[i] != try y[i]) { return false; } }
+        return true;
+    }
+
+    void one() {
+        num++;
+        if (kind == 1) {
+            try part(a); try part(b); try part(c); try part(want);
+            try X25519::open_half(a, got);
+            try check(try same32(got, b));
+            try X25519::shared(a, c, 0, got);
+            try check(try same32(got, want));
+            return;
+        }
+        try part(how);
+        bool ok = true;
+        if (kind == 2) {
+            int nk = try part(a); int nd = try part(b); int ns = try part(c);
+            Ec::verify(how[0] == 0 ? P256 : P384, a, 0, nk, b, nd, c, 0, ns) catch (e) { ok = false; if (e != BadSignature) { fail e; } }
+        } else {
+            int nm = try part(a); int ne = try part(b); try part(c); int ns = try part(d);
+            HashKind h = how[0] == 0 ? SHA256 : how[0] == 1 ? SHA384 : SHA512;
+            for (int i = 0; i < ne; i++) { try a[nm + i] = try b[i]; }
+            if (kind == 3) { Rsa::verify_pkcs1(h, a, 0, nm, nm, ne, c, d, 0, ns) catch (e) { ok = false; if (e != BadSignature) { fail e; } } }
+            else { Rsa::verify_pss(h, a, 0, nm, nm, ne, c, d, 0, ns) catch (e) { ok = false; if (e != BadSignature) { fail e; } } }
+        }
+        try check(ok == (how[1] == 1));
+    }
+
+    pub void begin() { try asset_read("cases.bin", all); }
+    pub void step() {
+        kind = try all[at];
+        if (kind == 0) { print("keys:", good, "right,", bad, "wrong"); quit(); return; }
+        at++;
+        one() catch (e) { print("WRONG kind", kind, "case", num, e); print("keys: stopped"); quit(); return; }
+    }
+}
+
+void init() { try Test::begin(); }
+void tick() { try Test::step(); }
