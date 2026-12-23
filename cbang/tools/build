@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs a build, such as `tools/build cbang apply DIR`, when it is its turn: at most two at
+# Runs a build, such as `tools/build cbang apply DIR`, when it is its turn: at most four at
 # once on this computer over all checkouts of dc, first come first served, and with three
 # compilers each.
 export CBANG_JOBS="${CBANG_JOBS:-3}"
@@ -8,7 +8,7 @@ mkdir -p "$d"
 exec 9>"$d/queue"
 flock 9                         # who has it is the next
 while :; do
-    for i in 1 2; do
+    for i in 1 2 3 4; do
         exec 8>"$d/$i"
         if flock -n 8; then
             exec 9>&-
