@@ -11,7 +11,7 @@
  */
 
 import type { AppState } from "./state";
-import { COMMAND_LIST, getCommandArgs, type CompletionItem } from "./commands";
+import { availableCommands, getCommandArgs, type CompletionItem } from "./commands";
 import { MACRO_LIST, getMacroArgs } from "./macros";
 
 // ── Types ───────────────────────────────────────────────────────────
@@ -336,7 +336,7 @@ function slashArgRegistry(state: AppState): ArgRegistryFor {
 
 /** Completions for a single-line input starting with "/": commands and macros in one list. */
 export function commandCompletions(state: AppState, input: string): SlashCompletion[] {
-  return searchSlashCompletions(input.trimStart(), [...COMMAND_LIST, ...MACRO_LIST], slashArgRegistry(state));
+  return searchSlashCompletions(input.trimStart(), [...availableCommands(state), ...MACRO_LIST], slashArgRegistry(state));
 }
 
 /** Completions for a slash token mid-message: only macros are valid there. */

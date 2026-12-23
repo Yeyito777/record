@@ -7,7 +7,8 @@
 import { saveConfig, type ImageDisplayMode } from "./config";
 import { DISCORD_CUSTOM_STATUS_MAX_LENGTH, DISCORD_PRESENCE_STATUSES, type DiscordCustomEmoji, type DiscordPresenceStatus } from "./discord";
 import { clearPrompt } from "./promptstate";
-import { setSidebarFolderView, type SidebarFolderView } from "./sidebar";
+import { CHAT_PROVIDER_NAMES, isProviderOn, type ChatProvider } from "./chatproviders";
+import { DEFAULT_RECENT_CHATS, parseRecentChats, setSidebarFolderView, type SidebarFolderView } from "./sidebar";
 import type { AppState } from "./state";
 import { setNotice } from "./state";
 import { THEME_NAMES, setTheme, theme, type ThemeName } from "./theme";
@@ -41,6 +42,7 @@ export type CommandResult =
   | { type: "quit" }
   | { type: "login"; credential: string }
   | { type: "login_whatsapp" }
+  | { type: "switch_provider"; provider: ChatProvider; on: boolean }
   | { type: "login_instagram"; login: InstagramLogin }
   | { type: "logout_instagram" }
   | { type: "instagram_accept" }
@@ -107,6 +109,16 @@ const FOLDER_VIEW_DESCRIPTIONS: Record<SidebarFolderView, string> = {
 const ARROW_MODE_ARGS: CompletionItem[] = [
   { name: "show", desc: "Show ▸/▾ arrows on servers, categories and the cursor" },
   { name: "hide", desc: "Hide the arrows and give their columns to the names" },
+];
+
+const PROVIDER_ARGS: CompletionItem[] = [
+  { name: "on", desc: "Connect and list its chats" },
+  { name: "off", desc: "Disconnect and leave it out of the sidebar" },
+];
+
+const RECENT_CHATS_ARGS: CompletionItem[] = [
+  { name: String(DEFAULT_RECENT_CHATS), desc: "List this many unpinned DMs" },
+  { name: "all", desc: "List every DM" },
 ];
 
 const VOICE_TOGGLE_ARGS: CompletionItem[] = [
@@ -234,6 +246,48 @@ function handleArrowsCommand(text: string, state: AppState): CommandResult {
   }
 }
 
+/** /whatsapp and /instagram: whether Record uses that service at all (saved). */
+function handleProviderCommand(provider: ChatProvider, text: string, state: AppState): CommandResult {
+  const name = CHAT_PROVIDER_NAMES[provider];
+  const parts = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const on = parts[1] === "on" ? true : parts[1] === "off" ? false : null;
+  if (parts.length > 2 || (parts[1] !== undefined && on === null)) return reportInTimeline(state, `Usage: /${provider} on|off`);
+  if (on === null) return reportInTimeline(state, `${name}: ${isProviderOn(state, provider) ? "on" : "off"}`);
+  let saveError = "";
+  try {
+    saveConfig({ providers: { [provider]: on } });
+  } catch (error) {
+    saveError = `, but saving failed: ${(error as Error).message}`;
+  }
+  reportInTimeline(state, `${name} ${on ? "on" : "off"}${saveError}.`);
+  return on === isProviderOn(state, provider) ? { type: "handled" } : { type: "switch_provider", provider, on };
+}
+
+function providerIsOff(state: AppState, provider: ChatProvider): CommandResult | null {
+  if (isProviderOn(state, provider)) return null;
+  clearPrompt(state);
+  setNotice(state, `${CHAT_PROVIDER_NAMES[provider]} is off (/${provider} on).`, "warning", { statusLine: true, chat: false });
+  return { type: "handled" };
+}
+
+function handleRecentChatsCommand(text: string, state: AppState): CommandResult {
+  const usageText = "Usage: /dms <count>|all";
+  const parts = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (parts.length > 2) return reportInTimeline(state, usageText);
+  const describe = (count: number | null): string => count === null ? "all" : String(count);
+  if (parts[1] === undefined) return reportInTimeline(state, `Recent DMs listed: ${describe(state.sidebar.recentChats)}`);
+  const count = parseRecentChats(parts[1]);
+  if (count === undefined) return reportInTimeline(state, usageText);
+  state.sidebar.recentChats = count;
+  state.sidebar.olderChatsShownFor.clear();
+  try {
+    saveConfig({ sidebar: { recentChats: count ?? "all" } });
+    return reportInTimeline(state, `Recent DMs listed: ${describe(count)}`);
+  } catch (error) {
+    return reportInTimeline(state, `Recent DMs listed: ${describe(count)}, but saving failed: ${(error as Error).message}`);
+  }
+}
+
 function handleImagesCommand(text: string, state: AppState): CommandResult {
   const parts = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const requested = parts[1] as ImageDisplayMode | undefined;
@@ -326,8 +380,10 @@ const commands: SlashCommand[] = [
       const credential = match[1].trim();
       if (!credential) return usage(state, "Usage: /login <token|username> | /login whatsapp | /login instagram");
       clearPrompt(state);
-      if (credential.toLowerCase() === "whatsapp") return { type: "login_whatsapp" };
+      if (credential.toLowerCase() === "whatsapp") return providerIsOff(state, "whatsapp") ?? { type: "login_whatsapp" };
       if (/^instagram(?:\s|$)/i.test(credential)) {
+        const off = providerIsOff(state, "instagram");
+        if (off) return off;
         const input = credential.slice("instagram".length).trim();
         if (!input) return usage(state, INSTAGRAM_LOGIN_HELP);
         if (/^browser(?:\s|$)/i.test(input)) {
@@ -373,6 +429,8 @@ const commands: SlashCommand[] = [
     description: "Start or open an Instagram chat: /dm <username>",
     handler: (text, state) => {
       const username = text.slice("/dm".length).trim().replace(/^@/, "");
+      const off = providerIsOff(state, "instagram");
+      if (off) return off;
       if (!/^[A-Za-z0-9._]{1,30}$/.test(username)) return usage(state, "Usage: /dm <instagram username>");
       clearPrompt(state);
       return { type: "instagram_dm", username };
@@ -382,6 +440,8 @@ const commands: SlashCommand[] = [
     name: "/accept",
     description: "Accept the open Instagram message request",
     handler: (text, state) => {
+      const off = providerIsOff(state, "instagram");
+      if (off) return off;
       if (text.trim() !== "/accept") return usage(state, "Usage: /accept (in an Instagram message request)");
       clearPrompt(state);
       return { type: "instagram_accept" };
@@ -649,6 +709,24 @@ const commands: SlashCommand[] = [
     handler: handleFoldersCommand,
   },
   {
+    name: "/dms",
+    description: "Set how many recent DMs the sidebar lists (saved)",
+    args: RECENT_CHATS_ARGS,
+    handler: handleRecentChatsCommand,
+  },
+  {
+    name: "/whatsapp",
+    description: "Turn WhatsApp on or off (saved)",
+    args: PROVIDER_ARGS,
+    handler: (text, state) => handleProviderCommand("whatsapp", text, state),
+  },
+  {
+    name: "/instagram",
+    description: "Turn Instagram on or off (saved)",
+    args: PROVIDER_ARGS,
+    handler: (text, state) => handleProviderCommand("instagram", text, state),
+  },
+  {
     name: "/arrows",
     description: "Show or hide the sidebar's ▸/▾ arrows (saved)",
     args: ARROW_MODE_ARGS,
@@ -703,7 +781,17 @@ export const COMMAND_LIST: CompletionItem[] = commands
     ...(EXACT_COMMANDS.has(command.name) ? { exact: true } : {}),
   }));
 
+/** The commands to complete: those of a turned-off service are left out. */
+export function availableCommands(state: AppState): CompletionItem[] {
+  return isProviderOn(state, "instagram")
+    ? COMMAND_LIST
+    : COMMAND_LIST.filter((command) => command.name !== "/dm" && command.name !== "/accept");
+}
+
 export function getCommandArgs(state: AppState): Record<string, CompletionItem[]> {
+  const providerIsOn = (item: CompletionItem): boolean => (
+    (item.name !== "whatsapp" && item.name !== "instagram") || isProviderOn(state, item.name)
+  );
   const registry: Record<string, CompletionItem[]> = {};
   for (const command of commands) {
     if (command.name !== "/login" && command.args && command.args.length > 0) {
@@ -718,9 +806,10 @@ export function getCommandArgs(state: AppState): Record<string, CompletionItem[]
     .sort((a, b) => a.localeCompare(b))
     .map((name) => ({ name, desc: "saved login", exact: true }));
   registry["/login"] = [
-    ...LOGIN_PROVIDER_ARGS,
+    ...LOGIN_PROVIDER_ARGS.filter(providerIsOn),
     ...savedLoginArgs.filter((item) => !LOGIN_PROVIDER_ARGS.some((provider) => provider.name === item.name.toLowerCase())),
   ];
+  registry["/logout"] = LOGOUT_PROVIDER_ARGS.filter(providerIsOn);
 
   return registry;
 }

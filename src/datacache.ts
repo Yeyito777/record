@@ -660,7 +660,11 @@ function parseSidebarChannelLayout(value: unknown): SidebarChannelLayout | null 
       if (!channelId || typeof rawPlacement !== "object" || rawPlacement === null) continue;
       const placement = rawPlacement as Partial<SidebarChannelPlacement>;
       if (typeof placement.sortOrder !== "number" || !Number.isFinite(placement.sortOrder)) continue;
-      placements[channelId] = { pinned: Boolean(placement.pinned), sortOrder: placement.sortOrder };
+      placements[channelId] = {
+        pinned: Boolean(placement.pinned),
+        sortOrder: placement.sortOrder,
+        ...(typeof placement.recentAt === "number" && Number.isFinite(placement.recentAt) ? { recentAt: placement.recentAt } : {}),
+      };
     }
     layout[guildId] = placements;
   }

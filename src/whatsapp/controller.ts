@@ -112,6 +112,8 @@ export function setDefaultWhatsAppBackendFactory(factory: (() => WhatsAppBackend
 }
 
 export interface WhatsAppControllerOptions {
+  /** false while WhatsApp is turned off in the settings (default true). */
+  enabled?: boolean;
   backendFactory?: () => WhatsAppBackendHandle;
   authDirectory?: string;
   cacheFile?: string;
@@ -292,6 +294,13 @@ export class WhatsAppController {
       ?? (() => createNodeWhatsAppBackendClient({ authDirectory: this.authDirectory }));
     this.backend = this.backendFactory();
     this.bindBackend();
+    if (options.enabled === false) {
+      // Turned off: no worker starts, and no chats are read from disk.
+      this.cacheEnabled = false;
+      this.cacheLoading = false;
+      this.cacheReady = Promise.resolve();
+      return;
+    }
     ensureWhatsAppRoot(this.state);
     this.updateLoadingState();
     this.cacheReady = this.loadCachedState();
@@ -835,6 +844,15 @@ export class WhatsAppController {
 
   shutdown(): Promise<void> {
     return this.shutdownPromise ??= this.performShutdown();
+  }
+
+  /** Close the connection and drop the chats from the screen; the login and the cache stay on disk. */
+  async turnOff(): Promise<void> {
+    await this.shutdown();
+    this.clearLocalMessages();
+    resetWhatsAppUiState(this.state.whatsapp);
+    this.removeWhatsAppChannels();
+    this.scheduleRender();
   }
 
   private async performShutdown(): Promise<void> {

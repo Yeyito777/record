@@ -137,6 +137,8 @@ export interface AppGatewayCallbacks {
   onGuildRoleUpdate?: (guildId: string, role: DiscordRole) => void;
   onGuildRoleDelete?: (guildId: string, roleId: string) => void;
   onReadyGuilds?: (guilds: DiscordGuild[]) => void;
+  /** Every private channel's last message; sessionReset when this READY replaces an earlier session. */
+  onReadyDirectMessages?: (channels: ReadyDirectMessage[], sessionReset: boolean) => void;
   onGuildCreate?: (guild: DiscordGuild) => void;
   onGuildUpdate?: (guild: DiscordGuild) => void;
   onGuildDelete?: (guildId: string) => void;
@@ -459,6 +461,8 @@ export class AppGatewayClient implements VoiceSignalingClient {
       this.callbacks.onCurrentUserPremiumType?.(extractCurrentUserPremiumType(payload.d));
       this.callbacks.onCurrentUserRoleIds?.(extractCurrentUserRoleIdsByGuildId(payload.d));
       this.callbacks.onReadyGuilds?.(extractReadyGuilds(payload.d));
+      const readyDirectMessages = extractReadyDirectMessages(payload.d);
+      if (readyDirectMessages) this.callbacks.onReadyDirectMessages?.(readyDirectMessages, this.hasBeenReady);
       this.callbacks.onGuildMuteSettings?.(extractGuildMuteSettings(payload.d));
       this.callbacks.onChannelMuteSettings?.(extractChannelMuteSettings(payload.d), { reset: true });
       this.callbacks.onInitialNotifications(extractInitialNotifications(payload.d));
@@ -1454,6 +1458,19 @@ export function extractChannelMuteSettings(data: unknown): Record<string, boolea
     Object.assign(mutedByChannelId, channelMuteSettingsFromEntry(setting));
   }
   return mutedByChannelId;
+}
+
+export interface ReadyDirectMessage {
+  id: string;
+  lastMessageId: string | null;
+}
+
+/** READY's private channels, or null when it does not list them. */
+export function extractReadyDirectMessages(data: unknown): ReadyDirectMessage[] | null {
+  if (!isObject(data) || !Array.isArray(data.private_channels)) return null;
+  return data.private_channels.flatMap((channel) => isObject(channel) && typeof channel.id === "string"
+    ? [{ id: channel.id, lastMessageId: typeof channel.last_message_id === "string" ? channel.last_message_id : null }]
+    : []);
 }
 
 export function extractInitialNotifications(data: unknown): InitialNotification[] {

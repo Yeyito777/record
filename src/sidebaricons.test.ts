@@ -592,6 +592,7 @@ describe("sidebar rows with icons", () => {
 
   test("WhatsApp and Instagram rows ask for their pictures, a few rows ahead only", () => {
     const sidebar = sidebarWith([]);
+    sidebar.recentChats = null;
     setSidebarGuilds(sidebar, [
       { id: WHATSAPP_GUILD_ID, name: WHATSAPP_GUILD_NAME, icon: null },
       { id: INSTAGRAM_GUILD_ID, name: "Instagram", icon: null },

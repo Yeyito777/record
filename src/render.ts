@@ -45,6 +45,7 @@ import {
   getSidebarSearchBarViewport,
   renderSidebar,
   type SidebarIconFrame,
+  sidebarVisibility,
 } from "./sidebar";
 import {
   SIDEBAR_ICON_COLUMNS,
@@ -570,10 +571,7 @@ export function render(state: AppState): void {
       typingFrameText,
       channelNotifications,
       guildNotifications,
-      {
-        showHiddenChannels: state.showHiddenChannels,
-        currentUserId: state.auth.user?.id ?? null,
-      },
+      sidebarVisibility(state),
       sidebarIconFrame,
     )
     : [];

@@ -515,6 +515,22 @@ export function buildDemoWorld(anchorMs = DEFAULT_DEMO_ANCHOR_MS): DemoWorld {
   const lounge = guilds[0]!;
   const general = lounge.channels.find((channel) => channel.name === "general")!;
 
+  // RECORD_DEMO_DMS=N: old one-to-one and group DMs, a day or more apart, up to N in all.
+  // Their ids come from the ages, so no id above or below changes.
+  const wantedDms = Math.min(1000, Math.max(0, Number(process.env.RECORD_DEMO_DMS) || 0));
+  for (let index = 0; directMessages.length < wantedDms; index++) {
+    const lastMs = anchorMs - (5 + index * 1.4) * 86_400_000;
+    const id = snowflake(lastMs - 40 * 86_400_000 - index);
+    const group = index % 3 !== 0;
+    const members = group ? [0, 1, 2].map((offset) => people[(index + offset * 7) % people.length]!) : [people[(index + 16) % people.length]!];
+    directMessages.push({
+      id, type: group ? 3 : 1, parent_id: null, last_message_id: snowflake(lastMs),
+      ...(group ? { name: `Old group ${index + 1}`, owner_id: members[0]!.id } : {}),
+      recipients: members.map((member) => ({ id: member.id, username: member.username, global_name: member.globalName, avatar: member.avatar })),
+    });
+    histories.set(id, { channelId: id, guildId: null, count: 6, style: "dm", lastMs, authorIds: [self.id, ...members.map((member) => member.id)] });
+  }
+
   // Created last, so every id above stays what it was before #embeds existed.
   const quickVids: DemoUser = {
     id: entityId(), username: QUICKVIDS_BOT[0], globalName: QUICKVIDS_BOT[1], avatar: hexHash(`bot:${QUICKVIDS_BOT[0]}`),

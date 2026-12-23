@@ -32,6 +32,7 @@ function dmState(): AppState {
   const state = createInitialState("token-1", "/tmp/record-config.json");
   state.auth.user = { id: "self", username: "self", globalName: "Self", discriminator: "0", avatar: null, bot: false, email: null, verified: null };
   state.sidebar.open = true;
+  state.sidebar.recentChats = null;
   state.sidebar.guilds = [{ id: DIRECT_MESSAGES_GUILD_ID, name: DIRECT_MESSAGES_GUILD_NAME, icon: null }];
   state.sidebar.expandedGuildId = DIRECT_MESSAGES_GUILD_ID;
   state.sidebar.cachedChannelsByGuildId[DIRECT_MESSAGES_GUILD_ID] = Array.from({ length: 12 }, (_, index) => {

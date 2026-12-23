@@ -67,3 +67,28 @@ export function whatsappJidFromChannelId(channelId: string): string | null {
     return null;
   }
 }
+
+/** Chat services besides Discord, each of which can be turned off. */
+export type ChatProvider = "whatsapp" | "instagram";
+
+export const CHAT_PROVIDER_NAMES: Record<ChatProvider, string> = { whatsapp: "WhatsApp", instagram: "Instagram" };
+
+const CHAT_PROVIDER_ROOTS: Record<ChatProvider, string> = { whatsapp: WHATSAPP_GUILD_ID, instagram: INSTAGRAM_GUILD_ID };
+
+/** The sidebar roots of the services the settings turn off. */
+export function turnedOffRootIds(providers: { whatsapp?: unknown; instagram?: unknown } | null | undefined): string[] {
+  return (Object.keys(CHAT_PROVIDER_ROOTS) as ChatProvider[])
+    .filter((provider) => providers?.[provider] === false)
+    .map((provider) => CHAT_PROVIDER_ROOTS[provider]);
+}
+
+export function isProviderOn(state: { sidebar: { hiddenRootIds: ReadonlySet<string> } }, provider: ChatProvider): boolean {
+  return !state.sidebar.hiddenRootIds.has(CHAT_PROVIDER_ROOTS[provider]);
+}
+
+export function hiddenRootIdsWith(hiddenRootIds: ReadonlySet<string>, provider: ChatProvider, on: boolean): Set<string> {
+  const next = new Set(hiddenRootIds);
+  if (on) next.delete(CHAT_PROVIDER_ROOTS[provider]);
+  else next.add(CHAT_PROVIDER_ROOTS[provider]);
+  return next;
+}

@@ -94,6 +94,9 @@ export function upsertChannel(channelList: ChannelListState, channel: DiscordCha
         ? { thread: { ...existing.thread, ...channel.thread, joined: channel.thread.joined ?? existing.thread.joined } }
         : {}),
     };
+    if (channel.guildId === DIRECT_MESSAGES_GUILD_ID && compareSnowflakesDesc(existing.lastMessageId, channel.lastMessageId) < 0) {
+      channelList.channels[index]!.lastMessageId = existing.lastMessageId;
+    }
   } else {
     channelList.channels.push(channel);
   }

@@ -117,6 +117,7 @@ import {
   voiceMemberModerationContext,
   voiceMemberVolume,
   watchCurrentStream,
+  setProviderOn,
 } from "./session";
 import { renderStatusLine } from "./statusline";
 import {
@@ -156,6 +157,9 @@ import {
   SIDEBAR_WIDTH,
   sidebarViewportRows,
   type SidebarPreferences,
+  parseRecentChats,
+  sidebarVisibility,
+  type SidebarVisibilityOptions,
 } from "./sidebar";
 import { createChannelActionModal, createServerActionModal, createVoiceMemberActionModal, handleServerActionModalKey, type ServerAction } from "./serveractions";
 import {
@@ -189,7 +193,7 @@ import { SidebarIconUnavailableError, sidebarIconTerminalOwner, sidebarIcons } f
 import { dmAuthorColor, theme } from "./theme";
 import { clearTimeline, clearTimelineInlineImageStates, removeTimelineInlineImageStates, setTimelineGifsPlay, hasActiveTimelineCall, invalidateTimelineLayout, hasLoadingInlineTimelineImage, moveTimelineScroll, removeTimelineInlineImageState, renderTimelineLines, setTimelineInlineImageState, setTimelineImageAutoShow, setTimelineImageDetails, setTimelineRenderContext, setTimelineTerminalCellSize, shouldLoadNewerMessages, shouldLoadOlderMessages, startLoadingNewerMessages, startLoadingOlderMessages } from "./timeline";
 import { acceptDiscordInvite, banGuildMember, createGuildInvite, deleteChannel, DiscordCaptchaRequiredError, disconnectGuildMemberFromVoice, discordInviteCodeFromUrl, DIRECT_MESSAGES_GUILD_ID, DIRECT_MESSAGES_GUILD_NAME, isForumChannel, isGuildVoiceChannel, isThreadChannel, kickGuildMember, leaveGuild, setGuildMemberServerDeafen, setGuildMemberServerMute, summarizeDiscordMessageReplyPreview, type DiscordInviteJoinResult, type DiscordMessage, type DiscordMessageAttachment } from "./discord";
-import { isFixedTopLevelGuildId, isWhatsAppChannelId, whatsappGuild, WHATSAPP_GUILD_ID } from "./chatproviders";
+import { isFixedTopLevelGuildId, isWhatsAppChannelId, whatsappGuild, WHATSAPP_GUILD_ID, isProviderOn, turnedOffRootIds, type ChatProvider } from "./chatproviders";
 import { debugLog } from "./debuglog";
 import { formatTypingUsers, getTypingUsers, pruneTypingState } from "./typing";
 import { normalizeToken } from "./token";
@@ -208,7 +212,7 @@ import { InstagramController } from "./instagram/controller";
 import { isTimelineNearBottom } from "./timeline";
 import { INSTAGRAM_GUILD_ID, instagramGuild, isInstagramChannelId, isExternalChannelId } from "./chatproviders";
 import { handleLoginModalKey } from "./whatsapp/loginmodal";
-import { applyTuiStartingState, captureTuiStartingState, loadTuiStartingState, saveTuiStartingState } from "./startingstate";
+import { applyTuiStartingState, captureTuiStartingState, loadTuiStartingState, saveTuiStartingState, withoutTurnedOffRoots } from "./startingstate";
 import { StartingStateRestorer } from "./startuprestore";
 import {
   SMOOTH_SCROLL_OFF,
@@ -249,6 +253,8 @@ try {
   initialSidebarPreferences = {
     folderView: config.sidebar?.folders === "navigate" ? "navigate" : "tree",
     arrows: config.sidebar?.arrows === "show" ? "show" : "hide",
+    recentChats: parseRecentChats(config.sidebar?.recentChats),
+    hiddenRootIds: turnedOffRootIds(config.providers),
   };
   initialImageDisplayMode = config.images?.mode === "hide" ? "hide" : "show";
   initialImageDetails = config.images?.details === true;
@@ -273,7 +279,7 @@ try {
   }
 }
 
-const savedStartingState = loadTuiStartingState();
+const savedStartingState = withoutTurnedOffRoots(loadTuiStartingState(), new Set(initialSidebarPreferences.hiddenRootIds));
 const state = createInitialState(initialToken, configPath(), initialSavedLogins, { showHiddenChannels: initialShowHiddenChannels, sidebar: initialSidebarPreferences, imageDisplayMode: initialImageDisplayMode, imageDetails: initialImageDetails, noiseSuppression: initialNoiseSuppression, micGainDb: initialMicGainDb, participantVolumes: initialParticipantVolumes, quickReactionEmoji: initialQuickReactionEmoji, scrollRegions: initialScrollRegions });
 setSidebarGuilds(state.sidebar, [
   { id: DIRECT_MESSAGES_GUILD_ID, name: DIRECT_MESSAGES_GUILD_NAME, icon: null },
@@ -1457,11 +1463,8 @@ function scrollTimeline(delta: number): void {
   scheduleRender();
 }
 
-function sidebarVisibilityOptions(): { showHiddenChannels: boolean; currentUserId: string | null } {
-  return {
-    showHiddenChannels: state.showHiddenChannels,
-    currentUserId: state.auth.user?.id ?? null,
-  };
+function sidebarVisibilityOptions(): SidebarVisibilityOptions {
+  return sidebarVisibility(state);
 }
 
 function restorePendingStartingState(
@@ -2452,7 +2455,7 @@ function activateSidebarSelection(): void {
     }
     return;
   }
-  if (selectedBefore.kind === "folder" || selectedBefore.kind === "up") {
+  if (selectedBefore.kind === "folder" || selectedBefore.kind === "up" || selectedBefore.kind === "more") {
     activateSelectedEntry(state.sidebar, state.channelList.channels, sidebarVisibilityOptions());
     scheduleRender();
     return;
@@ -3482,6 +3485,26 @@ function cleanup(reason: string = "quit"): void {
   });
 }
 
+/** /whatsapp and /instagram on|off: connect or disconnect, keeping the saved login. */
+let providerSwitches: Promise<void> = Promise.resolve();
+
+function switchProvider(provider: ChatProvider, on: boolean): void {
+  setProviderOn(state, provider, on);
+  scheduleRender();
+  // One at a time: turning back on waits until the old connection is closed.
+  providerSwitches = providerSwitches.then(async () => {
+    if (isProviderOn(state, provider) !== on || !running) return;
+    if (provider === "whatsapp") {
+      if (!on) return await whatsAppController.turnOff();
+      whatsAppController = new WhatsAppController(state, scheduleRender);
+      whatsAppController.restoreSavedSession();
+    } else if (on) void instagramController.autoConnect();
+    else await instagramController.turnOff();
+  }).catch((error) => {
+    debugLog("provider.switch_failed", { provider, on, error: error instanceof Error ? error.message : String(error) });
+  }).finally(scheduleRender);
+}
+
 function loginWhatsApp(): void {
   whatsAppController.login();
 }
@@ -3496,6 +3519,7 @@ const effects: AppEffects = {
   applyThemeCursor,
   bootstrapSession,
   loginWhatsApp,
+  switchProvider,
   loginInstagram: (login) => { void instagramController.login(login); },
   logoutInstagram: () => { void instagramController.logout(); },
   sendInstagramMessage: (content) => instagramController.sendMessage(content),
@@ -3512,13 +3536,13 @@ voiceMessageController = createVoiceMessageController(state, scheduleRender, {
   sendVoiceMessage: (clip) => sendCurrentChannelVoiceMessage(state, state.auth.savedToken, clip, effects),
 });
 
-const whatsAppController = new WhatsAppController(state, scheduleRender);
+let whatsAppController = new WhatsAppController(state, scheduleRender, { enabled: isProviderOn(state, "whatsapp") });
 const instagramController = new InstagramController(state, scheduleRender);
 const startingStateRestorer = new StartingStateRestorer({
   state,
   scheduleRender,
   instagram: instagramController,
-  whatsapp: whatsAppController,
+  whatsapp: { restoreCachedChannel: (channelId) => whatsAppController.restoreCachedChannel(channelId) },
   loadGuildChannels,
   loadChannelMessages,
 }, savedStartingState);
@@ -3701,8 +3725,8 @@ async function main(): Promise<void> {
 
   renderFrame();
 
-  whatsAppController.restoreSavedSession();
-  void instagramController.autoConnect().then(() => restorePendingStartingState(state.auth.savedToken));
+  if (isProviderOn(state, "whatsapp")) whatsAppController.restoreSavedSession();
+  if (isProviderOn(state, "instagram")) void instagramController.autoConnect().then(() => restorePendingStartingState(state.auth.savedToken));
 }
 
 function processInput(input: string): void {
