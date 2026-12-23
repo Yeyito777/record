@@ -46,7 +46,7 @@ module Test {
         if (s == 31) { for (int i = 0; i < 3; i++) { try Look::mouse(8, 5, 65, false); } }
         if (s == 32) { try Look::mouse(8, 60, 35, false); }
         if (s == 33) { try Shortcuts::to(FOCUS_SIDE); try Config::keep_text("sidebar.arrows", "show", 4); try Side::changed(); try Look::press("gg", 0); }
-        if (s == 34) { try Config::keep_text("sidebar.arrows", "hide", 4); try Config::keep_text("sidebar.folders", "navigate", 8); try Side::changed(); try enter(); try Look::press("jf", 0); try Look::press("Inner", 0); try enter(); }
+        if (s == 34) { try Config::keep_text("sidebar.arrows", "hide", 4); try Config::keep_text("sidebar.folders", "navigate", 8); try Side::changed(); try enter(); try Look::press("jvfInner", 0); try enter(); }
         if (s == 35) { try Look::press("l", 0); }
         if (s == 36) { try Look::press("h", 0); }
     }
