@@ -3,7 +3,7 @@
 // as JSON. One that is refused for coming too fast is sent again when Discord
 // says it may be; one that is cut off is tried again if asking twice does no harm.
 
-enum CallKind { CALL_GATEWAY, CALL_NEWEST, CALL_OLDER, CALL_NEWER, CALL_AROUND, CALL_PINS, CALL_SEND, CALL_EDIT, CALL_DELETE, CALL_REACT, CALL_READ, CALL_TYPING, CALL_ASKED, CALL_OTHER }
+enum CallKind { CALL_GATEWAY, CALL_NEWEST, CALL_OLDER, CALL_NEWER, CALL_AROUND, CALL_PINS, CALL_SEND, CALL_EDIT, CALL_DELETE, CALL_REACT, CALL_READ, CALL_TYPING, CALL_ASKED, CALL_MUTE, CALL_OTHER }
 enum CallState { CALL_WAITING, CALL_ASKING }
 
 // Somebody outside this directory who wants to hear all that Discord sends: t is what it is called, d what it says.

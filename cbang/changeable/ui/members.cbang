@@ -1,8 +1,127 @@
-// The member list of the server that is open.
+// The member list: who can see the channel that is open, or who is in the direct message.
 module Members {
-    pub void draw(Rect r, bool active) { try Screen::block(r.row, r.col, r.h, r.w, try Theme::on(Theme::text, Theme::side)); }
-    pub void key(Input e) { }
-    pub void scroll(int how, int by) { }        // as Side's
-    pub bool busy() { return false; }
-    pub void mouse(Input e, Hit h) { }
+    Channel@ of; Crowd@ crowd; int edits = -1;          // what `rows` were made from
+    User@ rows[*]; int slots[*];                        // who, or null where that is not known yet; and their place in Discord's list
+    int size;                                           // how many there are in all
+    int top; pub int at; int tall = 1; User@ chosen; bool moved;
+    bool half_typed;                                    // a g that waits for another
+    int asked_at; int asks;
+    byte words[1024];
+
+    pub bool busy() { return half_typed; }
+
+    // Brings `rows` up to date.
+    void fresh() {
+        Channel@ c = alive(App::chat) ? App::chat : null;
+        if (c != of) { of = c; crowd = null; edits = -1; top = 0; at = 0; moved = false; chosen = null; asked_at = time_ms(); asks = 0; }
+        if (c == null) { try resize(rows, 0); return; }
+        if (try c.guild == null) {
+            try resize(rows, 0);
+            if (alive(Model::me)) { try push(rows, Model::me); }
+            for (int i = 0; i < try c.npeople; i++) { User@ u = try Model::person(try c.people[i]); if (alive(u) && u != Model::me) { try push(rows, u); } }
+            return;
+        }
+        Crowd@ o = try Crowds::of(c);
+        if (o == crowd && (o == null || try o.edits == edits)) { return; }
+        crowd = o; edits = o == null ? -1 : try o.edits;
+        try resize(rows, 0); try resize(slots, 0);
+        for (int i = 0; o != null && i < try o.size; i++) {
+            Slot s = try Crowds::slots[o.place][i];
+            if (s.group) { continue; }
+            try push(rows, alive(s.user) ? s.user : null); try push(slots, i);
+        }
+        User@ who = moved ? chosen : Model::me;         // who is selected stays so when others come and go
+        for (int i = 0; i < len(rows); i++) { if (who != null && try rows[i] == who) { at = i; break; } }
+    }
+
+    View view() { try fresh(); View v; v.total = len(rows); v.tall = tall; v.top = top; v.at = at; return v; }
+    void take(View v) { top = v.top; at = v.at; moved = true; chosen = at < len(rows) ? try rows[at] : null; }
+
+    pub void draw(Rect r, bool active) {
+        try fresh();
+        int w = r.w - 1; int x = r.col + 1;
+        int line = active ? Theme::focused : Theme::unfocused;
+        try Screen::block(r.row, x, r.h, w, try Theme::on(Theme::text, Theme::side));
+        for (int y = 0; y < r.h; y++) { try Screen::cell(r.row + y, r.col, y == 1 ? 0x251c : 0x2502, 1, try Theme::on(line, Theme::page)); }
+        try Screen::repeat(r.row + 1, x, 0x2500, w, try Theme::on(line, Theme::side));
+        tall = r.h > 2 ? r.h - 2 : 0;
+        Pen p = try Theme::on(Theme::text, Theme::side); p.attr = Screen::BOLD;
+        int n = try Bytes::put(words, 0, " Members");
+        if (len(rows) > 0) { n = try Bytes::put(words, n, " ("); n = try Bytes::put_number(words, n, len(rows)); n = try Bytes::put(words, n, ")"); }
+        try Screen::text(r.row, x, words, 0, n, p);
+        if (len(rows) == 0) { try nobody(r.row + 2, x, w); return; }
+        View v; v.total = len(rows); v.tall = tall; v.top = top; v.at = at;
+        v = try Moves::follow(v);
+        top = v.top; at = v.at;
+        for (int i = 0; i < tall && top + i < len(rows); i++) { try row(r.row + 2 + i, x, w, top + i); }
+        if (try of.guild == null || tall == 0) { return; }
+        int last = top + tall - 1 < len(rows) ? top + tall - 1 : len(rows) - 1;
+        if (!(try Live::look(try slots[top], try slots[last]))) { try App::again(320); }
+    }
+
+    void row(int y, int x, int w, int i) {
+        User@ u = try rows[i];
+        bool lit = i == at;
+        Hit h; h.kind = HIT_MEMBERS; h.n = i; h.hand = true;
+        Pen p = try Theme::on(lit ? Theme::text : Theme::muted, lit ? Theme::side_selected : Theme::side);
+        p.tag = try Hits::tag(h);
+        try Screen::block(y, x, 1, w, p);
+        Guild@ g = try of.guild;
+        Member@ m = u == null ? null : try Model::member(g, u);
+        if (g == null) { if (u == Model::me) { p.fg = Theme::accent; } }
+        else if (m != null && alive(try m.paint)) { p.fg = try m.paint.color; }
+        if (lit) { try Screen::say(y, x, "▸", p); p.attr = Screen::BOLD; }
+        int n = u == null ? try Bytes::put(words, 0, "…") : m != null && try m.nick != 0 ? try Store::get(try m.nick, words, 0, 1000) : try Model::user_name(u, words, 0, 1000);
+        if (u != null && try u.bot) { n = try Bytes::put(words, n, " [bot]"); }
+        try Screen::short_text(y, x + 2, words, 0, n, w - 2, p);
+    }
+
+    // Nothing to list: there is nobody, or Discord has not said yet.
+    void nobody(int y, int x, int w) {
+        Pen p = try Theme::on(Theme::muted, Theme::side);
+        if (of == null || try of.guild == null || crowd != null) { try Screen::say(y, x, " No members.", p); return; }
+        int since = time_ms() - asked_at;
+        if (since > 21000) {
+            p.fg = Theme::wrong;
+            try Screen::say(y, x, " Timed out waiting for", p); try Screen::say(y + 1, x, " member list updates.", p);
+            return;
+        }
+        if (since > 7000 * (asks + 1) && Live::state == LIVE_ON) { asks++; try Live::watch(of); }
+        try App::spinner(y, x + 1, p);
+        try Screen::say(y, x + 3, "Loading…", p);
+    }
+
+    pub void scroll(int how, int by) { try take(try Moves::scroll(try view(), how, by)); }
+
+    void step(int by) { View v = try view(); v.at += by; try take(try Moves::follow(v)); }
+    void ends(bool last) { View v = try view(); v.at = last ? v.total - 1 : 0; try take(try Moves::follow(v)); }
+
+    pub void key(Input e) {
+        if (e.kind != IN_KEY || e.phase == KEY_UP) { return; }
+        bool was = half_typed; half_typed = false;
+        if ((e.mods & ~Keys::SHIFT) != 0) { return; }
+        if (was) { if (e.text == 'g') { try ends(false); } return; }
+        if (e.key == Keys::UP) { try step(-1); return; }
+        if (e.key == Keys::DOWN) { try step(1); return; }
+        switch (e.text) {
+            case 'j': try step(1);
+            case 'k': try step(-1);
+            case 'g': half_typed = true;
+            case 'G': try ends(true);
+            case 'H': try take(try Moves::edge(try view(), -1));
+            case 'M': try take(try Moves::edge(try view(), 0));
+            case 'L': try take(try Moves::edge(try view(), 1));
+            case 'i': try Prompt::focus(false);
+            case 'a': try Prompt::focus(true);
+        }
+    }
+
+    pub void mouse(Input e, Hit h) {
+        if (e.act == MOUSE_WHEEL && (e.button == 1 || e.button == -1)) { try scroll(0, e.button); try App::redraw(); return; }
+        if (e.act != MOUSE_PRESS || e.button != 0) { return; }
+        try Shortcuts::to(FOCUS_MEMBERS);
+        View v = try view(); v.at = h.n;
+        try take(try Moves::follow(v));
+        try App::redraw();
+    }
 }

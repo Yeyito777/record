@@ -64,7 +64,12 @@ module Config {
         return v;
     }
 
-    int own(const byte[] name) { return nmine == 0 ? 0 : try Json::get(set, mine, 1, name); }
+    int own(const byte[] name) {
+        int n = try Bytes::length(name);
+        int each = nmine == 0 ? 0 : try Json::first(set, 1);
+        while (each != 0) { Json1 j = try set[each]; if (j.key_n == n && try Bytes::same(mine, j.key_at, name, 0, n)) { return each; } each = j.next; }
+        return 0;
+    }
 
     pub bool there(const byte[] name) { return try own(name) != 0 || try find(name) != 0; }
 
@@ -119,12 +124,12 @@ module Config {
 
     // Sets a value to this JSON, and saves.
     pub void keep_json(const byte[] name, const byte[] value, int n) {
-        int at = 1;
+        int at = 1; int k = try Bytes::length(name);
         next_mine[0] = '{';
         int each = nmine == 0 ? 0 : try Json::first(set, 1);
         while (each != 0) {
             Json1 j = try set[each];
-            if (!(j.key_n == len(name) && try Bytes::same(mine, j.key_at, name, 0, j.key_n))) {
+            if (!(j.key_n == k && try Bytes::same(mine, j.key_at, name, 0, j.key_n))) {
                 if (at > 1) { try next_mine[at] = ','; at++; }
                 int from = try start(set, each); int m = try Model::span(set, mine, each) - from;
                 at = try Json::put(next_mine, at, mine, j.key_at, j.key_n);
@@ -135,7 +140,7 @@ module Config {
             each = j.next;
         }
         if (at > 1) { try next_mine[at] = ','; at++; }
-        at = try Json::put(next_mine, at, name, 0, len(name));
+        at = try Json::put(next_mine, at, name, 0, k);
         try next_mine[at] = ':';
         try Bytes::move(next_mine, at + 1, value, 0, n);
         at += 1 + n;

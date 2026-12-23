@@ -1,0 +1,169 @@
+// What is done with servers, channels and people in them. Muting shows at once and is
+// taken back if Discord refuses. Anything else is a deed: one at a time, and whoever began
+// it looks at `state` for how it ends.
+
+enum Deed { DEED_INVITE, DEED_LEAVE, DEED_DROP, DEED_MUTE, DEED_DEAFEN, DEED_UNPLUG, DEED_KICK, DEED_BAN }
+enum DeedState { DEED_IDLE, DEED_BUSY, DEED_DONE, DEED_REFUSED }
+
+module Manage : Answers(30) {
+    pub DeedState state; pub Deed deed;
+    pub byte said[512];                     // what an invite's address is, or why it was refused
+    long number;                            // of the call we wait for
+    Guild@ guild; Channel@ channel; long tried[*];
+    byte path[256]; byte body[512];
+
+    int to(const byte[] a, long id, const byte[] b) {
+        fill(path, 0);
+        int at = try Bytes::put(path, 0, "/api/v9");
+        at = try Bytes::put(path, at, a);
+        if (id != 0) { at = try Bytes::put_number(path, at, id); }
+        return try Bytes::put(path, at, b);
+    }
+
+    // ---- muting ----
+
+    int mute_text(int at, bool on) { return try Bytes::put(body, at, on ? "{\"muted\":true,\"mute_config\":{\"end_time\":null,\"selected_time_window\":-1}}" : "{\"muted\":false}"); }
+
+    pub void mute_guild(Guild@ g, bool on) {
+        try g.muted = on;
+        Model::changed++;
+        try to("/users/@me/guilds/settings", 0, "");
+        int at = try Bytes::put(body, 0, "{\"guilds\":{\"");
+        at = try Bytes::put_number(body, at, try g.id);
+        at = try Bytes::put(body, at, "\":");
+        at = try Bytes::put(body, try mute_text(at, on), "}}");
+        Call@ a = try Api::ask(CALL_MUTE, "PATCH", path, body, at);
+        try a.about = g.id; try a.more = on ? 1L : 0L;
+    }
+
+    pub void mute_channel(Channel@ c, bool on) {
+        try c.muted = on;
+        Model::changed++;
+        Guild@ g = try c.guild; int at = 0;
+        if (alive(g)) {
+            try to("/users/@me/guilds/settings", 0, "");
+            at = try Bytes::put(body, 0, "{\"guilds\":{\"");
+            at = try Bytes::put_number(body, at, try g.id);
+            at = try Bytes::put(body, at, "\":");
+        } else { try to("/users/@me/guilds/%40me/settings", 0, ""); }
+        at = try Bytes::put(body, at, "{\"channel_overrides\":{\"");
+        at = try Bytes::put_number(body, at, try c.id);
+        at = try Bytes::put(body, at, "\":");
+        at = try Bytes::put(body, try mute_text(at, on), alive(g) ? "}}}}" : "}}");
+        Call@ a = try Api::ask(CALL_MUTE, "PATCH", path, body, at);
+        try a.about = c.id; try a.more = on ? 1L : 0L;
+    }
+
+    pub void muted(long id, bool on, bool good, int status, const Json1[] list, const byte[] src) {
+        Guild@ g = try Model::guild(id); Channel@ c = try Model::channel(id);
+        if (!alive(g) && !alive(c)) { return; }
+        if (good) {                         // what was new there no longer counts
+            for (Channel@ o in Channel) {
+                if (on && try o.mentions > 0 && (o == c || (alive(g) && try o.guild == g) || (alive(c) && try Model::silent(o) && try inside(o, c)))) { try o.mentions = 0; }
+            }
+        } else {
+            if (alive(g)) { try g.muted = !on; } else { try c.muted = !on; }
+            byte what[256];
+            int at = try Bytes::put(what, 0, on ? "Failed to mute " : "Failed to unmute ");
+            if (alive(g)) { try Store::get(try g.name, what, at, 250); } else { try Model::channel_name(c, what, at, 250); }
+            try Discord::refused(what, status, list, src);
+        }
+        Model::changed++;
+    }
+    bool inside(Channel@ c, Channel@ outer) {
+        for (int i = 0; i < 3 && alive(c); i++) { if (c == outer) { return true; } c = try c.parent == 0 ? null : try Model::channel(try c.parent); }
+        return false;
+    }
+
+    // ---- deeds ----
+
+    void begin(Deed what, const byte[] how, int n) {
+        deed = what; state = DEED_BUSY;
+        fill(said, 0);
+        number = try (try Api::ask(CALL_ASKED, how, path, body, n)).number;
+        Model::changed++;
+    }
+    void fails(const byte[] why) { state = DEED_REFUSED; fill(said, 0); copy(said, why); Model::changed++; }
+    pub void rest() { state = DEED_IDLE; number = 0; }      // nobody waits for its end any more
+
+    // An invite is to a channel, and not every channel lets us make one: they are tried in turn.
+    pub void invite(Guild@ g) { guild = g; try resize(tried, 0); if (!(try ask_invite())) { deed = DEED_INVITE; try fails("No channel to invite to"); } }
+
+    int worth(Channel@ c) { int k = try c.kind; return k == 0 || k == 5 ? 0 : k == 2 || k == 13 ? 1 : 2; }
+    bool ask_invite() {
+        Channel@ best = null;
+        for (Channel@ c in Channel) {
+            if (try c.guild != guild || try c.sort == SORT_CATEGORY || try c.sort == SORT_THREAD || try c.hidden) { continue; }
+            bool done = false;
+            for (int i = 0; i < len(tried); i++) { if (try tried[i] == try c.id) { done = true; } }
+            if (done) { continue; }
+            if (best == null || try worth(c) < try worth(best) || (try worth(c) == try worth(best) && try c.position < try best.position)) { best = c; }
+        }
+        if (best == null) { return false; }
+        try push(tried, try best.id);
+        try to("/channels/", try best.id, "/invites");
+        int n = try Bytes::put(body, 0, "{\"flags\":0,\"max_age\":604800,\"max_uses\":0,\"temporary\":false,\"validate\":null}");
+        try begin(DEED_INVITE, "POST", n);
+        return true;
+    }
+
+    pub void leave(Guild@ g) {
+        guild = g;
+        try to("/users/@me/guilds/", try g.id, "");
+        try begin(DEED_LEAVE, "DELETE", try Bytes::put(body, 0, "{\"lurking\":false}"));
+    }
+
+    pub void drop(Channel@ c) { channel = c; try to("/channels/", try c.id, ""); try begin(DEED_DROP, "DELETE", 0); }
+
+    // Something about a member of a server: DEED_MUTE and DEED_DEAFEN turn it on or off.
+    pub void member(Deed what, Guild@ g, User@ u, bool on) {
+        int at = try to("/guilds/", try g.id, what == DEED_BAN ? "/bans/" : "/members/");
+        try Bytes::put_number(path, at, try u.id);
+        int n = 0;
+        if (what == DEED_MUTE) { n = try Bytes::put(body, 0, on ? "{\"mute\":true}" : "{\"mute\":false}"); }
+        else if (what == DEED_DEAFEN) { n = try Bytes::put(body, 0, on ? "{\"deaf\":true}" : "{\"deaf\":false}"); }
+        else if (what == DEED_UNPLUG) { n = try Bytes::put(body, 0, "{\"channel_id\":null}"); }
+        else if (what == DEED_BAN) { n = try Bytes::put(body, 0, "{\"delete_message_seconds\":0}"); }
+        try begin(what, what == DEED_BAN ? "PUT" : what == DEED_KICK ? "DELETE" : "PATCH", n);
+    }
+
+    bool answered(long which, int status, const Json1[] list, const byte[] src) {
+        if (which != number) { return false; }
+        bool good = status >= 200 && status < 300;
+        if (deed == DEED_DROP && (good || status == 404)) { good = true; if (alive(channel)) { try Model::drop_channel(channel); } }
+        if (deed == DEED_LEAVE && good && alive(guild)) { try Model::drop_guild(guild); }
+        if (deed == DEED_INVITE) {
+            int code = try Json::get(list, src, 1, "code");
+            good = good && try list[code].kind == JSON_TEXT;
+            if (good) { fill(said, 0); try Json::text(list, src, code, said, try Bytes::put(said, 0, "https://discord.gg/"), 500); }
+            else if (status != 0 && status != 401 && try ask_invite()) { return true; }
+        }
+        number = 0;
+        if (!good) { fill(said, 0); try Discord::reason(said, 0, status, list, src); }
+        state = good ? DEED_DONE : DEED_REFUSED;
+        Model::changed++;
+        return true;
+    }
+
+    // ---- what we may do ----
+
+    // Our rights in a channel, or with null in the whole server.
+    pub long rights(Guild@ g, Channel@ c) {
+        long bits = 0;
+        for (Role@ r in Role) { if (try r.guild == g && try r.mine) { bits |= try r.allows; } }
+        if ((alive(Model::me) && try g.owner == try Model::me.id) || (bits & 8) != 0) { return -1; }
+        if (c == null) { return bits; }
+        Channel@ up = try c.sort == SORT_THREAD ? try Model::channel(try c.parent) : c;     // a thread has the rules of its channel
+        return alive(up) ? try Model::allowed(up, bits) : 0;
+    }
+
+    // Whether we stand above somebody in a server, so that they can be kicked and banned by us.
+    pub bool above(Guild@ g, User@ u) {
+        if (!alive(Model::me) || u == Model::me || try u.id == try g.owner) { return false; }
+        if (try g.owner == try Model::me.id) { return true; }
+        int mine = 0;
+        for (Role@ r in Role) { if (try r.guild == g && try r.mine && try r.position > mine) { mine = try r.position; } }
+        Member@ m = try Model::member(g, u);
+        return m != null && mine > try m.height;
+    }
+}

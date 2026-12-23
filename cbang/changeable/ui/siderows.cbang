@@ -114,17 +114,7 @@ module Rows {
     // ---- counting ----
 
     // What is new for the user in a channel.
-    pub int news(Channel@ c) {
-        int n = try c.mentions;
-        if (n == 0 || try c.muted) { return 0; }
-        Channel@ up = try c.parent == 0 ? null : try Model::channel(try c.parent);
-        if (alive(up)) {
-            if (try up.muted) { return 0; }
-            up = try up.parent == 0 ? null : try Model::channel(try up.parent);
-            if (alive(up) && try up.muted) { return 0; }
-        }
-        return n;
-    }
+    pub int news(Channel@ c) { return try c.mentions == 0 || try Model::silent(c) ? 0 : try c.mentions; }
 
     int home_news;
     void tally() {

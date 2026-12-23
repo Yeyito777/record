@@ -1,0 +1,117 @@
+// The sidebar and the member list, by keyboard and mouse.
+module Test {
+    int turns; byte line[4096];
+
+    int row(const byte[] what) { int at = try Look::find(what); return at < 0 ? -1 : at / 1000; }
+    void click(const byte[] what) { int y = try row(what); if (y < 0) { print("nothing to click:", what); fail NotFound; } try Look::click(y, 8); }
+    Row here() { return try Rows::here(); }
+    bool on(const byte[] what) { int y = 2 + Rows::at - Side::top; int n = try Screen::row_text(y, 0, 27, line); for (int i = 0; i + len(what) <= n; i++) { if (try Bytes::same(line, i, what, 0, len(what))) { return true; } } return false; }
+    int chats() { int n = 0; for (int i = 0; i < len(Rows::list); i++) { if (try Rows::list[i].kind == ROW_CHANNEL && try Rows::list[i].place == Rows::HOME) { n++; } } return n; }
+    Guild@ called(const byte[] name) { byte g[256]; for (Guild@ o in Guild) { int n = try Store::get(try o.name, g, 0, 200); if (n == len(name) && try Bytes::same(g, 0, name, 0, n)) { return o; } } return null; }
+    void enter() { try Look::tap(Keys::ENTER, 0); }
+
+    // What each stage does first, and then what must be so. False: not yet.
+    void act(int s) {
+        if (s == 0) { try Shortcuts::to(FOCUS_SIDE); try Look::press("gg", 0); }
+        if (s == 1) { try enter(); }
+        if (s == 2) { try Look::press("/juno", 0); }
+        if (s == 3) { try enter(); try Look::press("p:noh", 0); try enter(); }
+        if (s == 4) { try click("older"); }
+        if (s == 5) { try click("older"); }
+        if (s == 6) { try Look::press("gg", 0); try enter(); try Look::press("/kernel", 0); try enter(); try Look::press(":noh", 0); try enter(); try enter(); try Look::press("/kernel", 0); try Look::tap(Keys::ESCAPE, 0); }
+        if (s == 7) { try click("Kernel Panic"); try click("Kernel Panic"); try Look::press("vjfWork", 0); try enter(); }
+        if (s == 8) { try Look::press("l", 0); }
+        if (s == 9) { try Look::press("jF/", 0); try enter(); }
+        if (s == 10) { try click("Work/"); try Look::press("rJobs", 0); try enter(); }
+        if (s == 11) { try Look::press("x", 0); }
+        if (s == 12) { try click("Pixel Garden"); try click("Pixel Garden"); try Look::press("m", 0); }
+        if (s == 13) { try Look::trick("nomute"); }
+        if (s == 14) { try Look::press("m", 0); }
+        if (s == 15) { try click("Record Lounge"); try Look::press(";", 0); }
+        if (s == 16) { try enter(); }
+        if (s == 17) { try click("Mechanical Keebs"); try click("Mechanical Keebs"); try Look::press(";jj", 0); try enter(); }
+        if (s == 18) { try enter(); }
+        if (s == 19) { try click("Record Lounge"); }
+        if (s == 20) { for (int i = 0; i < len(Rows::list); i++) { if (try Rows::list[i].kind == ROW_VOICE && try Rows::list[i].voice.user != Model::me) { try Rows::pick(i); break; } } try Look::press(";", 0); }
+        if (s == 21) { try enter(); }
+        if (s == 22) { try Look::press("/quiet", 0); try enter(); try enter(); try Look::press(":noh", 0); try enter(); }
+        if (s == 23) { try Look::press(";", Keys::CTRL); }
+        if (s == 24) { try Shortcuts::to(FOCUS_MEMBERS); try Look::press("G", 0); }
+        if (s == 25) { try Shortcuts::to(FOCUS_SIDE); try Look::press("/quiet", 0); try enter(); try Look::press(";j", 0); try enter(); try enter(); }
+        if (s == 26) { try Look::press(":noh", 0); try enter(); try Look::press("{", 0); try Side::unread(1); }
+        if (s == 27) { try Side::unread(1); }
+    }
+
+    bool right(int s) {
+        if (s == 0) {
+            try Look::check(try row(" Servers") == 0 && try on("Direct Messages"), "the first row");
+            try Look::check(try row("Direct Messages") < try row("Record Lounge") && try row("Record Lounge") < try row("Terminal Dwellers"), "servers in their order");
+            try Look::check(try on("DM"), "what stands for a picture");
+        }
+        if (s == 1) {
+            try Look::check(try row("Mira Okafor") > 0 && try row("Mira Okafor") < try row("weekend plans") && try row("weekend plans") < try row("Juno Park"), "chats, newest first");
+            try Look::same(try chats(), 10, "ten recent chats");
+            try Look::check(try row("2 older") > 0, "a row for the rest");
+        }
+        if (s == 2) { try Look::check(try on("Juno Park") && try row("Record Lounge") < 0, "a search"); }
+        if (s == 3) {
+            try Look::check(try row("Juno Park") == 3 && try row("Mira Okafor") == 5, "a pinned chat on top, a line below it");
+            try Look::same(try chats(), 11, "a pinned one comes to the ten");
+            try Look::check(try on("Direct Messages"), "noh goes to the server that is open");
+        }
+        if (s == 4) { try Look::same(try chats(), 12, "older chats unfolded"); try Look::check(App::chat == null, "nothing opened by that"); }
+        if (s == 5) { try Look::same(try chats(), 11, "and folded"); }
+        if (s == 6) { try Look::check(Rows::nseek == 0 && Rows::server == 0, "escape ends a search"); }
+        if (s == 7) { try Look::check(try on("📁 Work/ 2") && try row("Kernel Panic") < 0 && try row("Bun & Friends") < 0, "a folder of two servers"); }
+        if (s == 8) { try Look::check(try row("Kernel Panic") == try row("📂 Work/") + 1, "a folder opened"); }
+        if (s == 9) { try Look::check(try row("Kernel Panic") == try row("Work/") - 1 && try row("Bun & Friends") == try row("Work/") + 1, "a server moved out, before the folder"); }
+        if (s == 10) { try Look::check(try row("Jobs/") > 0 && try row("Work/") < 0, "a folder renamed"); }
+        if (s == 11) { try Look::check(try row("Jobs/") < 0 && try row("Bun & Friends") == try row("Kernel Panic") + 1 && count(Folder) == 0, "a folder taken away"); }
+        if (s == 12) { if (count(Call) > 0) { return false; } try Look::check(try on("🔕") && try (try called("Pixel Garden")).muted, "muted"); }
+        if (s == 13) { return count(Call) == 0; }
+        if (s == 14) {
+            if (!(try Look::shows("Failed to unmute Pixel Garden: Missing Access"))) { return false; }
+            try Look::check(try (try called("Pixel Garden")).muted, "a refused unmute taken back");
+        }
+        if (s == 15) { try Look::check(try Look::shows("│▸ Copy Invite  │") && try Look::shows("│  Mute Server  │") && try Look::shows("│  Leave Server │"), "the menu of a server"); }
+        if (s == 16) { if (!(try Look::shows("Copied server url to clipboard!"))) { return false; } try Look::check(true, "an invite, where the first channel gives none"); }
+        if (s == 17) { try Look::check(try Look::shows("You sure?"), "leaving is asked about"); }
+        if (s == 18) { if (alive(try called("Mechanical Keebs"))) { return false; } try Look::check(!Actions::shown && try row("Mechanical Keebs") < 0, "a server left"); }
+        if (s == 19) {
+            if (Rows::server == 0) { try click("Record Lounge"); return false; }
+            try Look::check(try row("# rules") > 0 && try row("▤ help-forum") > 0 && try row("🔊 Lounge") > 0 && try row("↳ scrolling feedback") == try row("# general") + 1, "channels, a forum, a thread");
+            try Look::check(try row("• ") > try row("🔊 Lounge"), "who is in a voice channel");
+        }
+        if (s == 20) { try Look::check(try Look::shows("▸ Server Mute") && try Look::shows("Ban From Server"), "the menu of somebody in a voice channel"); }
+        if (s == 21) { if (Actions::shown || !(try here().voice.held_muted)) { return false; } try Look::check(try on("🔇"), "muted by us"); }
+        if (s == 22) {
+            if (App::chat == null || try App::chat.asking) { return false; }
+            try Look::check(try Look::shows("Record Lounge / #quiet"), "a channel opened");
+        }
+        if (s == 23) { if (!(try Look::shows(" Members (47)"))) { return false; } try Look::check(try Look::shows("▸ Demo User"), "the member list, on ourselves"); }
+        if (s == 24) { try Look::check(Members::at == 46, "its end"); }
+        if (s == 25) { if (alive(App::chat)) { return false; } try Look::check(try row("# quiet") < 0, "a channel deleted"); }
+        if (s == 26) { try Look::check(alive(App::chat) && try Rows::place_of(App::chat) == Rows::current && (try here()).channel == App::chat, "the next chat with something new"); }
+        if (s == 27) {
+            if (turns < 400) { return false; }          // by then it is saved
+            byte kept[4096]; byte id[32];
+            int n = try Config::json("sidebar.state", kept);
+            int m = try Bytes::put_number(id, 0, try App::chat.id);
+            bool there = false;
+            for (int i = 0; i + m <= n; i++) { if (try Bytes::same(kept, i, id, 0, m)) { there = true; } }
+            try Look::check(there, "what is open is kept");
+            try Look::done();
+            return false;
+        }
+        return true;
+    }
+
+    pub void step() {
+        if (try Look::first()) { turns = 0; try act(Look::stage); return; }
+        turns++;
+        if (turns > 2 && try right(Look::stage)) { try Look::next(); }
+    }
+}
+
+void init() { try file_write("settings.json", "{}", 2); try Look::begin("sides:", 140, 50); }
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

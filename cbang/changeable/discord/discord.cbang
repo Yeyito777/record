@@ -33,7 +33,7 @@ module Discord {
     void tell(const byte[] what) { fill(notice, 0); copy(notice, what); notices++; Model::changed++; }
 
     // The last answer was a refusal: says so in Discord's own words, if it gave any.
-    void refused(const byte[] what, int status, const Json1[] list, const byte[] src) {
+    pub void refused(const byte[] what, int status, const Json1[] list, const byte[] src) {
         byte note[512];
         int at = try Bytes::put(note, 0, what);
         at = try Bytes::put(note, at, ": ");
@@ -417,6 +417,7 @@ module Discord {
         } else if (k == CALL_REACT) {
             if (!good) { try refused("No reaction", status, list, src); if (alive(c)) { try c.stale = true; } }
         } else if (k == CALL_READ) { if (!good) { try ack_bulk(try a.about, try a.more); } }
+        else if (k == CALL_MUTE) { try Manage::muted(try a.about, try a.more == 1, good, status, list, src); }
     }
 
     // ---- news ----
@@ -509,6 +510,7 @@ module Discord {
             int one = try Json::first(list, try Json::get(list, src, d, "members"));
             while (one != 0 && g != null) { try member(g, list, src, one); one = try Json::next(list, one); }
         }
+        else if (try Json::is(list, src, t, "GUILD_MEMBER_LIST_UPDATE")) { if (g != null) { try Crowds::news(g, list, src, d); } }
         else if (try Json::is(list, src, t, "GUILD_EMOJIS_UPDATE")) {
             if (g != null) { try g.emojis = try Model::keep_json(g.emojis, list, src, try Json::get(list, src, d, "emojis")); Model::changed++; }
         }
@@ -582,13 +584,14 @@ module Discord {
         Model::changed++;
     }
 
-    // Whether a message is for us in particular.
+    // Whether a message counts as one for us: in a server only what names us, one of our roles, or answers us.
     bool for_me(Channel@ c, const Json1[] list, const byte[] src, int d) {
+        if (try Json::yes(list, try Json::get(list, src, d, "mention_everyone")) || try Model::silent(c)) { return false; }
+        if (try c.guild == null) { return true; }
         int one = try Json::first(list, try Json::get(list, src, d, "mentions"));
         while (one != 0) { if (try is_me(try id_of(list, src, one, "id"))) { return true; } one = try Json::next(list, one); }
-        if (try c.guild == null) { return !(try c.muted); }
-        if (try c.muted || try c.guild.muted) { return false; }
-        if (try Json::yes(list, try Json::get(list, src, d, "mention_everyone"))) { return true; }
+        int answered = try Json::get(list, src, d, "referenced_message");
+        if (try is_me(try id_of(list, src, try Json::get(list, src, answered, "author"), "id"))) { return true; }
         one = try Json::first(list, try Json::get(list, src, d, "mention_roles"));
         while (one != 0) {
             Named n = try Ids::get(try Json::id(list, src, one));

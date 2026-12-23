@@ -1,5 +1,208 @@
-// What can be done with a server, a channel or somebody in a voice channel, in a menu beside the sidebar.
-module Actions {
-    pub void mute(Row r) { }
-    pub void open_for(Row r) { }
+// What can be done with a server, a channel or somebody in a voice channel: a menu beside the sidebar.
+
+enum Act { ACT_INVITE, ACT_MUTE, ACT_DROP, ACT_LEAVE, ACT_HOLD_MUTED, ACT_HOLD_DEAF, ACT_UNPLUG, ACT_KICK, ACT_BAN }
+
+module Actions : Overlays(40) {
+    pub bool shown;
+    Row of; int beside;                         // what it is about, and the row it stands at
+    Act list[*]; int at;
+    bool sure;                                  // asked once more whether it is meant
+    pub bool busy; Act doing;
+    byte wrong[640]; int nwrong;                // what went wrong
+    byte words[2048];
+
+    // ---- opening ----
+
+    pub void open_for(Row r) {
+        try resize(list, 0);
+        Guild@ g = r.guild;
+        if (r.kind == ROW_SERVER && r.id != Rows::HOME) { try push(list, ACT_INVITE); try push(list, ACT_MUTE); try push(list, ACT_LEAVE); }
+        else if (r.kind == ROW_CATEGORY) { try push(list, ACT_MUTE); }
+        else if (r.kind == ROW_CHANNEL) {
+            try push(list, ACT_MUTE);
+            if (alive(g)) {
+                long may = try Manage::rights(g, r.channel);
+                long need = 1L << 10 | (try r.channel.sort == SORT_THREAD ? 1L << 34 : 1L << 4);
+                if ((may & need) == need) { try push(list, ACT_DROP); }
+            }
+        } else if (r.kind == ROW_VOICE && alive(g)) {
+            User@ u = try r.voice.user;
+            long may = try Manage::rights(g, r.channel); long all = try Manage::rights(g, null);
+            bool above = try Manage::above(g, u);
+            if ((may & 1L << 22) != 0) { try push(list, ACT_HOLD_MUTED); }
+            if ((may & 1L << 23) != 0 && try r.channel.kind == 2) { try push(list, ACT_HOLD_DEAF); }
+            if ((may & 1L << 24) != 0) { try push(list, ACT_UNPLUG); }
+            if ((all & 1L << 1) != 0 && above) { try push(list, ACT_KICK); }
+            if ((all & 1L << 2) != 0 && above) { try push(list, ACT_BAN); }
+        }
+        if (len(list) == 0) { return; }
+        of = r; at = 0; sure = false; busy = false; nwrong = 0; shown = true;
+        beside = 2 + Rows::at - Side::top;
+    }
+
+    bool there() {
+        if (of.kind == ROW_SERVER) { return alive(of.guild); }
+        return of.kind == ROW_VOICE ? alive(of.voice) && alive(of.guild) : alive(of.channel);
+    }
+
+    bool open() { if (shown && !(try there())) { shown = false; } return shown; }
+
+    // Mutes what a row shows, or takes that back.
+    pub void mute(Row r) {
+        if (r.kind == ROW_OLDER) { return; }
+        if (r.kind == ROW_SERVER && r.id != Rows::HOME) { try Manage::mute_guild(r.guild, !(try r.guild.muted)); }
+        else if (r.kind == ROW_CATEGORY || r.kind == ROW_CHANNEL) { try Manage::mute_channel(r.channel, !(try r.channel.muted)); }
+        else { try App::tell("Select a server, category, channel, DM, or group chat to mute or unmute it.", TONE_WARNING); }
+    }
+
+    // ---- drawing ----
+
+    bool grave(Act a) { return a == ACT_DROP || a == ACT_LEAVE || a == ACT_KICK || a == ACT_BAN; }
+
+    int label(int i) {
+        Act a = try list[i];
+        if (sure && i == at) { return try Bytes::put(words, 0, "You sure?"); }
+        switch (a) {
+            case ACT_INVITE: return try Bytes::put(words, 0, "Copy Invite");
+            case ACT_LEAVE: return try Bytes::put(words, 0, "Leave Server");
+            case ACT_DROP: return try Bytes::put(words, 0, try of.channel.sort == SORT_THREAD ? "Delete Thread" : "Delete Channel");
+            case ACT_HOLD_MUTED: return try Bytes::put(words, 0, try of.voice.held_muted ? "Server Unmute" : "Server Mute");
+            case ACT_HOLD_DEAF: return try Bytes::put(words, 0, try of.voice.held_deaf ? "Server Undeafen" : "Server Deafen");
+            case ACT_UNPLUG: return try Bytes::put(words, 0, "Kick From VC");
+            case ACT_KICK: return try Bytes::put(words, 0, "Kick From Server");
+            case ACT_BAN: return try Bytes::put(words, 0, "Ban From Server");
+        }
+        bool muted = of.kind == ROW_SERVER ? try of.guild.muted : try of.channel.muted;
+        int n = try Bytes::put(words, 0, muted ? "Unmute " : "Mute ");
+        return try Bytes::put(words, n, of.kind == ROW_SERVER ? "Server" : of.kind == ROW_CATEGORY ? "Category" : try of.channel.sort == SORT_THREAD ? "Thread" : "Channel");
+    }
+
+    // The words of what went wrong that fit in one line from `from`: where the line ends.
+    int line_end(int from, int w) {
+        int end = from + try Width::fit(wrong, from, nwrong, w) - from;
+        if (end >= nwrong) { return nwrong; }
+        int cut = end;
+        while (cut > from && try wrong[cut] != ' ') { cut--; }
+        return cut > from ? cut : end > from ? end : from + 1;
+    }
+
+    void draw(Rect screen, Rect chat, int prompt_row) {
+        int left = App::side_rect.w;
+        int room = screen.w - left - 2;
+        if (room < 4 || screen.h < 4) { return; }
+        int w = 1;
+        for (int i = 0; i < len(list); i++) { int k = 3 + try Width::of(words, 0, try label(i)); if (k > w) { w = k; } }
+        int k = nwrong == 0 ? 0 : 3 + try Width::of(wrong, 0, nwrong);
+        if (k > 48) { k = 48; }
+        if (k > w) { w = k; }
+        if (w > room) { w = room; }
+        int lines = 0;
+        for (int i = 0; i < nwrong; lines++) { i = try line_end(i, w - 3); while (i < nwrong && try wrong[i] == ' ') { i++; } }
+        if (lines > screen.h - 3) { lines = screen.h - 3; }
+        int tall = screen.h - 2 - lines; if (tall > len(list)) { tall = len(list); }
+        int first = at - tall / 2; if (first > len(list) - tall) { first = len(list) - tall; } if (first < 0) { first = 0; }
+        int h = tall + lines + 2;
+        int y = beside < screen.h - h ? beside : screen.h - h; if (y < 0) { y = 0; }
+        Hit hit; hit.kind = HIT_OVERLAY; hit.n = -1;
+        Pen edge = try Theme::on(Theme::accent, Theme::side); edge.tag = try Hits::tag(hit);
+        try Screen::block(y, left, h, w + 2, edge);
+        try Screen::cell(y, left, 0x250c, 1, edge); try Screen::repeat(y, left + 1, 0x2500, w, edge); try Screen::cell(y, left + w + 1, 0x2510, 1, edge);
+        try Screen::cell(y + h - 1, left, 0x2514, 1, edge); try Screen::repeat(y + h - 1, left + 1, 0x2500, w, edge); try Screen::cell(y + h - 1, left + w + 1, 0x2518, 1, edge);
+        for (int i = 1; i < h - 1; i++) { try Screen::cell(y + i, left, 0x2502, 1, edge); try Screen::cell(y + i, left + w + 1, 0x2502, 1, edge); }
+        for (int i = 0; i < tall; i++) {
+            int one = first + i;
+            hit.n = one; hit.hand = !busy;
+            Pen p = try Theme::on(try grave(try list[one]) ? Theme::wrong : Theme::text, one == at ? Theme::side_selected : Theme::side); p.tag = try Hits::tag(hit);
+            try Screen::block(y + 1 + i, left + 1, 1, w, p);
+            if (one == at) { try Screen::say(y + 1 + i, left + 1, "▸", p); }
+            int n = try label(one);
+            try Screen::short_text(y + 1 + i, left + 3, words, 0, n, w - 3, p);
+        }
+        Pen p = edge; p.fg = Theme::warning;
+        int from = 0;
+        for (int i = 0; i < lines; i++) {
+            int end = try line_end(from, w - 3);
+            try Screen::text(y + 1 + tall + i, left + 3, wrong, from, end, p);
+            from = end;
+            while (from < nwrong && try wrong[from] == ' ') { from++; }
+        }
+    }
+
+    // ---- choosing ----
+
+    void key(Input e) {
+        if (e.kind != IN_KEY || e.phase == KEY_UP) { return; }
+        if (e.key == Keys::ESCAPE || (e.key == 'q' && e.mods == Keys::CTRL)) { shown = false; if (busy) { busy = false; try Manage::rest(); } return; }
+        if (e.key == 'c' && e.mods == Keys::CTRL) { quit(); return; }
+        if (busy) { return; }
+        int by = e.key == Keys::UP || (e.text == 'k' && e.mods == 0) ? -1 : e.key == Keys::DOWN || (e.text == 'j' && e.mods == 0) ? 1 : 0;
+        if (by != 0) {
+            sure = false; nwrong = 0;
+            if (at + by >= 0 && at + by < len(list)) { at += by; }
+        } else if (e.key == Keys::ENTER) { try choose(); }
+    }
+
+    void mouse(Input e, Hit h) {
+        if (e.act == MOUSE_WHEEL || e.act == MOUSE_RELEASE) { return; }
+        bool on = h.kind == HIT_OVERLAY;
+        if (on && h.n >= 0 && h.n != at && !busy) { at = h.n; sure = false; nwrong = 0; try App::redraw(); }
+        if (e.act != MOUSE_PRESS || e.button != 0) { return; }
+        if (!on) { shown = false; if (busy) { busy = false; try Manage::rest(); } } else if (h.n >= 0 && !busy) { try choose(); }
+        try App::redraw();
+    }
+
+    void choose() {
+        Act a = try list[at];
+        nwrong = 0;
+        if (try grave(a) && !sure) { sure = true; return; }
+        doing = a;
+        if (a == ACT_MUTE) { shown = false; try mute(of); return; }
+        busy = true;
+        switch (a) {
+            case ACT_INVITE: shown = false; try App::tell("Copying invite...", TONE_MUTED); try Manage::invite(of.guild);
+            case ACT_LEAVE: try Manage::leave(of.guild);
+            case ACT_DROP: try Manage::drop(of.channel);
+            case ACT_HOLD_MUTED: try Manage::member(DEED_MUTE, of.guild, try of.voice.user, !(try of.voice.held_muted));
+            case ACT_HOLD_DEAF: try Manage::member(DEED_DEAFEN, of.guild, try of.voice.user, !(try of.voice.held_deaf));
+            case ACT_UNPLUG: try Manage::member(DEED_UNPLUG, of.guild, try of.voice.user, true);
+            case ACT_KICK: try Manage::member(DEED_KICK, of.guild, try of.voice.user, true);
+            case ACT_BAN: try Manage::member(DEED_BAN, of.guild, try of.voice.user, true);
+            default: busy = false;
+        }
+    }
+
+    // It is over: the menu goes away, or says why not.
+    pub void ended() {
+        busy = false;
+        bool good = Manage::state == DEED_DONE;
+        try Manage::rest();
+        sure = false;
+        if (good) {
+            shown = false;
+            if (doing == ACT_INVITE) { try Clipboard::copy(Manage::said, 0, try Bytes::length(Manage::said), false); try App::tell("Copied server url to clipboard!", TONE_GOOD); }
+            return;
+        }
+        if (!(try there())) { return; }
+        bool on = of.kind == ROW_VOICE && (doing == ACT_HOLD_MUTED ? try of.voice.held_muted : try of.voice.held_deaf);
+        int n = 0;
+        switch (doing) {
+            case ACT_INVITE: n = try Bytes::put(wrong, 0, "Could not copy invite: "); fill(App::notice, 0);
+            case ACT_LEAVE: n = try Bytes::put(wrong, 0, "Could not leave server: ");
+            case ACT_DROP: n = try Bytes::put(wrong, 0, try of.channel.sort == SORT_THREAD ? "Could Not Delete Thread: " : "Could Not Delete Channel: ");
+            case ACT_HOLD_MUTED: n = try Bytes::put(wrong, 0, on ? "Could Not Server Unmute: " : "Could Not Server Mute: ");
+            case ACT_HOLD_DEAF: n = try Bytes::put(wrong, 0, on ? "Could Not Server Undeafen: " : "Could Not Server Deafen: ");
+            case ACT_UNPLUG: n = try Bytes::put(wrong, 0, "Could Not Kick From VC: ");
+            case ACT_KICK: n = try Bytes::put(wrong, 0, "Could Not Kick From Server: ");
+            default: n = try Bytes::put(wrong, 0, "Could Not Ban From Server: ");
+        }
+        nwrong = try Bytes::put(wrong, n, Manage::said);
+        shown = true;
+    }
+}
+
+// Waits for what was chosen in the menu to be done.
+module ActionsEnd : Works(41) {
+    void begin() { }
+    void step() { if (Actions::busy && (Manage::state == DEED_DONE || Manage::state == DEED_REFUSED)) { try Actions::ended(); try App::redraw(); } }
+    int due() { return -1; }
 }

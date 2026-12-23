@@ -361,6 +361,14 @@ module Model {
 
     pub bool unread(Channel@ c) { return try c.last > try c.read; }
 
+    // Muted itself, or in a thread's channel, a category or a server that is.
+    pub bool silent(Channel@ c) {
+        Guild@ g = try c.guild;
+        if (alive(g) && try g.muted) { return true; }
+        for (int i = 0; i < 3 && alive(c); i++) { if (try c.muted) { return true; } c = try c.parent == 0 ? null : try channel(try c.parent); }
+        return false;
+    }
+
     // What a direct message is ordered by: its newest message, or when it began.
     pub long recent(Channel@ c) { return try c.last != 0 ? try c.last : try c.id; }
 

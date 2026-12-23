@@ -1,0 +1,122 @@
+// What was open is open again the next time: the chat, the sidebar and what is unfolded and
+// selected in it. The first time that is taken from the client before this one.
+module SideKept : Works(40) {
+    byte text[65536]; Json1 parts[8192]; JsonReader@ reader;
+    bool back;                                  // it was, for this account
+    int last; int due_at; bool dirty;
+
+    void begin() {
+        try Rows::settings();
+        if (try read()) { App::side_open = !(try Json::there(parts, try part("side"))) || try Json::yes(parts, try part("side")); }
+    }
+
+    RowKind kind_of(int k) { RowKind all[] = { ROW_NONE, ROW_SERVER, ROW_FOLDER, ROW_UP, ROW_CATEGORY, ROW_CHANNEL, ROW_VOICE, ROW_LINE, ROW_LOADING, ROW_OLDER }; return k >= 0 && k < len(all) ? try all[k] : ROW_NONE; }
+    int part(const byte[] name) { return try Json::get(parts, text, 1, name); }
+    long id(const byte[] name) { return try Json::id(parts, text, try part(name)); }
+
+    bool parse(int n) {
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        return n > 0 && try Json::parse(reader, text, parts, len(parts));
+    }
+    bool read() { return try parse(try Config::json("sidebar.state", text)); }
+
+    // Something that differs when any of it does.
+    int mark() {
+        long h = 7;
+        h = h * 31 + (alive(App::chat) ? try App::chat.id : 0L); h = h * 31 + Rows::server; h = h * 31 + Rows::current;
+        h = h * 31 + Rows::chosen.id; h = h * 31 + (long)(int)Rows::chosen.kind; h = h * 31 + Rows::chosen.place;
+        h = h * 31 + Side::top; h = h * 31 + (App::side_open ? 1 : 0); h = h * 31 + (alive(Rows::inside) ? try Rows::inside.id : 0);
+        for (int i = 0; i < len(Rows::shut); i++) { h = h * 31 + try Rows::shut[i]; }
+        return (int)(h ^ (h >> 32));
+    }
+
+    void step() {
+        if (!alive(Model::me) || Live::state != LIVE_ON || Ready::busy) { return; }
+        if (!back) {
+            back = true;
+            try Folders::load(try Model::me.id);
+            try again();
+            last = try mark();
+            return;
+        }
+        int now = try mark();
+        if (now != last) { last = now; dirty = true; due_at = time_ms() + 300; }
+        if (dirty && time_ms() - due_at >= 0) { dirty = false; try save(); }
+    }
+    int due() { return !dirty ? -1 : due_at - time_ms() < 0 ? 0 : due_at - time_ms(); }
+
+    int number(int at, const byte[] name, long v) {
+        at = try Bytes::put(text, at, ",\""); at = try Bytes::put(text, at, name); at = try Bytes::put(text, at, "\":\"");
+        return try Bytes::put(text, try Bytes::put_number(text, at, v), "\"");
+    }
+
+    void save() {
+        int at = try Bytes::put(text, 0, App::side_open ? "{\"side\":true" : "{\"side\":false");
+        at = try number(at, "account", try Model::me.id);
+        at = try number(at, "chat", alive(App::chat) ? try App::chat.id : 0L);
+        at = try number(at, "server", Rows::server);
+        at = try number(at, "current", Rows::current);
+        at = try number(at, "inside", alive(Rows::inside) ? (long)(try Rows::inside.id) : 0L);
+        at = try number(at, "kind", (long)(int)Rows::chosen.kind);
+        at = try number(at, "id", Rows::chosen.id);
+        at = try number(at, "place", Rows::chosen.place);
+        at = try number(at, "top", Side::top);
+        at = try Bytes::put(text, at, ",\"shut\":[");
+        for (int i = 0; i < len(Rows::shut); i++) {
+            at = try Bytes::put(text, at, i > 0 ? ",\"" : "\"");
+            at = try Bytes::put(text, try Bytes::put_number(text, at, try Rows::shut[i]), "\"");
+        }
+        at = try Bytes::put(text, at, "]}");
+        try Config::keep_json("sidebar.state", text, at);
+    }
+
+    // Opens what was open, but nothing over what the user did meanwhile.
+    void again() {
+        if (Side::touched != 0) { return; }
+        Channel@ chat = null;
+        if (try read()) {
+            if (try id("account") != try Model::me.id) { return; }
+            chat = try Model::channel(try id("chat"));
+            Rows::server = try id("server"); Rows::current = try id("current");
+            int f = (int)(try id("inside"));
+            for (Folder@ o in Folder) { if (try o.id == f) { Rows::inside = o; } }
+            try closed(try part("shut"));
+            Rows::chosen.kind = try kind_of((int)(try id("kind"))); Rows::chosen.id = try id("id"); Rows::chosen.place = try id("place");
+            Side::top = (int)(try id("top"));
+        } else if (try theirs()) { chat = try Model::channel(try Json::id(parts, text, try inner(try part("focusedChannel"), "channelId"))); }
+        else { return; }
+        try Rows::stir();
+        if (alive(chat) && !alive(App::chat)) { try App::go(chat); }
+    }
+
+    void closed(int v) {
+        int each = try Json::first(parts, v);
+        while (each != 0) { long one = try Json::id(parts, text, each); if (one != 0) { try Rows::close(one, true); } each = try Json::next(parts, each); }
+    }
+
+    // ---- from the client before this one ----
+
+    int inner(int v, const byte[] name) { return try Json::get(parts, text, v, name); }
+    long place(int v) { return try Json::is(parts, text, v, "@me::dms") ? Rows::HOME : try Json::id(parts, text, v); }
+
+    bool theirs() {
+        fill(text, 0);
+        if (!(try Folders::ending(text)) || !(try parse(try Bytes::length(text))) || try id("accountId") != try Model::me.id) { return false; }
+        int s = try part("sidebar");
+        int open = try inner(s, "open");
+        if (try Json::there(parts, open)) { App::side_open = try Json::yes(parts, open); }
+        Rows::server = try place(try inner(s, "expandedGuildId")); Rows::current = try place(try inner(s, "focusedGuildId"));
+        try closed(try inner(s, "collapsedCategoryIds"));
+        int row = try inner(s, "selectedItem"); int kind = try inner(row, "type");
+        Rows::chosen.id = try place(try inner(row, "id"));
+        if (try Json::is(parts, text, kind, "guild")) { Rows::chosen.kind = ROW_SERVER; Rows::chosen.place = Rows::chosen.id; }
+        else if (try Json::is(parts, text, kind, "category") || try Json::is(parts, text, kind, "channel")) {
+            Rows::chosen.kind = try Json::is(parts, text, kind, "channel") ? ROW_CHANNEL : ROW_CATEGORY;
+            Channel@ c = try Model::channel(Rows::chosen.id);
+            if (alive(c)) { Rows::chosen.place = try Rows::place_of(c); }
+        }
+        Side::top = try Json::number(parts, text, try inner(s, "scrollOffset"));
+        return true;
+    }
+}

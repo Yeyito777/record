@@ -28,7 +28,7 @@ module Live {
     JsonReader@ reader;
     bool parsing;
     byte out[65536]; int out_n;
-    Guild@ shown_guild; Channel@ shown;         // what is on screen: Discord sends typing and members only for that
+    pub Channel@ shown; Guild@ shown_guild;     // what is on screen: Discord sends typing and members only for that
     int asked_at;                               // when names were last asked for
 
     pub void start() {
@@ -281,6 +281,7 @@ module Live {
 
     // The channel on screen: its server then sends who types and who is there. null for none.
     pub void watch(Channel@ c) {
+        if (c != shown) { page = 0; last_page = 0; }
         shown = alive(c) ? c : null;
         shown_guild = shown == null ? null : try shown.guild;
         if (state != LIVE_ON || !alive(shown_guild)) { return; }
@@ -288,8 +289,22 @@ module Live {
         try add_number(try shown_guild.id);
         try add("\":{\"typing\":true,\"activities\":true,\"threads\":true,\"channels\":{\"");
         try add_number(try shown.id);
-        try add("\":[[0,99]]}}}}}");
+        try add("\":[[0,99]");                  // of the member list always the first hundred, and what is looked at
+        for (int i = page > 1 ? page : 1; i <= last_page; i++) { try add(",["); try add_number(i * 100); try add(","); try add_number(i * 100 + 99); try add("]"); }
+        try add("]}}}}}");
         try say();
+        watched_at = time_ms();
+    }
+    int page; int last_page; int watched_at;
+
+    // These places in the member list are being looked at. False if it is too early to ask for them.
+    pub bool look(int first, int last) {
+        first = first / 100; last = last / 100;
+        if (first == page && last == last_page) { return true; }
+        if (time_ms() - watched_at < 300) { return false; }
+        page = first; last_page = last;
+        try watch(shown);
+        return true;
     }
 
     // Asks what somebody is called in a server. Many are asked for at once, and at most once a second.

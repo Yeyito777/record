@@ -1,0 +1,101 @@
+// The member lists Discord sends of the channel on screen: who is there, in groups by role,
+// a hundred at a time. Channels that the same people can see share a list.
+
+const int CROWDS = 12; const int CROWD_MOST = 3000;     // lists kept, and places in one
+
+struct Slot { User@ user; bool group; }                 // user null: not known (yet)
+struct Crowd { Guild@ guild; int name; int place; int size; int groups; int used; int edits; }
+struct Listed { long channel; Crowd@ crowd; }           // which list a channel has
+
+module Crowds {
+    pub Slot slots[CROWDS][CROWD_MOST];
+    Listed known[*];
+    int turn;
+
+    // The list of a channel, or null while we have none.
+    pub Crowd@ of(Channel@ c) {
+        for (int i = 0; i < len(known); i++) { if (try known[i].channel == try c.id) { Crowd@ o = try known[i].crowd; if (alive(o)) { turn++; try o.used = turn; return o; } } }
+        return null;
+    }
+
+    void belongs(Channel@ c, Crowd@ o) {
+        Listed l; l.channel = try c.id; l.crowd = o;
+        for (int i = 0; i < len(known); i++) { if (try known[i].channel == l.channel) { try known[i] = l; return; } }
+        try push(known, l);
+    }
+
+    Crowd@ named(Guild@ g, const Json1[] list, const byte[] src, int v) {
+        byte name[128]; byte other[128];
+        int n = try Json::text(list, src, v, name, 0, 120);
+        Crowd@ least = null; bool used[CROWDS];
+        for (Crowd@ o in Crowd) {
+            if (!alive(try o.guild)) { try Store::drop(try o.name); try free o; continue; }
+            if (try o.guild == g && try Store::get(try o.name, other, 0, 120) == n && try Bytes::same(name, 0, other, 0, n)) { return o; }
+            try used[o.place] = true;
+            if (least == null || try o.used < try least.used) { least = o; }
+        }
+        if (count(Crowd) >= CROWDS) { try used[least.place] = false; try Store::drop(try least.name); try free least; }
+        Crowd@ made = try new Crowd;
+        turn++;
+        try made.guild = g; try made.name = try Store::put(name, 0, n); try made.used = turn;
+        for (int i = 0; i < CROWDS; i++) { if (!(try used[i])) { try made.place = i; break; } }
+        Slot none;
+        for (int i = 0; i < CROWD_MOST; i++) { try slots[made.place][i] = none; }
+        return made;
+    }
+
+    // An entry: {"group": {...}} or {"member": {...}}.
+    Slot slot(Guild@ g, const Json1[] list, const byte[] src, int v) {
+        Slot s;
+        int m = try Json::get(list, src, v, "member");
+        if (m == 0) { s.group = true; return s; }
+        s.user = try Model::user(list, src, try Json::get(list, src, m, "user"));
+        try Model::member_from(g, s.user, list, src, m);
+        return s;
+    }
+
+    pub void news(Guild@ g, const Json1[] list, const byte[] src, int d) {
+        Crowd@ o = try named(g, list, src, try Json::get(list, src, d, "id"));
+        int p = try o.place;
+        int op = try Json::first(list, try Json::get(list, src, d, "ops"));
+        while (op != 0) {
+            int kind = try Json::get(list, src, op, "op");
+            int at = try Json::number(list, src, try Json::get(list, src, op, "index"));
+            if (try Json::is(list, src, kind, "SYNC")) {
+                int range = try Json::first(list, try Json::get(list, src, op, "range"));
+                int from = try Json::number(list, src, range); int to = range == 0 ? from : try Json::number(list, src, try Json::next(list, range));
+                int one = try Json::first(list, try Json::get(list, src, op, "items"));
+                Slot none;
+                for (int i = from; (i <= to || one != 0) && i < CROWD_MOST; i++) {
+                    if (one == 0) { try slots[p][i] = none; continue; }
+                    try slots[p][i] = try slot(g, list, src, one);
+                    one = try Json::next(list, one);
+                }
+                if (from == 0 && alive(Live::shown) && try Live::shown.guild == g) { try belongs(Live::shown, o); }
+            } else if (at >= 0 && at < CROWD_MOST) {
+                int item = try Json::get(list, src, op, "item");
+                if (try Json::is(list, src, kind, "INSERT")) { for (int i = CROWD_MOST - 1; i > at; i--) { try slots[p][i] = try slots[p][i - 1]; } }
+                if (try Json::is(list, src, kind, "DELETE")) { for (int i = at; i + 1 < CROWD_MOST; i++) { try slots[p][i] = try slots[p][i + 1]; } Slot none; try slots[p][CROWD_MOST - 1] = none; }
+                else if (item != 0) { try slots[p][at] = try slot(g, list, src, item); }
+            }
+            op = try Json::next(list, op);
+        }
+        // the groups say how long the list is, and where in it their headings are
+        int groups = try Json::get(list, src, d, "groups");
+        if (groups != 0) {
+            int at = 0; int n = 0; int each = try Json::first(list, groups);
+            while (each != 0) {
+                int size = try Json::number(list, src, try Json::get(list, src, each, "count"));
+                if (size > 0) {
+                    if (at < CROWD_MOST) { try slots[p][at].group = true; try slots[p][at].user = null; n++; }
+                    for (int i = at + 1; i <= at + size && i < CROWD_MOST; i++) { try slots[p][i].group = false; }
+                    at += size + 1;
+                }
+                each = try Json::next(list, each);
+            }
+            try o.size = at < CROWD_MOST ? at : CROWD_MOST; try o.groups = n;
+        }
+        try o.edits += 1;
+        Model::changed++;
+    }
+}

@@ -15,6 +15,9 @@ let connections = 0;
 let missed = false;
 let line: (FakeGatewaySocket & { ws: any }) | null = null;
 
+let firm = false;               // the next change of a mute is refused
+let invites = 0;
+
 const dm = world.directMessages[3];
 const other = [...world.users.values()].find((user: any) => user.id === (dm.recipients?.[0]?.id));
 let counter = 0;
@@ -61,8 +64,16 @@ const tricks: Record<string, () => Response | void> = {
   broken: () => { refuse = [1, 2].map(() => () => new Response("<html>bad gateway</html>", { status: 502 })); },
   logout: () => line?.serverClose(4004, "Authentication failed."),
   acks: () => json({ message: `acks ${server.requests.filter((r) => r.endsWith("/ack")).length}, lines ${connections}` }, 400),
+  nomute: () => { firm = true; },
   leave: () => { server.dispatch("GUILD_DELETE", { id: world.guilds[1].id }); },
 };
+
+// Whoever runs a server mutes, deafens or disconnects somebody.
+function held(user: string, change: any): void {
+  for (const guild of world.guilds) for (const v of guild.voiceStates) if (v.userId === user) {
+    server.dispatch("VOICE_STATE_UPDATE", { guild_id: guild.id, user_id: user, session_id: "held", channel_id: "channel_id" in change ? change.channel_id : v.channelId, mute: !!change.mute, deaf: !!change.deaf, self_mute: v.selfMute, self_deaf: v.selfDeaf });
+  }
+}
 
 class Line extends EventTarget {
   identified = false;
@@ -86,7 +97,13 @@ const web = Bun.serve({
     if (path.startsWith("/api/v9/test/")) return tricks[path.slice(13)]!() ?? new Response(null, { status: 204 });
     if (request.method === "PATCH" && /\/messages\/\d+$/.test(path) && refuse.length > 0) return refuse.shift()!();
     if (/\/messages$/.test(path) && refuse.length > 0) return refuse.shift()!();
-    const body = request.method === "GET" || request.method === "DELETE" ? undefined : await request.text();
+    const body = request.method === "GET" || (request.method === "DELETE" && !request.headers.has("content-type")) ? undefined : await request.text();
+    if (/\/invites$/.test(path)) return invites++ === 0 ? json({ message: "Missing Permissions", code: 50013 }, 403) : json({ code: "sides" });
+    if (firm && path.endsWith("/settings")) { firm = false; return json({ message: "Missing Access", code: 50001 }, 403); }
+    const [, member] = /\/guilds\/\d+\/members\/(\d+)$/.exec(path) ?? [];
+    if (member && request.method === "PATCH") held(member, JSON.parse(body!));
+    const [, doomed] = /\/v9\/channels\/(\d+)$/.exec(path) ?? [];
+    if (doomed && request.method === "DELETE") { server.dispatch("CHANNEL_DELETE", { id: doomed }); return json({ id: doomed }); }
     if (body === "" && request.headers.has("content-type")) return json({ message: "The request body contains invalid JSON.", code: 50109 }, 400);
     if (path === "/api/v9/users/@me/settings-proto/1") {
       if (request.method === "PATCH") settings = Buffer.concat([settings.subarray(0, 4), Buffer.from(JSON.parse(body!).settings, "base64")]);     // what is not named stays

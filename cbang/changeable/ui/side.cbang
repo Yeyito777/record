@@ -23,6 +23,7 @@ module Side {
     byte words[2048]; byte more[2048];
 
     pub void changed() { try Rows::settings(); Rows::older = false; }
+    pub bool typing() { return ask != ASK_NONE; }
     pub bool busy() { return ask != ASK_NONE || marking || half_typed != 0; }
     pub void stop_marking() { marking = false; }
 
@@ -93,17 +94,14 @@ module Side {
         return try Bytes::put(dst, at, ".png?size=64");         // a still one, also of those that move
     }
 
-    // Asks for the pictures of rows a screen above and below, the nearest first, once each time the list moves.
-    int fetched = -1; int fetched_of;
+    // Asks for the pictures of rows a screen above and below too, so that they are there when they come into view.
     void fetch() {
-        if (fetched == top && fetched_of == len(Rows::list)) { return; }
-        fetched = top; fetched_of = len(Rows::list);
         for (int d = 1; d <= tall; d++) {
             for (int s = 0; s < 2; s++) {
                 int i = s == 0 ? top + tall - 1 + d : top - d;
                 if (i < 0 || i >= len(Rows::list)) { continue; }
                 byte url[256]; int n = try picture(try Rows::list[i], url);
-                if (n > 0) { try Pictures::of(url, 0, n); }
+                if (n > 0) { try Pictures::far(try Pictures::of(url, 0, n), d); }
             }
         }
     }
@@ -161,13 +159,11 @@ module Side {
         if (icon) {
             byte url[256]; int m = try picture(r, url);
             Picture@ q = m > 0 ? try Pictures::of(url, 0, m) : null;
-            if (alive(q) && try q.state == PICTURE_READY) { try Pictures::place(q, y, col, 1, 2, lit || marked); }
-            else {
-                m = r.id == Rows::HOME ? try Bytes::put(url, 0, "DM") : try Letters::initials(words, n, url);
-                Pen tile = p; tile.bg = Theme::line; tile.fg = r.muted ? Theme::muted : lit || bold ? Theme::text : Theme::command;
-                try Screen::block(y, col, 1, 2, tile);
-                try Screen::text(y, col, url, 0, m, tile);
-            }
+            m = r.id == Rows::HOME ? try Bytes::put(url, 0, "DM") : try Letters::initials(words, n, url);
+            Pen tile = p; tile.bg = Theme::line; tile.fg = r.muted ? Theme::muted : lit || bold ? Theme::text : Theme::command;
+            try Screen::block(y, col, 1, 2, tile);
+            try Screen::text(y, col, url, 0, m, tile);
+            if (alive(q)) { try Pictures::place(q, y, col, 1, 2, lit || marked); }       // over the letters, once it is there
             col += 3;
         }
         Pen name = p; if (bold) { name.attr = Screen::BOLD; }
@@ -366,12 +362,12 @@ module Side {
         try Rows::fresh();
         long place = App::focus == FOCUS_SIDE ? try Rows::here().place : 0;
         if (place == 0) { place = alive(App::chat) ? try Rows::place_of(App::chat) : Rows::current; }
-        long now = alive(App::chat) ? try App::chat.last : 0;
+        long now = alive(App::chat) && try Rows::news(App::chat) > 0 ? try App::chat.last : 0;
         Channel@ best = null; long best_at = 0; int best_worth = 0;
         for (Channel@ c in Channel) {
             if (c == App::chat || try Rows::news(c) == 0 || (try c.guild != null && try c.guild.muted)) { continue; }
             long last = try c.last;
-            bool ahead = by > 0 ? last > now : last < now;
+            bool ahead = now == 0 || (by > 0 ? last > now : last < now);
             int worth = (try Rows::place_of(c) == place ? 2 : 0) + (ahead ? 1 : 0);
             if (best == null || worth > best_worth || (worth == best_worth && (by > 0 ? last < best_at : last > best_at))) { best = c; best_at = last; best_worth = worth; }
         }
@@ -716,21 +712,22 @@ module Side {
             case 'p': Row r = try Rows::here(); if (r.kind == ROW_CHANNEL && r.place == Rows::HOME) { try Folders::pin(r.id); }
             case 'm': try Actions::mute(try Rows::here());
             case ';': marking = false; try Actions::open_for(try Rows::here());
-            case 'i': App::focus = FOCUS_PROMPT;
-            case 'a': App::focus = FOCUS_PROMPT;
+            case 'i': try Prompt::focus(false);
+            case 'a': try Prompt::focus(true);
         }
     }
 
     pub void scroll(int how, int by) { }        // 0 lines, 1 half pages, 2 pages, 3 to an end, 4 an eighth; by: -1 up, 1 down
     pub void notice(int by) { }                 // to the next one with a notification
     pub void unread(int by) { }                 // opens the next channel with one
+    pub bool typing() { return ask != ASK_NONE; }
     pub bool busy() { return false; }           // a command is half typed, something is selected or searched for
     pub bool typing() { return false; }         // a name or what to search for is: it gets every key
     pub void changed() { }                      // the settings of the sidebar
 
     pub void mouse(Input e, Hit h) {
         touched++;
-        if (App::focus != FOCUS_SIDE) { App::focus = FOCUS_SIDE; try App::redraw(); }
+        if (App::focus != FOCUS_SIDE) { try Shortcuts::to(FOCUS_SIDE); }
         try Rows::fresh();
         if (e.act == MOUSE_WHEEL && (e.button == 1 || e.button == -1)) {
             int most = len(Rows::list) - tall;
