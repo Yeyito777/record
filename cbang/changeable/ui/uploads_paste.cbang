@@ -1,0 +1,156 @@
+// Pictures from the clipboard, for Uploads. Ctrl-V asks the system for them, with assets/paste.sh.
+//
+// A paste in the terminal itself (its own key, or the middle button) comes to us as well, when it can do
+// that: with mode 5522 it says what there is to paste, as OSC 5522, and gives what we ask for. That
+// works over SSH too. Text then goes to where any paste goes.
+module Pasted {
+    const int MOST = 52428800; const int PATIENCE = 10000;
+    Running@ reading; int begun;
+    byte script[8192]; byte args[4096]; byte where[1024]; int nwhere;       // where: the name the pictures' files start with
+    byte kinds[65536]; int nkinds;                      // what there is, a space after each
+    byte wanted[128]; int nwanted;                      // the kind we asked for
+    byte secret[256]; int nsecret; bool primary; int heard;
+    bool offered; bool opened;                          // the offer is coming; what we asked for is coming
+    byte data[*]; byte chunk[65536]; byte code[1024];
+    byte said[512];
+
+    void start(const byte[] kind) {
+        if (alive(reading)) { return; }
+        fill(script, 0); fill(args, 0); fill(where, 0);
+        try asset_read("paste.sh", script);
+        if (kind[0] == 0) { nwhere = try Uploads::fresh(where, 0); }
+        try Bytes::move(args, 0, where, 0, nwhere);
+        reading = try Run::start(script, args, try Bytes::put(args, nwhere + 1, kind), "", 0, 30000);
+    }
+
+    pub void ask() { nwanted = 0; try start(""); }
+
+    pub void step() {
+        if ((offered || nwanted > 0) && !alive(reading) && time_ms() - heard > PATIENCE) { try stop(); }
+        if (!alive(reading) || !(try Run::over(reading))) { return; }
+        int from = 0; int k = 0; int all = try reading.n;
+        bool none = all > 0 && try reading.said[0] == '-';
+        while (from < all && !none) {
+            int end = from; int tab = -1;
+            while (end < all && try reading.said[end] != '\n') { if (tab < 0 && try reading.said[end] == '\t') { tab = end; } end++; }
+            fill(said, 0);
+            if (try reading.said[from] == '!') { try Bytes::move(said, 0, reading.said, from + 1, end - from - 1 < 500 ? end - from - 1 : 500); try App::tell(said, TONE_WARNING); break; }
+            if (tab > 0) {
+                byte name[256]; byte format[16];
+                try Bytes::move(format, 0, reading.said, from, tab - from < 15 ? tab - from : 15);
+                try Bytes::move(name, 0, reading.said, tab + 1, end - tab - 1 < 255 ? end - tab - 1 : 255);
+                try Bytes::move(said, 0, where, 0, nwhere);
+                int n = try Bytes::put(said, nwhere, "-"); try Bytes::put_number(said, n, k); k++;
+                try Uploads::pasted_one(said, name, format);
+            }
+            from = end + 1;
+        }
+        try free reading;
+        // files that are no pictures: what else there is, but not the pictures of their icons
+        if (none && nwanted > 0) { try without("text/uri-list"); try without("x-special/gnome-copied-files"); try without("image/png"); try without("image/jpeg"); try without("image/gif"); try without("image/webp"); try want(); }
+        else { try stop(); }
+    }
+
+    // ---- the terminal's ----
+
+    void stop() { offered = false; opened = false; nwanted = 0; try resize(data, 0); }
+
+    int find(const byte[] kind) {
+        for (int i = 0; i + len(kind) < nkinds; i++) { if ((i == 0 || try kinds[i - 1] == ' ') && try kinds[i + len(kind)] == ' ' && try Bytes::same(kinds, i, kind, 0, len(kind))) { return i; } }
+        return -1;
+    }
+    void without(const byte[] kind) { int i = try find(kind); if (i >= 0) { for (int k = 0; k < len(kind); k++) { try kinds[i + k] = ' '; } } }
+    bool want_this(const byte[] kind) {
+        if (try find(kind) < 0) { return false; }
+        fill(wanted, 0); nwanted = try Bytes::put(wanted, 0, kind); opened = false;
+        try resize(data, 0);
+        int n = try Bytes::put(code, 0, primary ? "\e]5522;type=read:loc=primary" : "\e]5522;type=read");
+        if (nsecret > 0) { n = try Bytes::put(code, n, ":pw="); try Bytes::move(code, n, secret, 0, nsecret); n = try Bytes::put(code, n + nsecret, ":name=UGFzdGUgZXZlbnQ="); }     // "Paste event"
+        n = try Bytes::put(code, n, ";"); n = try Base64::encode(wanted, 0, nwanted, code, n); n = try Bytes::put(code, n, "\e\\"); try code[n] = 0;
+        try App::send(code);
+        heard = time_ms();
+        return true;
+    }
+
+    // Asks for the best there is: a photo as it was taken, files, a picture, text.
+    void want() {
+        if (try want_this("image/heic") || try want_this("image/heif") || try want_this("image/heic-sequence") || try want_this("image/heif-sequence")) { return; }
+        if (try want_this("text/uri-list") || try want_this("x-special/gnome-copied-files")) { return; }
+        if (try want_this("image/png") || try want_this("image/jpeg") || try want_this("image/gif") || try want_this("image/webp")) { return; }
+        if (try want_this("text/plain") || try want_this("text/plain;charset=utf-8") || try want_this("text/plain;charset=UTF-8")) { return; }
+        try stop();
+    }
+
+    // Where the value of a field starts in what the terminal said, and in `nvalue` how long it is; -1 if it has none.
+    int nvalue;
+    int field(const byte[] name, int end) {
+        for (int i = 5; i + len(name) <= end; i++) {
+            if (try Keys::said[i - 1] != ';' && try Keys::said[i - 1] != ':') { continue; }
+            if (!(try Bytes::same(Keys::said, i, name, 0, len(name)))) { continue; }
+            int from = i + len(name); int to = from;
+            while (to < end && try Keys::said[to] != ':') { to++; }
+            nvalue = to - from;
+            return from;
+        }
+        return -1;
+    }
+    bool status(int at, int n, const byte[] what) { return at >= 0 && try Bytes::is(Keys::said, at, n, what); }
+
+    // 5522;type=read:status=DATA:mime=...;what it is, in base64
+    pub void heard_from() {
+        int end = 5;
+        while (end < Keys::nsaid && try Keys::said[end] != ';') { end++; }
+        int at = try field("type=", end);
+        if (!(try status(at, nvalue, "read"))) { return; }
+        at = try field("status=", end);
+        int m = nvalue;
+        if (at < 0) { return; }
+        heard = time_ms();
+        if (try status(at, m, "OK")) {
+            if (nwanted > 0 && !alive(reading)) { opened = true; return; }
+            offered = true; nkinds = 0; nsecret = 0;
+            primary = try status(try field("loc=", end), nvalue, "primary");
+            try keep_secret(end);
+        } else if (try status(at, m, "DATA")) {
+            int n = end < Keys::nsaid ? try Base64::decode(Keys::said, end + 1, Keys::nsaid - end - 1, chunk) : 0;
+            if (offered) {
+                try keep_secret(end);
+                if (nkinds + n < len(kinds) - 1) { try Bytes::move(kinds, nkinds, chunk, 0, n); nkinds += n; }
+            } else if (opened) {
+                if (len(data) + n > MOST) { try App::tell("Terminal clipboard image exceeds the 50 MB limit", TONE_WARNING); try stop(); return; }
+                int had = len(data);
+                try resize(data, had + n);
+                try Bytes::move(data, had, chunk, 0, n);
+            }
+        } else if (try status(at, m, "DONE")) {
+            if (offered) {
+                offered = false;
+                for (int i = 0; i < nkinds; i++) { if (try kinds[i] < ' ') { try kinds[i] = ' '; } }
+                try kinds[nkinds] = ' '; nkinds++;
+                try want();
+            } else if (opened) { try had_it(); }
+        } else { try stop(); }
+    }
+
+    void keep_secret(int end) { if (nsecret > 0) { return; } int at = try field("pw=", end); if (at >= 0 && nvalue < len(secret)) { nsecret = nvalue; try Bytes::move(secret, 0, Keys::said, at, nvalue); } }
+
+    void had_it() {
+        opened = false;
+        int n = len(data);
+        if (n == 0) { try stop(); return; }
+        if (try Pictures::starts(wanted, 0, nwanted, "text/plain")) {
+            if (n > len(Keys::paste)) { n = len(Keys::paste); }
+            try Bytes::move(Keys::paste, 0, data, 0, n); Keys::npaste = n;
+            try stop();
+            Input e; e.kind = IN_PASTE;
+            try App::input(e);
+            return;
+        }
+        fill(where, 0); nwhere = try Uploads::fresh(where, 0);
+        int slash = nwhere;
+        while (try where[slash - 1] != '/') { slash--; }
+        fill(code, 0); int at = try Bytes::put(code, 0, "uploads/"); try Bytes::move(code, at, where, slash, nwhere - slash); try Bytes::put(code, at + nwhere - slash, ".tmp");
+        try file_write(code, data, n);
+        try start(try Pictures::starts(wanted, 0, nwanted, "image/he") ? "heic" : try Pictures::starts(wanted, 0, nwanted, "image/") ? "picture" : "list");
+    }
+}

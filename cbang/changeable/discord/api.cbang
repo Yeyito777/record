@@ -19,6 +19,7 @@ struct Call {
     int method; int path; int body; // texts in the Store
     bool harmless;                  // to ask twice
     int tries;
+    bool large;                     // its body is in Api::large
     int since;                      // time_ms() when it was last sent
     int not_before;                 // time_ms() before which it must not go out
     long about; long more;          // whatever `answered` needs to know what this was for
@@ -59,6 +60,8 @@ module Api {
     JsonReader@ reader;
     long calls;
     pub int refused;                // how often we were told to slow down
+    pub byte large[*];              // a body with files in it, of one call at a time, with "Content-Type: ..." for it
+    pub byte large_type[128];
 
     pub Call@ ask(CallKind kind, const byte[] how, const byte[] where, const byte[] body, int nbody) {
         Call@ c = try new Call;
@@ -94,7 +97,8 @@ module Api {
             at = try Bytes::put(headers, at, Hosts::token);
             at = try Bytes::put(headers, at, "\n");
         }
-        if (try c.body != 0) { at = try Bytes::put(headers, at, "Content-Type: application/json\n"); }
+        if (try c.large) { at = try Bytes::put(headers, at, large_type); }
+        else if (try c.body != 0) { at = try Bytes::put(headers, at, "Content-Type: application/json\n"); }
         return at;
     }
 
@@ -105,9 +109,9 @@ module Api {
         fill(method, 0); fill(path, 0);
         try Store::get(try c.method, method, 0, len(method));
         try Store::get(try c.path, path, 0, len(path) - 1);
-        int n = try Store::get(try c.body, asks[i], 0, 1048576);
+        int n = try c.large ? len(large) : try Store::get(try c.body, asks[i], 0, 1048576);
         try header_lines(c);
-        bool body = try c.body != 0 || !(try c.harmless);
+        bool body = n > 0 || !(try c.harmless);
         try Web::start(try lines[i].h, method, path, headers, body ? n : -1);
         try lines[i].call = c; try lines[i].got = 0; try lines[i].sent = 0; try lines[i].size = n;
         try c.state = CALL_ASKING; try c.since = time_ms(); try c.tries += 1;
@@ -144,13 +148,13 @@ module Api {
         }
         Http@ h = try lines[i].h;
         if (try lines[i].sent < try lines[i].size) {
-            int s = try Web::body(h, asks[i], try lines[i].sent, try lines[i].size - try lines[i].sent);
-            try lines[i].sent += s;
+            int from = try lines[i].sent; int left = try lines[i].size - from;
+            try lines[i].sent += try c.large ? try Web::body(h, large, from, left) : try Web::body(h, asks[i], from, left);
         }
         int got = try Web::read(h, bodies[i], try lines[i].got, len(bodies[0]));
         try lines[i].got += got;
         HttpState s = try h.state;
-        if (s == HTTP_FAILED || time_ms() - try c.since > 15000) {
+        if (s == HTTP_FAILED || time_ms() - try c.since > 15000 + (try c.large ? len(large) / 64 : 0)) {
             bool never_sent = try h.ask_at < try h.ask_n;
             try hang_up(i);
             if ((try c.harmless || never_sent) && try c.tries < 4) { try again(c, 1000 * try c.tries); return; }

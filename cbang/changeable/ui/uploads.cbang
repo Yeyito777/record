@@ -1,14 +1,373 @@
-// Pictures and files that go with the next message, in the row above the prompt's text.
+// Pictures and files that go with a message. Pasted pictures wait in the row above the prompt's text for
+// the message they go with; /upload sends a file at once.
+//
+// A message with files is shown like any other while it is on its way, with the files as they are here
+// ("local:..." for Pictures). One is sent at a time. If that fails, the draft comes back.
+
+struct Upload {
+    byte path[1024]; byte name[256]; byte kind[64];     // kind: image/png. All end in a zero byte
+    long size; int w; int h;                            // w, h: of a picture whose size we can read
+    bool ours;                                          // a file in data/uploads, removed once it is sent
+}
+
+struct Parcel {
+    Channel@ c; Message@ m; Message@ to; bool ping;
+    int draft;                                          // what was typed, or for /upload its path: a text
+    bool command;
+    Upload files[10]; int n;
+    int file; long done;                                // how much of them is in Api::large
+    Call@ call;
+}
+
 module Uploads {
-    pub int count;
-    pub int height() { return 0; }                              // rows it takes there
-    pub void draw(int row, int col, int w) { }
-    pub void paste() { try App::tell("Pictures cannot be pasted yet", TONE_WARNING); }          // Ctrl-V: the picture in the clipboard
-    pub void add(const byte[] path, int from, int n) { try App::tell("Files cannot be sent yet", TONE_WARNING); }
-    pub bool drop() { return false; }                           // the last one goes; whether there was one
-    pub void clear() { }
-    pub void send(Channel@ c, const byte[] words, int n, Message@ to, bool ping) { }
-    pub void put_away() { }                                     // while the prompt is lent to a reaction
-    pub void bring_back() { }
-    pub bool pasted(const byte[] words, int n) { return false; }        // whether the paste was a file's name, and it is taken
+    const int MOST = 10; const long LIMIT = 8388608L; const int PIECE = 1048576;
+    Upload list[MOST]; pub int count; Upload away[MOST]; int naway;
+    Parcel@ waiting[*];                                 // the first is the one being sent
+    Parcel@ shrinking; Running@ smaller;                // a file that is made smaller first
+    int made; byte boundary[64];
+    byte words[8192]; byte more[16384]; byte piece[PIECE]; byte script[8192]; byte args[4096]; byte lower[64];
+
+    // ---- what they are ----
+
+    int word(const byte[] text, byte[] dst) { fill(dst, 0); int n = try Bytes::length(text); try Bytes::move(dst, 0, text, 0, n); return n; }
+
+    // What a name says is in the file, such as image/png.
+    void kind_of(const byte[] name, byte[] dst) {
+        byte kinds[2048];
+        int n = try Bytes::put(kinds, 0, " apng image/apng avif image/avif bmp image/bmp css text/css csv text/csv gif image/gif gz application/gzip heic image/heic heif image/heif htm text/html html text/html ics text/calendar jpeg image/jpeg jpg image/jpeg js text/javascript json application/json m4a audio/mp4 m4v video/mp4 md text/markdown mkv video/x-matroska mov video/quicktime mp3 audio/mpeg mp4 video/mp4 mpeg video/mpeg mpg video/mpeg oga audio/ogg ogg audio/ogg ogv video/ogg pdf application/pdf png image/png svg image/svg+xml txt text/plain wav audio/wav webm video/webm webp image/webp xml application/xml zip application/zip ");
+        fill(dst, 0);
+        int end = try Bytes::length(name); int from = try Open::ending(name, 0, end);
+        if (from >= 0 && end - from < 8) {
+            fill(lower, 0); lower[0] = ' ';
+            for (int i = from; i < end; i++) { try lower[1 + i - from] = (byte)(try Bytes::lower(try name[i])); }
+            int m = end - from + 1; try lower[m] = ' '; m++;
+            for (int i = 0; i + m < n; i++) {
+                if (!(try Bytes::same(kinds, i, lower, 0, m))) { continue; }
+                int k = 0;
+                while (try kinds[i + m + k] != ' ') { try dst[k] = try kinds[i + m + k]; k++; }
+                return;
+            }
+        }
+        copy(dst, "application/octet-stream");
+    }
+
+    // PNG, JPG and the like
+    int label(int at, const byte[] kind) {
+        if (try Bytes::is(kind, 0, try Bytes::length(kind), "image/jpeg")) { return try Bytes::put(words, at, "JPG"); }
+        int i = 0;
+        while (try kind[i] != '/') { i++; }
+        for (i++; try kind[i] != 0; i++) { int c = try kind[i]; try words[at] = (byte)(c >= 'a' && c <= 'z' ? c - 32 : c); at++; }
+        return at;
+    }
+
+    int little(int at) { return try piece[at] | (try piece[at + 1]) << 8; }
+
+    // Reads the size of a picture from its first bytes.
+    void measure(int i) {
+        int n = disk_read(try list[i].path, 0L, piece) catch 0;
+        int w = 0; int h = 0;
+        if (n < 32) { return; }
+        if (piece[0] == 0x89 && piece[1] == 'P') { w = try Bytes::get16(piece, 18); h = try Bytes::get16(piece, 22); }
+        else if (piece[0] == 'G' && piece[1] == 'I') { w = try little(6); h = try little(8); }
+        else if (piece[0] == 'R' && piece[8] == 'W') {
+            if (piece[15] == 'X') { w = (try little(24)) + 1; h = (try little(27)) + 1; }
+            else if (piece[15] == 'L') { int bits = try get_int(piece, 21); w = (bits & 0x3fff) + 1; h = (bits >> 14 & 0x3fff) + 1; }
+            else { w = try little(26) & 0x3fff; h = try little(28) & 0x3fff; }
+        } else if (piece[0] == 0xff && piece[1] == 0xd8) {
+            int at = 2;
+            while (at + 9 < n && try piece[at] == 0xff) {
+                int k = try piece[at + 1];
+                if (k >= 0xc0 && k <= 0xcf && k != 0xc4 && k != 0xc8 && k != 0xcc) { h = try Bytes::get16(piece, at + 5); w = try Bytes::get16(piece, at + 7); break; }
+                at += 2 + try Bytes::get16(piece, at + 2);
+            }
+        }
+        try list[i].w = w; try list[i].h = h;
+    }
+
+    // ---- the row above the prompt ----
+
+    pub int height() { return count > 0 ? 1 : 0; }
+
+    pub void draw(int row, int col, int w) {
+        int at = 0;
+        if (count == 1) {
+            at = try Bytes::put(words, 0, "📎 Image pasted ("); at = try label(at, list[0].kind);
+            at = try Bytes::put(words, at, ", "); at = try Sizes::exact(words, at, list[0].size);
+        } else {
+            at = try Bytes::put(words, 0, "📎 "); at = try Bytes::put_number(words, at, count); at = try Bytes::put(words, at, " images (");
+            for (int i = 0; i < count; i++) {
+                if (i > 0) { at = try Bytes::put(words, at, ", "); }
+                at = try label(at, try list[i].kind); try words[at] = ' '; at = try Sizes::exact(words, at + 1, try list[i].size);
+            }
+        }
+        at = try Bytes::put(words, at, ")");
+        Pen edge = try Theme::ink(Theme::accent); Pen dim = try Theme::ink(Theme::muted);
+        try Screen::cell(row, col, 0x2502, 1, edge); try Screen::cell(row, col + w - 1, 0x2502, 1, edge);
+        try Screen::short_text(row, col + 2, words, 0, at, w - 4, dim);
+    }
+
+    // A picture from the clipboard, in a file of ours. `name`: a copied file's own.
+    pub void pasted_one(const byte[] path, const byte[] name, const byte[] format) {
+        if (count == MOST) { try App::tell("Discord takes at most 10 files with a message.", TONE_WARNING); return; }
+        Upload u;
+        try word(path, u.path);
+        u.size = disk_size(u.path) catch 0L;
+        if (u.size == 0) { return; }
+        int n = try Bytes::put(u.kind, 0, "image/"); try Bytes::put(u.kind, n, try Bytes::is(format, 0, try Bytes::length(format), "jpg") ? "jpeg" : format);
+        if (name[0] != 0) { try word(name, u.name); }
+        else { n = try Bytes::put(u.name, 0, "image-"); n = try Bytes::put_number(u.name, n, count + 1); n = try Bytes::put(u.name, n, "."); try Bytes::put(u.name, n, format); }
+        u.ours = true;
+        try list[count] = u; count++;
+        try measure(count - 1);
+        try App::tell("", TONE_MUTED);
+        if (App::focus != FOCUS_PROMPT) { try Prompt::focus(false); }
+        try App::redraw();
+    }
+
+    void remove(Upload u) {
+        if (!u.ours) { return; }
+        int n = try Bytes::length(u.path); int from = n;
+        while (from > 0 && try u.path[from - 1] != '/') { from--; }
+        byte file[128];
+        int at = try Bytes::put(file, 0, "uploads/");
+        try Bytes::move(file, at, u.path, from, n - from);
+        file_remove(file) catch { }
+    }
+
+    pub bool drop() { if (count == 0) { return false; } count--; try remove(try list[count]); try App::redraw(); return true; }
+    pub void clear() { while (count > 0) { try drop(); } }
+    pub void put_away() { for (int i = 0; i < count; i++) { try away[i] = try list[i]; } naway = count; count = 0; }
+    pub void bring_back() { for (int i = 0; i < naway; i++) { try list[i] = try away[i]; } count = naway; naway = 0; }
+
+    // ---- /upload ----
+
+    void refused(const byte[] why) { try Open::tell("Upload failed: ", why, 0, try Bytes::length(why), "", TONE_WARNING); }
+
+    // The full path in args for what was typed: with quotes, ~, \ before spaces, or below where dc was started.
+    void full(const byte[] path, int from, int n) {
+        fill(args, 0);
+        while (n > 0 && try path[from] <= ' ') { from++; n--; }
+        while (n > 0 && try path[from + n - 1] <= ' ') { n--; }
+        if (n > 1 && (try path[from] == '"' || try path[from] == '\'') && try path[from + n - 1] == try path[from]) { from++; n -= 2; }
+        int at = 0;
+        if (n > 0 && try path[from] == '~' && (n == 1 || try path[from + 1] == '/')) { at = try env_read("HOME", args); from++; n--; }
+        else if (n == 0 || try path[from] != '/') { at = env_read("PWD", args) catch 0; try args[at] = '/'; at++; }
+        for (int i = 0; i < n && at < 1000; i++) {
+            if (try path[from + i] == '\\' && i + 1 < n && (try path[from + i + 1] == '\\' || try path[from + i + 1] == ' ')) { i++; }
+            try args[at] = try path[from + i]; at++;
+        }
+    }
+
+    pub void add(const byte[] path, int from, int n) {
+        if (Wire::token[0] == 0) { try refused("Login first with /login <token|username>."); return; }
+        if (!alive(App::chat)) { try refused("Open a channel before sending a message."); return; }
+        if (alive(shrinking)) { try refused("Another file is being compressed."); return; }
+        try full(path, from, n);
+        long size = disk_size(args) catch -1L;
+        if (size < 0) { try refused("There is no such file."); return; }
+        Parcel@ p = try new Parcel;
+        try p.c = App::chat; try p.command = true; try p.to = Prompt::reply_to; try p.ping = Prompt::ping;
+        try p.draft = try Store::put(path, from, n); try p.n = 1;
+        Prompt::reply_to = null;
+        int end = try word(args, p.files[0].path); int slash = end;
+        while (slash > 0 && try args[slash - 1] != '/') { slash--; }
+        try Bytes::move(p.files[0].name, 0, args, slash, end - slash < 256 ? end - slash : 255);
+        try p.files[0].size = size;
+        try kind_of(p.files[0].name, p.files[0].kind);
+        if (size > LIMIT) { try shrink(p); return; }
+        try say("Uploading ", p);
+        try go(p, "", 0);
+    }
+
+    void say(const byte[] what, Parcel@ p) { try Open::tell(what, p.files[0].name, 0, try Bytes::length(p.files[0].name), "…", TONE_MUTED); }
+    bool saying(Parcel@ p) { int n = try Bytes::length(p.files[0].name); return try Bytes::is(App::notice, 0, 10, "Uploading ") && try Bytes::same(App::notice, 10, p.files[0].name, 0, n); }
+
+    void shrink(Parcel@ p) {
+        try say("Compressing ", p);
+        shrinking = p;
+        fill(script, 0); fill(args, 0);
+        try asset_read("smaller.sh", script);
+        int n = (try word(p.files[0].path, args)) + 1;
+        n = try fresh(args, n) + 1;
+        n = try Bytes::put_number(args, n, LIMIT) + 1;
+        n = try Bytes::put(args, n, p.files[0].kind);
+        smaller = try Run::start(script, args, n, "", 0, 900000);
+    }
+
+    // The path of a new file of ours.
+    pub int fresh(byte[] dst, int at) {
+        byte below[64]; byte path[1024];
+        made++;
+        int n = try Bytes::put(below, 0, "uploads/"); n = try Bytes::put_number(below, n, utc_ms()); n = try Bytes::put(below, n, "-"); try Bytes::put_number(below, n, made);
+        n = try Downloads::full_path(below, path);
+        try Bytes::move(dst, at, path, 0, n);
+        return at + n;
+    }
+
+    void shrunk() {
+        Parcel@ p = shrinking; shrinking = null;
+        int n = 0;
+        while (n < try smaller.n && try smaller.said[n] != '\n') { n++; }
+        if (n > 1 && try smaller.said[0] == '!') {
+            fill(args, 0); try Bytes::move(args, 0, smaller.said, 1, n - 1); try refused(args); try forget(p); return;
+        }
+        int tab = 0;
+        while (tab < n && try smaller.said[tab] != '\t') { tab++; }
+        if (try smaller.status != 0 || tab == n) {
+            int at = try Bytes::put(words, 0, "Could not compress "); at = try Bytes::put(words, at, p.files[0].name); at = try Bytes::put(words, at, " below "); at = try Sizes::exact(words, at, LIMIT); at = try Bytes::put(words, at, "."); try words[at] = 0;
+            try refused(words); try forget(p); return;
+        }
+        int m = try Bytes::length(p.files[0].name); int dot = m;
+        if (try smaller.said[0] == '-') { int e = try Open::ending(p.files[0].name, 0, m); if (e > 1) { dot = e - 1; } }        // photo-compressed.webp, but notes.txt.gz
+        while (m > dot) { m--; try p.files[0].name[m] = 0; }
+        if (m + tab < 255) { try Bytes::move(p.files[0].name, m, smaller.said, 0, tab); }
+        fill(try p.files[0].kind, 0); try Bytes::move(p.files[0].kind, 0, smaller.said, tab + 1, n - tab - 1);
+        // it is in the file whose path was the second argument
+        int second = try Bytes::length(args) + 1; int end = second;
+        while (try args[end] != 0) { end++; }
+        fill(try p.files[0].path, 0); try Bytes::move(p.files[0].path, 0, args, second, end - second);
+        try p.files[0].ours = true;
+        try p.files[0].size = disk_size(try p.files[0].path) catch 0L;
+        if (!alive(try p.c)) { try forget(p); return; }
+        try say("Uploading ", p);
+        try go(p, "", 0);
+    }
+
+    // ---- sending ----
+
+    pub void send(Channel@ c, const byte[] text, int n, Message@ to, bool ping) {
+        Parcel@ p = try new Parcel;
+        try p.c = c; try p.to = to; try p.ping = ping;
+        try p.draft = try Store::put(Editor::words, 0, Editor::n);
+        for (int i = 0; i < count; i++) { try p.files[i] = try list[i]; }
+        try p.n = count; count = 0;
+        try go(p, text, n);
+    }
+
+    // Shows the message, and puts it behind those that are on their way.
+    void go(Parcel@ p, const byte[] text, int n) {
+        int at = try Bytes::put(more, 0, ",\"attachments\":[");
+        long id = utc_ms();
+        for (int i = 0; i < try p.n; i++) {
+            Upload u = try p.files[i];
+            if (u.w == 0 && count < MOST && try Pictures::starts(u.kind, 0, 6, "image/")) { try list[count] = u; try measure(count); u = try list[count]; }
+            at = try Bytes::put(more, at, i > 0 ? ",{\"id\":\"" : "{\"id\":\""); at = try Bytes::put_number(more, at, id * 16 + i);
+            at = try Bytes::put(more, at, "\",\"filename\":"); at = try Json::put(more, at, u.name, 0, try Bytes::length(u.name));
+            at = try Bytes::put(more, at, ",\"size\":"); at = try Bytes::put_number(more, at, u.size);
+            at = try Bytes::put(more, at, ",\"content_type\":"); at = try Json::put(more, at, u.kind, 0, try Bytes::length(u.kind));
+            if (u.w > 0) { at = try Bytes::put(more, at, ",\"width\":"); at = try Bytes::put_number(more, at, u.w); at = try Bytes::put(more, at, ",\"height\":"); at = try Bytes::put_number(more, at, u.h); }
+            int k = try Bytes::put(words, 0, "local:"); k = try Bytes::put_number(words, k, id); k = try Bytes::put(words, k, ":"); k = try Bytes::put(words, k, u.path);
+            at = try Bytes::put(more, at, ",\"url\":"); at = try Json::put(more, at, words, 0, k);
+            at = try Bytes::put(more, at, "}");
+        }
+        at = try Bytes::put(more, at, "]");
+        try p.m = try Discord::made(try p.c, text, n, try p.to, try p.ping, more, at);
+        try p.m.state = MESSAGE_SENDING;
+        Model::changed++;
+        try push(waiting, p);
+        if (len(waiting) == 1) { try begin(p); }
+    }
+
+    void add_text(const byte[] text, int n) { int at = len(Api::large); try resize(Api::large, at + n); try Bytes::move(Api::large, at, text, 0, n); }
+    void line(const byte[] text) { int n = try Bytes::put_lines(more, 0, text); try add_text(more, n); }
+
+    // Starts on the body: what the message says, and then file after file.
+    void begin(Parcel@ p) {
+        try resize(Api::large, 0);
+        fill(boundary, 0); fill(Api::large_type, 0);
+        int n = try Bytes::put(boundary, 0, "----dc"); try Bytes::put_number(boundary, n, random_long() & 0x7fffffffffffffffL);
+        n = try Bytes::put(Api::large_type, 0, "Content-Type: multipart/form-data; boundary="); n = try Bytes::put(Api::large_type, n, boundary); try Bytes::put(Api::large_type, n, "\n");
+        try line("--"); try line(boundary);
+        try line("\nContent-Disposition: form-data; name=\"payload_json\"\n\n");
+        n = try Discord::payload(p.m) - 1;                          // without its last }
+        try add_text(Discord::body, n);
+        try line(",\"attachments\":[");
+        for (int i = 0; i < try p.n; i++) {
+            n = try Bytes::put(words, 0, i > 0 ? ",{\"id\":\"" : "{\"id\":\""); n = try Bytes::put_number(words, n, i); n = try Bytes::put(words, n, "\",\"filename\":");
+            n = try Json::put(words, n, p.files[i].name, 0, try Bytes::length(p.files[i].name)); n = try Bytes::put(words, n, "}");
+            try add_text(words, n);
+        }
+        try line("]}");
+        try p.file = -1;
+        try next_file(p);
+    }
+
+    void next_file(Parcel@ p) {
+        try p.file += 1; try p.done = 0;
+        int i = try p.file;
+        try line("\n--"); try line(boundary);
+        if (i == try p.n) { try line("--\n"); return; }
+        int n = try Bytes::put(words, 0, "\nContent-Disposition: form-data; name=\"files["); n = try Bytes::put_number(words, n, i); n = try Bytes::put(words, n, "]\"; filename=\"");
+        for (int k = 0; try p.files[i].name[k] != 0; k++) {
+            int c = try p.files[i].name[k];
+            if (c == '"') { n = try Bytes::put(words, n, "%22"); } else if (c >= ' ') { try words[n] = (byte)c; n++; }
+        }
+        n = try Bytes::put(words, n, "\"\nContent-Type: "); n = try Bytes::put(words, n, p.files[i].kind); n = try Bytes::put(words, n, "\n\n"); try words[n] = 0;
+        try line(words);
+    }
+
+    pub int due() { if (len(waiting) == 0) { return -1; } return alive(try waiting[0].call) ? -1 : 0; }
+
+    pub void step() {
+        if (alive(smaller) && try Run::over(smaller)) { try shrunk(); try free smaller; }
+        if (len(waiting) == 0) { return; }
+        Parcel@ p = try waiting[0];
+        if (alive(try p.call)) { return; }
+        bool gone_from_here = !alive(try p.m);
+        if (try p.call != null || gone_from_here) { try over(p, gone_from_here); return; }
+        if (try p.file < try p.n) {                                 // a piece at a time, so that no frame waits
+            int i = try p.file;
+            int n = disk_read(try p.files[i].path, try p.done, piece) catch -1;
+            if (n < 0) { try p.m.state = MESSAGE_FAILED; try p.m.why = try Store::put("The file cannot be read.", 0, 24); Model::changed++; try over(p, false); return; }
+            try add_text(piece, n); try p.done += n;
+            if (n < PIECE) { try next_file(p); }
+            return;
+        }
+        fill(words, 0);
+        int at = try Bytes::put(words, 0, "/channels/"); at = try Bytes::put_number(words, at, try p.c.id); try Bytes::put(words, at, "/messages");
+        Call@ a = try Api::ask(CALL_SEND, "POST", words, "", 0);
+        try a.large = true;
+        try Discord::sending(p.m, a);
+        try p.call = a;
+    }
+
+    void over(Parcel@ p, bool sent) {
+        for (int i = 1; i < len(waiting); i++) { try waiting[i - 1] = try waiting[i]; }
+        try resize(waiting, len(waiting) - 1);
+        try resize(Api::large, 0);
+        if (sent) {
+            if (try p.command && try saying(p)) { try App::tell("", TONE_MUTED); }
+            for (int i = 0; i < try p.n; i++) { try remove(try p.files[i]); }
+        } else {
+            fill(words, 0);
+            int m = try Store::get(try p.m.why, words, 0, len(words) - 1);
+            if (App::chat == try p.c && Editor::n == 0 && count == 0 && !alive(Prompt::reply_to) && !alive(Prompt::editing) && !Prompt::composing) { try restore(p); }
+            if (try p.command) { try refused(m > 0 ? words : "Discord did not answer."); }
+        }
+        try forget(p);
+        if (len(waiting) > 0) { try begin(try waiting[0]); }
+    }
+
+    // What could not be sent is in the prompt again.
+    void restore(Parcel@ p) {
+        int n = 0;
+        if (try p.command) { n = try Bytes::put(more, 0, "/upload "); }
+        else { for (int i = 0; i < try p.n; i++) { try list[i] = try p.files[i]; } count = try p.n; }
+        n = try Store::get(try p.draft, more, n, len(more));
+        try Editor::set(more, 0, n);
+        if (alive(try p.to)) { Prompt::reply_to = p.to; Prompt::ping = p.ping; }
+        try App::redraw();
+    }
+
+    void forget(Parcel@ p) { try Store::drop(try p.draft); try free p; }
+
+    // ---- the clipboard ----
+
+    pub void paste() { try Pasted::ask(); }
+}
+
+module UploadWork : Works(22) {
+    void begin() { }
+    void step() { try Uploads::step(); try Pasted::step(); }
+    int due() { return try Uploads::due(); }
 }

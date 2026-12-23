@@ -71,11 +71,11 @@ module App {
         try Config::text("theme", which);
         try Theme::use(which);
         byte leave[] = { 27, '_', 'G', 'a', '=', 'd', ',', 'd', '=', 'A', 27, '\\', 27, '[', '<', 'u', 27, '[', '?', '1', '0', '0', '3', 'l', 27, '[', '?', '1', '0', '0', '6', 'l', 27, '[', '?', '1', '0', '0', '4', 'l',
-                         27, '[', '?', '2', '0', '0', '4', 'l', 27, '[', '?', '2', '0', '2', '6', 'l', 27, '[', '?', '2', '0', '3', '2', 'l', 27, ']', '1', '1', '2', 27, '\\', 27, '[', '?', '1', '0', '4', '9', 'l',
+                         27, '[', '?', '2', '0', '0', '4', 'l', 27, '[', '?', '5', '5', '2', '2', 'l', 27, '[', '?', '2', '0', '2', '6', 'l', 27, '[', '?', '2', '0', '3', '2', 'l', 27, ']', '1', '1', '2', 27, '\\', 27, '[', '?', '1', '0', '4', '9', 'l',
                          27, '[', '0', ' ', 'q', 27, '[', '?', '2', '5', 'h' };
         if (term_ok()) { try term_at_end(leave, len(leave)); }
-        // the other screen, keys the Kitty way (27: all of them, letting go too, with their text), the mouse, focus, pastes; and what is a cell's size?
-        try send("\e[?1049h\e[>27u\e[?1003h\e[?1006h\e[?1004h\e[?2004h\e[16t\e[?2032$p\e[?2033$p");
+        // the other screen, keys the Kitty way (27: all of them, letting go too, with their text), the mouse, focus, pastes, also of pictures; and what is a cell's size?
+        try send("\e[?1049h\e[>27u\e[?1003h\e[?1006h\e[?1004h\e[?2004h\e[?5522h\e[16t\e[?2032$p\e[?2033$p");
         try color_cursor();
         for (int i = 0; i < Works::count; i++) { try Works::begin(i); }
         if (try Config::number("test.port", 0) > 0) { try Config::text("test.host", Hosts::via); Hosts::port = try Config::number("test.port", 0); }      // ./demo
@@ -133,8 +133,9 @@ module App {
 
     // ---- input ----
 
-    void input(Input e) {
+    pub void input(Input e) {
         if (e.kind == IN_GRAPHICS) { try PictureWork::answer(e.key); return; }
+        if (e.kind == IN_OSC && e.key == 5522) { try Pasted::heard_from(); return; }
         if (e.kind == IN_KEY || e.kind == IN_PASTE || (e.kind == IN_MOUSE && e.act != MOUSE_MOVE)) { touched = time_ms(); }
         if (e.kind == IN_FOCUS) { window_focused = e.key == 1; dirty = true; return; }
         if (e.kind == IN_MODE) {                        // what st can do of its own: see Glide

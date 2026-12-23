@@ -179,6 +179,15 @@ module PictureLoads {
             busy--;
             return;
         }
+        if (try Pictures::starts(url, 0, n, "local:")) {            // local:NUMBER:PATH, a file of this computer that is being sent
+            int from = 6;
+            while (from < n && try url[from] != ':') { from++; }
+            for (int i = from + 1; i < n; i++) { try path[i - from - 1] = try url[i]; }
+            n = disk_read(path, 0L, PictureFiles::whole) catch 0;
+            try kept(p, n);
+            busy--;
+            return;
+        }
         if (!(try Pictures::starts(url, 0, n, "https://"))) { try gave_up(p, true); busy--; return; }
         int slash = 8;
         while (slash < n && try url[slash] != '/' && try url[slash] != '?') { slash++; }

@@ -95,7 +95,7 @@ module Prompt {
         if (e.phase == KEY_UP) { return; }
         int changed = Editor::changes; int at = Editor::at; Mode before = mode;
         if (e.kind == IN_PASTE) {
-            if (try Uploads::pasted(Keys::paste, Keys::npaste)) { return; }
+
             try Editor::paste(Keys::paste, Keys::npaste);
         } else {
             if (e.key == Keys::BACKSPACE && Editor::at == 0 && try back_out()) { return; }

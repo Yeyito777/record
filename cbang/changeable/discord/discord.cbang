@@ -11,7 +11,7 @@ struct Ack { Channel@ channel; int due; }
 module Discord {
     pub byte notice[512]; pub int notices;      // the last thing the user should be told, and how many there were
     pub bool token_changed;                     // Discord gave us a new one, to be kept for next time
-    byte text[65536]; byte path[2048]; byte body[262144];
+    byte text[65536]; byte path[2048]; pub byte body[262144];
     Json1 small[4096]; JsonReader@ reader;
     long last_nonce;
     int typed_at; long typed_in;
@@ -192,6 +192,13 @@ module Discord {
 
     // Shows a message as being sent, and sends it. `to`: the one it answers, or null.
     pub Message@ send(Channel@ c, const byte[] words, int n, Message@ to, bool ping) {
+        Message@ m = try made(c, words, n, to, ping, "", 0);
+        try post(m);
+        return m;
+    }
+
+    // One of ours that is not Discord's yet. `more`: JSON of what else it has, starting with a comma.
+    pub Message@ made(Channel@ c, const byte[] words, int n, Message@ to, bool ping, const byte[] more, int nmore) {
         long id = try nonce();
         int at = try Bytes::put(text, 0, "{\"id\":\"");
         at = try Bytes::put_number(text, at, id);
@@ -212,12 +219,12 @@ module Discord {
             }
             at = try Bytes::put(text, at, ping ? "\"}" : "\"},\"allowed_mentions\":{\"parse\":[\"users\",\"roles\",\"everyone\"],\"replied_user\":false}");
         }
-        at = try Bytes::put(text, at, "}");
+        try Bytes::move(text, at, more, 0, nmore);
+        at = try Bytes::put(text, at + nmore, "}");
         try read_small(at);
         long before = try c.last;
         Message@ m = try Model::message_from(small, text, 1);
         try c.last = before;                    // it is not one of Discord's yet
-        try post(m);
         typed_in = 0;
         return m;
     }
@@ -225,6 +232,20 @@ module Discord {
     // Sends one that is not Discord's yet, for the first time or once more.
     pub void post(Message@ m) {
         if (try m.state == MESSAGE_SENDING) { return; }
+        int at = try payload(m);
+        try route("/channels/", try m.channel.id, "/messages");
+        Call@ a = try Api::ask(CALL_SEND, "POST", path, body, at);
+        try sending(m, a);
+    }
+
+    pub void sending(Message@ m, Call@ a) {
+        try a.about = m.channel.id; try a.more = m.id;
+        try m.state = MESSAGE_SENDING;
+        Model::changed++;
+    }
+
+    // What Discord is to be told for it, in `body`. Returns how much that is.
+    pub int payload(Message@ m) {
         int n = try Store::get(try m.raw, text, 0, len(text));
         try read_small(n);
         int at = try Bytes::put(body, 0, "{\"content\":");
@@ -240,12 +261,7 @@ module Discord {
             at = try Bytes::put(body, at, ",\"allowed_mentions\":");
             at = try copy_value(at, "allowed_mentions");
         }
-        at = try Bytes::put(body, at, "}");
-        try route("/channels/", try m.channel.id, "/messages");
-        Call@ a = try Api::ask(CALL_SEND, "POST", path, body, at);
-        try a.about = m.channel.id; try a.more = m.id;
-        try m.state = MESSAGE_SENDING;
-        Model::changed++;
+        return try Bytes::put(body, at, "}");
     }
 
     int copy_value(int at, const byte[] name) {
