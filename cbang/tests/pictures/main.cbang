@@ -1,5 +1,5 @@
 // Pictures: loading, keeping, sending and placing them. Run in a terminal it only shows what it draws, to
-// be looked at: j and k move the picture, c covers part of it, v shows a video.
+// be looked at: j and k move the picture, c covers part of it, v shows a video, o two pictures.
 struct Seen { int placed; int dropped; int data; int cut; }     // codes in the last frame that drew something
 
 module Gallery : Overlays {
@@ -47,7 +47,13 @@ module Gallery : Overlays {
     }
     pub Picture@ nothing;
     void gone_picture(const byte[] bad) { nothing = try Pictures::of(bad, 0, len(bad)); }
-    void key(Input e) { if (e.text == 'j') { down++; } if (e.text == 'k') { down--; } if (e.text == 'c') { covered = !covered; } if (e.text == 'v') { try film_show(); } }
+    void key(Input e) { if (e.text == 'j') { down++; } if (e.text == 'k') { down--; } if (e.text == 'c') { covered = !covered; } if (e.text == 'v') { try film_show(); } if (e.text == 'o') { try both_show(); } }
+    void both_show() {
+        try Viewer::begin();
+        try Viewer::add(large, words, 0, try lines[1] - 1, "screenshot.png", 0, 14, try number(1), try number(2));
+        try Viewer::add(try film[1], words, try lines[9], try lines[10] - try lines[9] - 1, "camera-roll.gif", 0, 15, try number(10), try number(11));
+        try Viewer::show(0);
+    }
     void film_show() { byte named[] = { 'c', 'l', 'i', 'p', '.', 'm', 'p', '4' }; try Open::file(words, try lines[17], try lines[18] - try lines[17] - 1, named, 0, 8, 0, try number(18), try number(19)); }
     void mouse(Input e, Hit h) { }
 }
@@ -120,7 +126,8 @@ module Test {
             try hear("\e_Gi=1879048189;OK video=h264 audio=aac max=4096x4096\e\\");
             try Look::next();
         } else if (Look::stage == 7) {
-            if (!alive(Gallery::film[2]) || try Gallery::film[2].state != PICTURE_READY || try PictureFilms::films[2].phase != FILM_OPEN) { return; }
+            if (!alive(Gallery::film[2]) || try Gallery::film[2].state != PICTURE_READY) { return; }
+            for (int i = 0; i < 3; i++) { if (try PictureFilms::films[i].phase != FILM_OPEN) { return; } }
             try Look::check(PictureLoads::failed == 1, "GIFs become pictures, though the server does not make them smaller");
             for (int i = 0; i < 3; i++) { try Look::check(try PictureFilms::films[i].npackets > 10 && try PictureFilms::films[i].lasts > 500000L, "a GIF that moves"); }
             Gallery::on = false; Gallery::films = false;
@@ -167,6 +174,7 @@ module Test {
             try Look::check(try App::chat.newest.state == MESSAGE_SENDING, "it is shown at once");
             try Look::next();
         } else if (Look::stage == 9) {
+            if (try App::chat.newest.state == MESSAGE_FAILED && try Look::first()) { fill(raw, 0); try Store::get(try App::chat.newest.why, raw, 0, 1000); print("why:", raw); }
             if (!(try newest("a-picture.png"))) { return; }
             int n = try Bytes::put(line, 0, "\"size\":"); n = try Bytes::put_number(line, n, size); try line[n] = 0;
             try Look::check(try newest(line), "all of it arrived"); try Look::check(try newest("image/png"), "as what it is");

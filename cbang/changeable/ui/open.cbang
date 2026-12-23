@@ -213,7 +213,7 @@ module Invites {
 
     void where(const byte[] more) {
         fill(line, 0);
-        int k = try Bytes::put(line, 0, "/invites/"); k = try Bytes::put(line, k, name); try Bytes::put(line, k, more);
+        int k = try Bytes::put(line, 0, "/api/v9/invites/"); k = try Bytes::put(line, k, name); try Bytes::put(line, k, more);
     }
 
     // The number called `what` in the server or channel it is for, or null

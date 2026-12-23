@@ -337,7 +337,7 @@ module Uploads {
             return;
         }
         fill(words, 0);
-        int at = try Bytes::put(words, 0, "/channels/"); at = try Bytes::put_number(words, at, try p.c.id); try Bytes::put(words, at, "/messages");
+        int at = try Bytes::put(words, 0, "/api/v9/channels/"); at = try Bytes::put_number(words, at, try p.c.id); try Bytes::put(words, at, "/messages");
         Call@ a = try Api::ask(CALL_SEND, "POST", words, "", 0);
         try a.large = true;
         try Discord::sending(p.m, a);

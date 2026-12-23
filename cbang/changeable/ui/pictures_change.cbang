@@ -77,7 +77,6 @@ module PictureChanges {
             if (alive(c.r)) {
                 if (!(try Run::over(c.r))) { continue; }
                 bool well = try c.r.status == 0;
-
                 try free c.r;
                 done++;
                 if (alive(c.p)) { finish(c.p, well) catch (e) { try PictureLoads::gave_up(c.p, true); if (e == OutOfBudget) { fail e; } } }
