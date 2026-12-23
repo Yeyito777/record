@@ -249,10 +249,10 @@ module Prompt {
         }
         if (alive(editing)) { try send_edit(n); return; }
         if (from == end && Uploads::count == 0) { return; }
-        if (Uploads::count > 0 && end - from > 2 && try out[from] == '/' && try out[from + 1] == '@') { try App::tell("Commands of a server cannot take files yet.", TONE_WARNING); return; }
         if (Uploads::count > 0 && try Typed::reacts(out, from, end)) { try App::tell("Remove attached images before sending a reaction.", TONE_WARNING); return; }
         int meant = try Slash::resolve(out, from, end, full);
         if (meant >= 0) { try Bytes::move(out, 0, full, 0, meant); from = 0; end = meant; }
+        if (Uploads::count > 0 && end > from && try out[from] == '/' && try ServerCommands::run(out, from, end)) { return; }
         if (Uploads::count == 0 && end > from && try Typed::run(out, from, end)) { return; }
         nout = try Macros::expand(out, from, end, full);
         if (!(try may_send())) { return; }

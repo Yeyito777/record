@@ -428,7 +428,7 @@ module ServerCommands : Answers(30) {
 
     // ---- running one ----
 
-    byte body[1048576]; int nbody; byte given[65536]; int ngiven;     // the options as JSON
+    byte body[1048576]; int nbody; byte given[65536]; int ngiven; int nfiles;     // the options as JSON, and how many of the waiting pictures they take
     byte note[512];
     long running; byte source[65536]; int nsource; Channel@ source_channel;
 
@@ -457,7 +457,7 @@ module ServerCommands : Answers(30) {
         if (n == 1) { try warn("Choose a command for this app with Tab."); return true; }
         if (c < 0) { if (words[1] != '@') { return false; } try warn("Unknown command for this app. Use Tab to choose one."); return true; }
         if (!(try follow(c, n)) || try branches(leaf)) { try warn("Invalid server command. Use Tab to complete its command and subcommand."); return true; }
-        ngiven = 0;
+        ngiven = 0; nfiles = 0;
         for (int i = 2; i < n; i++) {
             if (!(try is_option(i))) { continue; }
             int o = try option_at(i); int from = try value_at(i);
@@ -470,7 +470,13 @@ module ServerCommands : Answers(30) {
                 return true;
             }
             for (int j = 2; j < i; j++) { if (try is_option(j) && try option_at(j) == o) { try warn_option("Option ", o, " was provided more than once."); return true; } }
-            if (try kind_of(o) == 11) { try warn_option("", o, " needs an attached image."); return true; }
+            if (try kind_of(o) == 11) {
+                if (nfiles >= Uploads::count) { try warn_option("", o, " needs an attached image."); return true; }
+                if (!(try takes(o, nfiles))) { try warn_option("The attached image is not an accepted file type for ", o, "."); return true; }
+                try give_start(o); ngiven = try Bytes::put_number(given, ngiven, nfiles); try give("}");
+                nfiles++;
+                continue;
+            }
             if (from == 0) { try warn_option("", o, " needs a value."); return true; }
             if (!(try give_value(o, i, from, true))) { return true; }
         }
@@ -479,13 +485,38 @@ module ServerCommands : Answers(30) {
             for (int i = 2; i < n && !there; i++) { there = try is_option(i) && try option_at(i) == o; }
             if (!there) { try warn_option("Missing required option ", o, "."); return true; }
         }
+        if (Uploads::count > nfiles) { try warn("This server command has no option for one or more attached images."); return true; }
         if (Live::session[0] == 0 || Live::state != LIVE_ON) { try warn("Discord is still connecting; try the server command again in a moment."); return true; }
         nsource = b - a < len(source) ? b - a : 0;
         try Bytes::move(source, 0, text, a, nsource);
         source_channel = here;
-        running = try send(2, c, try Discord::nonce());
+        try write(2, c, try Discord::nonce());
+        if (nfiles > 0) { try Uploads::post("/api/v9/interactions", body, nbody); } else { running = try send(); }
         try Prompt::clear();
         return true;
+    }
+
+    // Whether the file may be one for this option: file_types has words like "image", and endings like ".txt".
+    bool takes(int o, int file) {
+        int kinds = try at(o, "file_types");
+        if (try Json::first(list, kinds) == 0) { return true; }
+        Upload u = try Uploads::list[file];
+        int size = try Bytes::length(u.name);
+        for (int v = try Json::first(list, kinds); v != 0; v = try Json::next(list, v)) {
+            int m = try Json::text(list, src, v, other, 0, 64);
+            for (int i = 0; i < m; i++) { try other[i] = (byte)(try Bytes::lower(try other[i])); }
+            if (try Bytes::is(other, 0, m, "image") || try Bytes::is(other, 0, m, "video") || try Bytes::is(other, 0, m, "audio")) { if (try u.kind[m] == '/' && try Bytes::same(u.kind, 0, other, 0, m)) { return true; } continue; }
+            bool same = m > 0 && other[0] == '.' && m <= size;
+            for (int i = 0; i < m && same; i++) { same = try Bytes::lower(try u.name[size - m + i]) == try other[i]; }
+            if (same) { return true; }
+        }
+        return false;
+    }
+
+    void give_start(int o) {
+        try give(ngiven > 0 ? ",{\"type\":" : "{\"type\":"); ngiven = try Bytes::put_number(given, ngiven, try kind_of(o));
+        try give(",\"name\":"); int size = try Json::text(list, src, try name_of(o), other, 0, 200); ngiven = try Json::put(given, ngiven, other, 0, size);
+        try give(",\"value\":");
     }
 
     // Adds the value of word i as the option o; false if it is none, and `aloud` says why.
@@ -503,11 +534,8 @@ module ServerCommands : Answers(30) {
         for (int j = k; j < a + m; j++) { int c = try words[j]; if (c < '0' || c > '9' || j - k > 18) { digits = false; } else { id = id * 10 + c - '0'; } }
         digits = digits && k < a + m;
         if (minus) { id = -id; }
-        if (ngiven > 0) { try give(","); }
         int before = ngiven;
-        try give("{\"type\":"); ngiven = try Bytes::put_number(given, ngiven, kind);
-        try give(",\"name\":"); int size = try Json::text(list, src, try name_of(o), other, 0, 200); ngiven = try Json::put(given, ngiven, other, 0, size);
-        try give(",\"value\":");
+        try give_start(o);
         if (kind == 3) {
             int long = 0;
             for (int j = a; j < a + m; j++) { if ((try words[j] & 0xc0) != 0x80) { long++; } }
@@ -551,7 +579,7 @@ module ServerCommands : Answers(30) {
         return least ? x < y : x > y;
     }
     bool no(int o, const byte[] why, const byte[] limit, const byte[] after, int before, bool aloud) {
-        ngiven = before > 0 ? before - 1 : 0;                   // with the comma
+        ngiven = before;
         if (!aloud) { return false; }
         byte all[200];
         int m = try Bytes::put(all, 0, why);
@@ -560,8 +588,8 @@ module ServerCommands : Answers(30) {
         return false;
     }
 
-    // What the desktop client sends: kind 2 runs it, 4 asks for what an option can be. Returns the Call's number.
-    long send(int kind, int c, long nonce) {
+    // What the desktop client sends: kind 2 runs it, 4 asks for what an option can be.
+    void write(int kind, int c, long nonce) {
         int v = try commands[c].value;
         nbody = 0;
         try add("{\"type\":"); nbody = try Bytes::put_number(body, nbody, kind);
@@ -579,7 +607,12 @@ module ServerCommands : Answers(30) {
             try add(","); nbody = try Json::put(body, nbody, src, try list[each].key_at, try list[each].key_n); try add(":");
             try copy_value(each);
         }
-        try add("},\"attachments\":[]");
+        try add("},\"attachments\":[");
+        for (int i = 0; i < nfiles; i++) {
+            try add(i > 0 ? ",{" : "{"); try add("\"id\":\""); nbody = try Bytes::put_number(body, nbody, i); try add("\",\"filename\":");
+            nbody = try Json::put(body, nbody, Uploads::list[i].name, 0, try Bytes::length(Uploads::list[i].name)); try add("}");
+        }
+        try add("]");
         try add_value(",\"id\":", try at(v, "id")); try add_value(",\"name\":", try name_of(v));
         try add(",\"options\":[");
         for (int i = 0; i < npath; i++) {
@@ -593,8 +626,8 @@ module ServerCommands : Answers(30) {
         try add_id(",\"guild_id\":", try here.guild.id);
         try add_id("},\"nonce\":", nonce);
         try add(",\"analytics_location\":\"slash_ui\"}");
-        return try (try Api::ask(CALL_ASKED, "POST", "/api/v9/interactions", body, nbody)).number;
     }
+    long send() { return try (try Api::ask(CALL_ASKED, "POST", "/api/v9/interactions", body, nbody)).number; }
     void add_value(const byte[] name, int v) { if (v == 0) { return; } try add(name); try copy_value(v); }
     bool passed_on(int v) {
         return try Json::key_is(list, src, v, "dm_permission") || try Json::key_is(list, src, v, "nsfw") || try Json::key_is(list, src, v, "name_localized") || try Json::key_is(list, src, v, "name_localizations")
@@ -631,19 +664,18 @@ module ServerCommands : Answers(30) {
         try split(Editor::words, first, Editor::n);
         int which = try app_of(); int c = which < 0 ? -1 : try command_of(which);
         if (c < 0 || !(try follow(c, n))) { return; }
-        ngiven = 0;
+        ngiven = 0; nfiles = 0;
         for (int i = 2; i < n; i++) {
             int from = try value_at(i); int o = from > 0 ? try option_at(i) : 0;
             if (o == 0 || try kind_of(o) == 11) { continue; }
             if (i < n - 1) { try give_value(o, i, from, false); continue; }
-            if (ngiven > 0) { try give(","); }                  // the one that is being typed goes as it is
-            try give("{\"type\":"); ngiven = try Bytes::put_number(given, ngiven, try kind_of(o));
-            try give(",\"name\":"); int size = try Json::text(list, src, try name_of(o), other, 0, 200); ngiven = try Json::put(given, ngiven, other, 0, size);
-            try give(",\"value\":"); ngiven = try Json::put(given, ngiven, words, try starts[i] + from, try ends[i] - try starts[i] - from);
+            try give_start(o);                                  // the one that is being typed goes as it is
+            ngiven = try Json::put(given, ngiven, words, try starts[i] + from, try ends[i] - try starts[i] - from);
             try give(",\"focused\":true}");
         }
         asked_nonce = try Discord::nonce(); asked_n = Editor::n; asked_text = try sum();
-        try send(4, c, asked_nonce);
+        try write(4, c, asked_nonce);
+        try send();
     }
     pub void offered(const Json1[] its, const byte[] text, int d) {
         if (try Json::id(its, text, try Json::get(its, text, d, "nonce")) != asked_nonce) { return; }
@@ -656,15 +688,23 @@ module ServerCommands : Answers(30) {
         if (got_n == Editor::n && got_text == try sum()) { try Complete::look(); try App::redraw(); }
     }
 
+    // How the one that was run went; Uploads says so of one with files.
+    pub void posted(bool good, const byte[] why) {
+        if (good) { return; }
+        if (App::chat == source_channel && Editor::n == 0 && nsource > 0) { try Editor::complete(0, 0, source, 0, nsource); }
+        fill(note, 0);
+        try Bytes::put(note, try Bytes::put(note, 0, "Server command failed: "), why);
+        try warn(note);
+    }
+
     bool answered(long number, int status, const Json1[] its, const byte[] text) {
         bool good = status >= 200 && status < 300;
         if (number == running && running != 0) {
             running = 0;
             if (good) { return true; }
-            if (App::chat == source_channel && Editor::n == 0 && nsource > 0) { try Editor::complete(0, 0, source, 0, nsource); }
-            fill(note, 0);
-            try Discord::reason(note, try Bytes::put(note, 0, "Server command failed: "), status, its, text);
-            try warn(note);
+            byte why[400];
+            try Discord::reason(why, 0, status, its, text);
+            try posted(false, why);
             return true;
         }
         for (int i = 0; i < len(lists); i++) {
