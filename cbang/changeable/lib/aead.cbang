@@ -1,0 +1,176 @@
+// ChaCha20-Poly1305 (RFC 8439): keeps bytes secret and shows whether anyone
+// changed them. Its time does not depend on the key or the data, which AES
+// written with tables could not promise.
+//
+//     Aead::seal(key, nonce, extra, nextra, buf, from, n)   encrypts buf[from..from + n) where
+//                                                           it is and writes 16 more bytes, the tag
+//     Aead::open(key, nonce, extra, nextra, buf, from, n)   n counts the tag; the text is n - 16 bytes.
+//                                                           BadTag, and nothing decrypted, if it was changed
+//
+// key is 8 ints and nonce 3 ints, low byte first (get_int reads them).
+
+error BadTag;
+
+// A Poly1305 sum under way: numbers of five 26-bit digits.
+struct PolySum { long r[5]; long h[5]; }
+
+module Aead {
+    const long LIMB = 0x3ffffffL;
+    const long WORD = 0xffffffffL;
+
+    pub void block(const int[] s, int[] out) {
+        int x0 = try s[0]; int x1 = try s[1]; int x2 = try s[2]; int x3 = try s[3];
+        int x4 = try s[4]; int x5 = try s[5]; int x6 = try s[6]; int x7 = try s[7];
+        int x8 = try s[8]; int x9 = try s[9]; int x10 = try s[10]; int x11 = try s[11];
+        int x12 = try s[12]; int x13 = try s[13]; int x14 = try s[14]; int x15 = try s[15];
+        for (int i = 0; i < 10; i++) {
+            x0 += x4; x12 ^= x0; x12 = (x12 << 16) | ((x12 >> 16) & 65535); x8 += x12; x4 ^= x8; x4 = (x4 << 12) | ((x4 >> 20) & 4095);
+            x0 += x4; x12 ^= x0; x12 = (x12 << 8) | ((x12 >> 24) & 255); x8 += x12; x4 ^= x8; x4 = (x4 << 7) | ((x4 >> 25) & 127);
+            x1 += x5; x13 ^= x1; x13 = (x13 << 16) | ((x13 >> 16) & 65535); x9 += x13; x5 ^= x9; x5 = (x5 << 12) | ((x5 >> 20) & 4095);
+            x1 += x5; x13 ^= x1; x13 = (x13 << 8) | ((x13 >> 24) & 255); x9 += x13; x5 ^= x9; x5 = (x5 << 7) | ((x5 >> 25) & 127);
+            x2 += x6; x14 ^= x2; x14 = (x14 << 16) | ((x14 >> 16) & 65535); x10 += x14; x6 ^= x10; x6 = (x6 << 12) | ((x6 >> 20) & 4095);
+            x2 += x6; x14 ^= x2; x14 = (x14 << 8) | ((x14 >> 24) & 255); x10 += x14; x6 ^= x10; x6 = (x6 << 7) | ((x6 >> 25) & 127);
+            x3 += x7; x15 ^= x3; x15 = (x15 << 16) | ((x15 >> 16) & 65535); x11 += x15; x7 ^= x11; x7 = (x7 << 12) | ((x7 >> 20) & 4095);
+            x3 += x7; x15 ^= x3; x15 = (x15 << 8) | ((x15 >> 24) & 255); x11 += x15; x7 ^= x11; x7 = (x7 << 7) | ((x7 >> 25) & 127);
+            x0 += x5; x15 ^= x0; x15 = (x15 << 16) | ((x15 >> 16) & 65535); x10 += x15; x5 ^= x10; x5 = (x5 << 12) | ((x5 >> 20) & 4095);
+            x0 += x5; x15 ^= x0; x15 = (x15 << 8) | ((x15 >> 24) & 255); x10 += x15; x5 ^= x10; x5 = (x5 << 7) | ((x5 >> 25) & 127);
+            x1 += x6; x12 ^= x1; x12 = (x12 << 16) | ((x12 >> 16) & 65535); x11 += x12; x6 ^= x11; x6 = (x6 << 12) | ((x6 >> 20) & 4095);
+            x1 += x6; x12 ^= x1; x12 = (x12 << 8) | ((x12 >> 24) & 255); x11 += x12; x6 ^= x11; x6 = (x6 << 7) | ((x6 >> 25) & 127);
+            x2 += x7; x13 ^= x2; x13 = (x13 << 16) | ((x13 >> 16) & 65535); x8 += x13; x7 ^= x8; x7 = (x7 << 12) | ((x7 >> 20) & 4095);
+            x2 += x7; x13 ^= x2; x13 = (x13 << 8) | ((x13 >> 24) & 255); x8 += x13; x7 ^= x8; x7 = (x7 << 7) | ((x7 >> 25) & 127);
+            x3 += x4; x14 ^= x3; x14 = (x14 << 16) | ((x14 >> 16) & 65535); x9 += x14; x4 ^= x9; x4 = (x4 << 12) | ((x4 >> 20) & 4095);
+            x3 += x4; x14 ^= x3; x14 = (x14 << 8) | ((x14 >> 24) & 255); x9 += x14; x4 ^= x9; x4 = (x4 << 7) | ((x4 >> 25) & 127);
+        }
+        try out[0] = x0 + s[0]; try out[1] = x1 + s[1]; try out[2] = x2 + s[2]; try out[3] = x3 + s[3];
+        try out[4] = x4 + s[4]; try out[5] = x5 + s[5]; try out[6] = x6 + s[6]; try out[7] = x7 + s[7];
+        try out[8] = x8 + s[8]; try out[9] = x9 + s[9]; try out[10] = x10 + s[10]; try out[11] = x11 + s[11];
+        try out[12] = x12 + s[12]; try out[13] = x13 + s[13]; try out[14] = x14 + s[14]; try out[15] = x15 + s[15];
+    }
+
+    void state(const int[] key, const int[] nonce, int counter, int[] s) {
+        try s[0] = 0x61707865; try s[1] = 0x3320646e; try s[2] = 0x79622d32; try s[3] = 0x6b206574;
+        for (int i = 0; i < 8; i++) { try s[4 + i] = try key[i]; }
+        try s[12] = counter;
+        for (int i = 0; i < 3; i++) { try s[13 + i] = try nonce[i]; }
+    }
+
+    // Encrypting and decrypting are the same thing.
+    pub void stream(const int[] key, const int[] nonce, int counter, byte[] buf, int from, int n) {
+        int s[16];
+        int k[16];
+        try state(key, nonce, counter, s);
+        int at = 0;
+        while (at < n) {
+            try block(s, k);
+            s[12] += 1;
+            if (n - at >= 64) {
+                for (int i = 0; i < 16; i++) {
+                    int p = from + at + i * 4;
+                    try put_int(buf, p, try get_int(buf, p) ^ try k[i]);
+                }
+                at += 64;
+            } else {
+                for (int i = 0; i < n - at; i++) {
+                    try buf[from + at + i] = (byte)(buf[from + at + i] ^ (k[i >> 2] >> ((i & 3) * 8)));
+                }
+                at = n;
+            }
+        }
+    }
+
+    // One run of data, padded with zeros to a multiple of 16 bytes.
+    PolySum sum(PolySum p, const byte[] src, int from, int n) {
+        long r0 = p.r[0]; long r1 = p.r[1]; long r2 = p.r[2]; long r3 = p.r[3]; long r4 = p.r[4];
+        long s1 = r1 * 5; long s2 = r2 * 5; long s3 = r3 * 5; long s4 = r4 * 5;
+        long h0 = p.h[0]; long h1 = p.h[1]; long h2 = p.h[2]; long h3 = p.h[3]; long h4 = p.h[4];
+        for (int at = 0; at < n; at += 16) {
+            long a; long b; long c; long d;
+            if (n - at >= 16) {
+                int q = from + at;
+                a = (long)(try get_int(src, q)) & 0xffffffffL;
+                b = (long)(try get_int(src, q + 4)) & 0xffffffffL;
+                c = (long)(try get_int(src, q + 8)) & 0xffffffffL;
+                d = (long)(try get_int(src, q + 12)) & 0xffffffffL;
+            } else {
+                byte last[16];
+                for (int i = 0; i < n - at; i++) { try last[i] = src[from + at + i]; }
+                a = (long)(try get_int(last, 0)) & 0xffffffffL;
+                b = (long)(try get_int(last, 4)) & 0xffffffffL;
+                c = (long)(try get_int(last, 8)) & 0xffffffffL;
+                d = (long)(try get_int(last, 12)) & 0xffffffffL;
+            }
+            h0 += a & LIMB;
+            h1 += ((a >> 26) | (b << 6)) & LIMB;
+            h2 += ((b >> 20) | (c << 12)) & LIMB;
+            h3 += ((c >> 14) | (d << 18)) & LIMB;
+            h4 += (d >> 8) | (1L << 24);
+            long d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+            long d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+            long d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+            long d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+            long d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+            d1 += d0 >> 26; h0 = d0 & LIMB;
+            d2 += d1 >> 26; h1 = d1 & LIMB;
+            d3 += d2 >> 26; h2 = d2 & LIMB;
+            d4 += d3 >> 26; h3 = d3 & LIMB;
+            h0 += (d4 >> 26) * 5; h4 = d4 & LIMB;
+            h1 += h0 >> 26; h0 = h0 & LIMB;
+        }
+        p.h[0] = h0; p.h[1] = h1; p.h[2] = h2; p.h[3] = h3; p.h[4] = h4;
+        return p;
+    }
+
+    void tag(const int[] key, const int[] nonce, const byte[] extra, int nextra, const byte[] buf, int from, int n, int[] out) {
+        int s[16];
+        int k[16];
+        try state(key, nonce, 0, s);
+        try block(s, k);
+        long a = (long)k[0] & WORD; long b = (long)k[1] & WORD; long c = (long)k[2] & WORD; long d = (long)k[3] & WORD;
+        PolySum p;
+        p.r[0] = a & 0x3ffffffL;
+        p.r[1] = ((a >> 26) | (b << 6)) & 0x3ffff03L;
+        p.r[2] = ((b >> 20) | (c << 12)) & 0x3ffc0ffL;
+        p.r[3] = ((c >> 14) | (d << 18)) & 0x3f03fffL;
+        p.r[4] = (d >> 8) & 0x00fffffL;
+        p = try sum(p, extra, 0, nextra);
+        p = try sum(p, buf, from, n);
+        byte sizes[16];
+        try put_int(sizes, 0, nextra);
+        try put_int(sizes, 8, n);
+        p = try sum(p, sizes, 0, 16);
+        long h0 = p.h[0]; long h1 = p.h[1]; long h2 = p.h[2]; long h3 = p.h[3]; long h4 = p.h[4];
+        h2 += h1 >> 26; h1 = h1 & LIMB; h3 += h2 >> 26; h2 = h2 & LIMB; h4 += h3 >> 26; h3 = h3 & LIMB;
+        h0 += (h4 >> 26) * 5; h4 = h4 & LIMB; h1 += h0 >> 26; h0 = h0 & LIMB;
+        // h - (2^130 - 5), taken instead of h if it is not negative, without a branch on it
+        long g0 = h0 + 5; long g1 = h1 + (g0 >> 26); long g2 = h2 + (g1 >> 26); long g3 = h3 + (g2 >> 26);
+        long g4 = h4 + (g3 >> 26) - (1L << 26);
+        long keep = g4 >> 63;               // all ones if h was already the smaller
+        h0 = (h0 & keep) | (g0 & LIMB & ~keep); h1 = (h1 & keep) | (g1 & LIMB & ~keep); h2 = (h2 & keep) | (g2 & LIMB & ~keep);
+        h3 = (h3 & keep) | (g3 & LIMB & ~keep); h4 = (h4 & keep) | (g4 & LIMB & ~keep);
+        long f = ((h0 | (h1 << 26)) & WORD) + ((long)k[4] & WORD);
+        try out[0] = (int)f;
+        f = (((h1 >> 6) | (h2 << 20)) & WORD) + ((long)k[5] & WORD) + (f >> 32);
+        try out[1] = (int)f;
+        f = (((h2 >> 12) | (h3 << 14)) & WORD) + ((long)k[6] & WORD) + (f >> 32);
+        try out[2] = (int)f;
+        f = (((h3 >> 18) | (h4 << 8)) & WORD) + ((long)k[7] & WORD) + (f >> 32);
+        try out[3] = (int)f;
+    }
+
+    pub void seal(const int[] key, const int[] nonce, const byte[] extra, int nextra, byte[] buf, int from, int n) {
+        int t[4];
+        try stream(key, nonce, 1, buf, from, n);
+        try tag(key, nonce, extra, nextra, buf, from, n, t);
+        for (int i = 0; i < 4; i++) { try put_int(buf, from + n + i * 4, try t[i]); }
+    }
+
+    pub void open(const int[] key, const int[] nonce, const byte[] extra, int nextra, byte[] buf, int from, int n) {
+        int t[4];
+        if (n < 16) { fail BadTag; }
+        try tag(key, nonce, extra, nextra, buf, from, n - 16, t);
+        int wrong = 0;                      // looks at all of it whatever it finds
+        for (int i = 0; i < 4; i++) { wrong |= try get_int(buf, from + n - 16 + i * 4) ^ try t[i]; }
+        if (wrong != 0) { fail BadTag; }
+        try stream(key, nonce, 1, buf, from, n - 16);
+    }
+}

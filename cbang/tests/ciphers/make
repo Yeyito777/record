@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+# Random inputs with the answers of Python's hashlib and cryptography. Usage: make DIR
+# Each case: kind, then byte strings as a 4-byte length (low byte first) and the bytes.
+import hashlib, hmac, random, struct, sys
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
+from cryptography.hazmat.primitives import hashes
+r = random.Random(3)
+out = bytearray()
+def case(kind, *parts):
+    out.append(kind)
+    for p in parts: out.extend(struct.pack("<i", len(p)) + p)
+sizes = list(range(0, 260)) + [1000, 4096, 16384, 50000]
+for i, h in enumerate((hashlib.sha256, hashlib.sha384, hashlib.sha512, hashlib.sha1)):
+    for n in sizes:
+        m = r.randbytes(n); case(1 + i, m, h(m).digest())
+for n in sizes:
+    k = r.randbytes(r.choice([0, 1, 32, 63, 64, 65, 200])); m = r.randbytes(n)
+    case(5, k, m, hmac.new(k, m, "sha256").digest())
+for n in sizes:
+    k = r.randbytes(32); nonce = r.randbytes(12); m = r.randbytes(n); extra = r.randbytes(r.choice([0, 5, 13, 16, 40]))
+    if n == 100: m = b"\xff" * n
+    case(6, k, nonce, extra, m, ChaCha20Poly1305(k).encrypt(nonce, m, extra))
+for n in range(1, 33):
+    k = r.randbytes(32); info = r.randbytes(r.randint(0, 100))
+    case(7, k, info, HKDFExpand(hashes.SHA256(), n, info).derive(k))
+out.append(0)
+open(sys.argv[1] + "/cases.bin", "wb").write(out)

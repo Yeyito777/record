@@ -1,0 +1,249 @@
+// Hashes: SHA-1, SHA-256, SHA-384 and SHA-512, and HMAC and HKDF over SHA-256.
+//
+//     Hash h = try Sha::start(SHA256);
+//     h = try Sha::add(h, data, from, n);       // as often as there is data
+//     int size = try Sha::finish(h, digest, at); // writes 20, 32, 48 or 64 bytes
+//
+// A Hash is a value: `finish` leaves it as it was, so a running hash can be
+// asked for its digest so far and still go on. TLS needs exactly that.
+// SHA-1 is only here because the WebSocket handshake asks for it.
+
+enum HashKind { SHA256, SHA384, SHA512, SHA1 }
+
+struct Hash {
+    HashKind kind;
+    long h[8];              // for the 32-bit hashes, the low half of each
+    byte block[128];
+    int used;               // bytes waiting in block
+    long total;
+}
+
+module Sha {
+    const long LOW = 0xffffffffL;
+
+    pub int size(HashKind kind) { return kind == SHA256 ? 32 : kind == SHA384 ? 48 : kind == SHA512 ? 64 : 20; }
+
+    pub Hash start(HashKind kind) {
+        Hash s;
+        s.kind = kind;
+        if (kind == SHA256) {
+            long a[] = {
+            0x6a09e667L, 0xbb67ae85L, 0x3c6ef372L, 0xa54ff53aL,
+            0x510e527fL, 0x9b05688cL, 0x1f83d9abL, 0x5be0cd19L };
+            copy(s.h, a);
+        } else if (kind == SHA384) {
+            long a[] = {
+            0xcbbb9d5dc1059ed8L, 0x629a292a367cd507L, 0x9159015a3070dd17L, 0x152fecd8f70e5939L,
+            0x67332667ffc00b31L, 0x8eb44a8768581511L, 0xdb0c2e0d64f98fa7L, 0x47b5481dbefa4fa4L };
+            copy(s.h, a);
+        } else if (kind == SHA512) {
+            long a[] = {
+            0x6a09e667f3bcc908L, 0xbb67ae8584caa73bL, 0x3c6ef372fe94f82bL, 0xa54ff53a5f1d36f1L,
+            0x510e527fade682d1L, 0x9b05688c2b3e6c1fL, 0x1f83d9abfb41bd6bL, 0x5be0cd19137e2179L };
+            copy(s.h, a);
+        } else {
+            long a[] = { 0x67452301L, 0xefcdab89L, 0x98badcfeL, 0x10325476L, 0xc3d2e1f0L };
+            copy(s.h, a);
+        }
+        return s;
+    }
+
+    // Rotating a 32-bit x right is a plain shift once x stands beside itself: (x << 32 | x) >> n.
+    void block256(long[] h, const long[] k, const byte[] src, int from) {
+        long w[64];
+        for (int i = 0; i < 16; i++) {
+            int p = from + i * 4;
+            try w[i] = ((long)(try src[p]) << 24) | ((try src[p + 1]) << 16) | ((try src[p + 2]) << 8) | try src[p + 3];
+        }
+        for (int i = 16; i < 64; i++) {
+            long x = try w[i - 15]; long xx = x | (x << 32);
+            long y = try w[i - 2]; long yy = y | (y << 32);
+            long s0 = ((xx >> 7) ^ (xx >> 18)) & LOW ^ (x >> 3);
+            long s1 = ((yy >> 17) ^ (yy >> 19)) & LOW ^ (y >> 10);
+            try w[i] = (try w[i - 16] + s0 + try w[i - 7] + s1) & LOW;
+        }
+        long a = try h[0]; long b = try h[1]; long c = try h[2]; long d = try h[3];
+        long e = try h[4]; long f = try h[5]; long g = try h[6]; long hh = try h[7];
+        for (int i = 0; i < 64; i++) {
+            long ee = e | (e << 32); long aa = a | (a << 32);
+            long t1 = hh + (((ee >> 6) ^ (ee >> 11) ^ (ee >> 25)) & LOW) + ((e & f) ^ (~e & LOW & g)) + try k[i] + try w[i];
+            long t2 = (((aa >> 2) ^ (aa >> 13) ^ (aa >> 22)) & LOW) + ((a & b) ^ (a & c) ^ (b & c));
+            hh = g; g = f; f = e; e = (d + t1) & LOW;
+            d = c; c = b; b = a; a = (t1 + t2) & LOW;
+        }
+        try h[0] = (h[0] + a) & LOW; try h[1] = (h[1] + b) & LOW; try h[2] = (h[2] + c) & LOW; try h[3] = (h[3] + d) & LOW;
+        try h[4] = (h[4] + e) & LOW; try h[5] = (h[5] + f) & LOW; try h[6] = (h[6] + g) & LOW; try h[7] = (h[7] + hh) & LOW;
+    }
+
+    void block1(long[] h, const byte[] src, int from) {
+        long w[80];
+        for (int i = 0; i < 16; i++) {
+            int p = from + i * 4;
+            try w[i] = ((long)(try src[p]) << 24) | ((try src[p + 1]) << 16) | ((try src[p + 2]) << 8) | try src[p + 3];
+        }
+        for (int i = 16; i < 80; i++) {
+            long x = try w[i - 3] ^ try w[i - 8] ^ try w[i - 14] ^ try w[i - 16];
+            try w[i] = ((x << 1) | (x >> 31)) & LOW;
+        }
+        long a = try h[0]; long b = try h[1]; long c = try h[2]; long d = try h[3]; long e = try h[4];
+        for (int i = 0; i < 80; i++) {
+            long f = i < 20 ? (b & c) | (~b & LOW & d) : i < 40 || i >= 60 ? b ^ c ^ d : (b & c) | (b & d) | (c & d);
+            long k = i < 20 ? 0x5a827999L : i < 40 ? 0x6ed9eba1L : i < 60 ? 0x8f1bbcdcL : 0xca62c1d6L;
+            long t = ((((a << 5) | (a >> 27)) & LOW) + f + e + k + try w[i]) & LOW;
+            e = d; d = c; c = ((b << 30) | (b >> 2)) & LOW; b = a; a = t;
+        }
+        try h[0] = (h[0] + a) & LOW; try h[1] = (h[1] + b) & LOW; try h[2] = (h[2] + c) & LOW;
+        try h[3] = (h[3] + d) & LOW; try h[4] = (h[4] + e) & LOW;
+    }
+
+    long ror(long x, int n) { return ((x >> n) & (0x7fffffffffffffffL >> (n - 1))) | (x << (64 - n)); }
+
+    void block512(long[] h, const long[] k, const byte[] src, int from) {
+        long w[80];
+        for (int i = 0; i < 16; i++) {
+            long x = 0;
+            for (int j = 0; j < 8; j++) { x = (x << 8) | try src[from + i * 8 + j]; }
+            try w[i] = x;
+        }
+        for (int i = 16; i < 80; i++) {
+            long x = try w[i - 15]; long y = try w[i - 2];
+            long s0 = try ror(x, 1) ^ try ror(x, 8) ^ ((x >> 7) & 0x1ffffffffffffffL);
+            long s1 = try ror(y, 19) ^ try ror(y, 61) ^ ((y >> 6) & 0x3ffffffffffffffL);
+            try w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        long a = try h[0]; long b = try h[1]; long c = try h[2]; long d = try h[3];
+        long e = try h[4]; long f = try h[5]; long g = try h[6]; long hh = try h[7];
+        for (int i = 0; i < 80; i++) {
+            long t1 = hh + (try ror(e, 14) ^ try ror(e, 18) ^ try ror(e, 41)) + ((e & f) ^ (~e & g)) + try k[i] + try w[i];
+            long t2 = (try ror(a, 28) ^ try ror(a, 34) ^ try ror(a, 39)) + ((a & b) ^ (a & c) ^ (b & c));
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        try h[0] += a; try h[1] += b; try h[2] += c; try h[3] += d;
+        try h[4] += e; try h[5] += f; try h[6] += g; try h[7] += hh;
+    }
+
+    // Every whole block of src[from..from + n); returns how many bytes that was.
+    int blocks(HashKind kind, long[] h, const byte[] src, int from, int n) {
+        int did = 0;
+        if (kind == SHA256) {
+            long k[] = {
+            0x428a2f98L, 0x71374491L, 0xb5c0fbcfL, 0xe9b5dba5L, 0x3956c25bL, 0x59f111f1L, 0x923f82a4L, 0xab1c5ed5L,
+            0xd807aa98L, 0x12835b01L, 0x243185beL, 0x550c7dc3L, 0x72be5d74L, 0x80deb1feL, 0x9bdc06a7L, 0xc19bf174L,
+            0xe49b69c1L, 0xefbe4786L, 0x0fc19dc6L, 0x240ca1ccL, 0x2de92c6fL, 0x4a7484aaL, 0x5cb0a9dcL, 0x76f988daL,
+            0x983e5152L, 0xa831c66dL, 0xb00327c8L, 0xbf597fc7L, 0xc6e00bf3L, 0xd5a79147L, 0x06ca6351L, 0x14292967L,
+            0x27b70a85L, 0x2e1b2138L, 0x4d2c6dfcL, 0x53380d13L, 0x650a7354L, 0x766a0abbL, 0x81c2c92eL, 0x92722c85L,
+            0xa2bfe8a1L, 0xa81a664bL, 0xc24b8b70L, 0xc76c51a3L, 0xd192e819L, 0xd6990624L, 0xf40e3585L, 0x106aa070L,
+            0x19a4c116L, 0x1e376c08L, 0x2748774cL, 0x34b0bcb5L, 0x391c0cb3L, 0x4ed8aa4aL, 0x5b9cca4fL, 0x682e6ff3L,
+            0x748f82eeL, 0x78a5636fL, 0x84c87814L, 0x8cc70208L, 0x90befffaL, 0xa4506cebL, 0xbef9a3f7L, 0xc67178f2L };
+            while (n - did >= 64) { try block256(h, k, src, from + did); did += 64; }
+        } else if (kind == SHA1) {
+            while (n - did >= 64) { try block1(h, src, from + did); did += 64; }
+        } else {
+            long k[] = {
+            0x428a2f98d728ae22L, 0x7137449123ef65cdL, 0xb5c0fbcfec4d3b2fL, 0xe9b5dba58189dbbcL,
+            0x3956c25bf348b538L, 0x59f111f1b605d019L, 0x923f82a4af194f9bL, 0xab1c5ed5da6d8118L,
+            0xd807aa98a3030242L, 0x12835b0145706fbeL, 0x243185be4ee4b28cL, 0x550c7dc3d5ffb4e2L,
+            0x72be5d74f27b896fL, 0x80deb1fe3b1696b1L, 0x9bdc06a725c71235L, 0xc19bf174cf692694L,
+            0xe49b69c19ef14ad2L, 0xefbe4786384f25e3L, 0x0fc19dc68b8cd5b5L, 0x240ca1cc77ac9c65L,
+            0x2de92c6f592b0275L, 0x4a7484aa6ea6e483L, 0x5cb0a9dcbd41fbd4L, 0x76f988da831153b5L,
+            0x983e5152ee66dfabL, 0xa831c66d2db43210L, 0xb00327c898fb213fL, 0xbf597fc7beef0ee4L,
+            0xc6e00bf33da88fc2L, 0xd5a79147930aa725L, 0x06ca6351e003826fL, 0x142929670a0e6e70L,
+            0x27b70a8546d22ffcL, 0x2e1b21385c26c926L, 0x4d2c6dfc5ac42aedL, 0x53380d139d95b3dfL,
+            0x650a73548baf63deL, 0x766a0abb3c77b2a8L, 0x81c2c92e47edaee6L, 0x92722c851482353bL,
+            0xa2bfe8a14cf10364L, 0xa81a664bbc423001L, 0xc24b8b70d0f89791L, 0xc76c51a30654be30L,
+            0xd192e819d6ef5218L, 0xd69906245565a910L, 0xf40e35855771202aL, 0x106aa07032bbd1b8L,
+            0x19a4c116b8d2d0c8L, 0x1e376c085141ab53L, 0x2748774cdf8eeb99L, 0x34b0bcb5e19b48a8L,
+            0x391c0cb3c5c95a63L, 0x4ed8aa4ae3418acbL, 0x5b9cca4f7763e373L, 0x682e6ff3d6b2b8a3L,
+            0x748f82ee5defb2fcL, 0x78a5636f43172f60L, 0x84c87814a1f0ab72L, 0x8cc702081a6439ecL,
+            0x90befffa23631e28L, 0xa4506cebde82bde9L, 0xbef9a3f7b2c67915L, 0xc67178f2e372532bL,
+            0xca273eceea26619cL, 0xd186b8c721c0c207L, 0xeada7dd6cde0eb1eL, 0xf57d4f7fee6ed178L,
+            0x06f067aa72176fbaL, 0x0a637dc5a2c898a6L, 0x113f9804bef90daeL, 0x1b710b35131c471bL,
+            0x28db77f523047d84L, 0x32caab7b40c72493L, 0x3c9ebe0a15c9bebcL, 0x431d67c49c100d4cL,
+            0x4cc5d4becb3e42b6L, 0x597f299cfc657e2aL, 0x5fcb6fab3ad6faecL, 0x6c44198c4a475817L };
+            while (n - did >= 128) { try block512(h, k, src, from + did); did += 128; }
+        }
+        return did;
+    }
+
+    int block_size(HashKind kind) { return kind == SHA384 || kind == SHA512 ? 128 : 64; }
+
+    pub Hash add(Hash s, const byte[] src, int from, int n) {
+        int whole = try block_size(s.kind);
+        int at = 0;
+        s.total += n;
+        if (s.used > 0) {
+            while (at < n && s.used < whole) { try s.block[s.used] = src[from + at]; s.used++; at++; }
+            if (s.used < whole) { return s; }
+            try blocks(s.kind, s.h, s.block, 0, whole);
+            s.used = 0;
+        }
+        at += try blocks(s.kind, s.h, src, from + at, n - at);
+        while (at < n) { try s.block[s.used] = src[from + at]; s.used++; at++; }
+        return s;
+    }
+
+    // Writes the digest to dst[at..] and returns its size.
+    pub int finish(Hash s, byte[] dst, int at) {
+        int whole = try block_size(s.kind);
+        long bits = s.total * 8;
+        try s.block[s.used] = 0x80;
+        s.used++;
+        if (s.used > whole - whole / 8) {
+            while (s.used < whole) { try s.block[s.used] = 0; s.used++; }
+            try blocks(s.kind, s.h, s.block, 0, whole);
+            s.used = 0;
+        }
+        while (s.used < whole) { try s.block[s.used] = 0; s.used++; }
+        for (int i = 0; i < 8; i++) { try s.block[whole - 1 - i] = (byte)(int)(bits >> (i * 8)); }
+        try blocks(s.kind, s.h, s.block, 0, whole);
+        int n = try size(s.kind);
+        int word = whole / 16;
+        for (int i = 0; i < n; i++) {
+            try dst[at + i] = (byte)(int)(s.h[i / word] >> ((word - 1 - i % word) * 8));
+        }
+        return n;
+    }
+
+    pub int of(HashKind kind, const byte[] src, int from, int n, byte[] dst, int at) {
+        Hash s = try start(kind);
+        s = try add(s, src, from, n);
+        return try finish(s, dst, at);
+    }
+}
+
+// HMAC and HKDF, always over SHA-256.
+module Hmac {
+    pub void of(const byte[] key, int nkey, const byte[] src, int from, int n, byte[] dst, int at) {
+        byte pad[64];
+        if (nkey > 64) { try Sha::of(SHA256, key, 0, nkey, pad, 0); }
+        else { for (int i = 0; i < nkey; i++) { try pad[i] = try key[i]; } }
+        for (int i = 0; i < 64; i++) { try pad[i] = (byte)(pad[i] ^ 0x36); }
+        Hash s = try Sha::start(SHA256);
+        s = try Sha::add(s, pad, 0, 64);
+        s = try Sha::add(s, src, from, n);
+        byte inner[32];
+        try Sha::finish(s, inner, 0);
+        for (int i = 0; i < 64; i++) { try pad[i] = (byte)(pad[i] ^ 0x36 ^ 0x5c); }
+        s = try Sha::start(SHA256);
+        s = try Sha::add(s, pad, 0, 64);
+        s = try Sha::add(s, inner, 0, 32);
+        try Sha::finish(s, dst, at);
+    }
+
+    // HKDF-Extract: both inputs may be empty.
+    pub void extract(const byte[] salt, int nsalt, const byte[] key, int nkey, byte[] dst) {
+        try of(salt, nsalt, key, 0, nkey, dst, 0);
+    }
+
+    // HKDF-Expand, for the up to 32 bytes this program ever asks for at once.
+    pub void expand(const byte[] key, const byte[] info, int ninfo, byte[] dst, int n) {
+        byte text[256];
+        byte out[32];
+        if (n > 32 || ninfo > 255) { fail TooBig; }
+        for (int i = 0; i < ninfo; i++) { try text[i] = try info[i]; }
+        try text[ninfo] = 1;
+        try of(key, 32, text, 0, ninfo + 1, out, 0);
+        for (int i = 0; i < n; i++) { try dst[i] = try out[i]; }
+    }
+}

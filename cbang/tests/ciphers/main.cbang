@@ -1,0 +1,79 @@
+// Reads the cases that `make` wrote and compares.
+module Test {
+    byte all[4000000]; int at; int good; int bad; int kind;
+    byte a[60000]; byte b[60000]; byte c[60000]; byte d[60000]; byte want[60000]; byte got[60000];
+
+    int part(byte[] dst) {
+        int n = try get_int(all, at);
+        at += 4;
+        for (int i = 0; i < n; i++) { try dst[i] = try all[at + i]; }
+        at += n;
+        return n;
+    }
+
+    void check(int n, int nwant) {
+        bool same = n == nwant;
+        for (int i = 0; i < n && same; i++) { same = try got[i] == try want[i]; }
+        if (same) { good++; } else { bad++; print("WRONG kind", kind, "size", nwant); }
+    }
+
+    void sha(HashKind k) {
+        int n = try part(a); int w = try part(want);
+        try check(try Sha::of(k, a, 0, n, got, 0), w);
+        // the same in uneven pieces
+        Hash h = try Sha::start(k);
+        int i = 0;
+        while (i < n) { int m = 1 + i % 173; if (m > n - i) { m = n - i; } h = try Sha::add(h, a, i, m); i += m; }
+        try check(try Sha::finish(h, got, 0), w);
+    }
+
+    void aead() {
+        int key[8]; int nonce[3];
+        try part(a);
+        for (int i = 0; i < 8; i++) { try key[i] = try get_int(a, i * 4); }
+        try part(a);
+        for (int i = 0; i < 3; i++) { try nonce[i] = try get_int(a, i * 4); }
+        int nx = try part(b); int n = try part(c); int w = try part(want);
+        for (int i = 0; i < n; i++) { try got[i] = try c[i]; }
+        try Aead::seal(key, nonce, b, nx, got, 0, n);
+        try check(n + 16, w);
+        // one changed bit must be noticed
+        int hit = rand() & 32767;
+        while (hit >= w) { hit -= w; }
+        try got[hit] = (byte)(got[hit] ^ 4);
+        bool noticed = false;
+        Aead::open(key, nonce, b, nx, got, 0, w) catch (e) { noticed = e == BadTag; }
+        if (noticed) { good++; } else { bad++; print("WRONG: a change was not noticed"); }
+        try got[hit] = (byte)(got[hit] ^ 4);
+        try Aead::open(key, nonce, b, nx, got, 0, w);
+        for (int i = 0; i < n; i++) { try want[i] = try c[i]; }
+        try check(n, n);
+    }
+
+    void one() {
+        if (kind <= 4) { try sha(kind == 1 ? SHA256 : kind == 2 ? SHA384 : kind == 3 ? SHA512 : SHA1); }
+        else if (kind == 5) {
+            int k = try part(a); int n = try part(b); int w = try part(want);
+            try Hmac::of(a, k, b, 0, n, got, 0);
+            try check(32, w);
+        } else if (kind == 6) { try aead(); }
+        else {
+            try part(a); int n = try part(b); int w = try part(want);
+            try Hmac::expand(a, b, n, got, w);
+            try check(w, w);
+        }
+    }
+
+    pub void begin() { try asset_read("cases.bin", all); }
+    pub void step() {
+        for (int i = 0; i < 20; i++) {
+            kind = try all[at];
+            if (kind == 0) { print("ciphers:", good, "right,", bad, "wrong"); quit(); return; }
+            at++;
+            one() catch (e) { print("WRONG kind", kind, e); print("ciphers: stopped"); quit(); return; }
+        }
+    }
+}
+
+void init() { try Test::begin(); }
+void tick() { try Test::step(); }
