@@ -26,40 +26,31 @@ module ChatMarks {
     pub bool open(Place s, bool click) {
         int n = try at(s); Mark m;
         if (n > 0) { m = try of(s, n); }
-        if (n > 0 && m.kind == MARK_PICTURE) { if (m.open != 0) { try link(m.open, click); } else { try view(s, n); } return true; }
-        if (n > 0 && m.kind == MARK_LINK && m.plays) { try link(m.open, click); return true; }
+        if (n > 0 && m.kind == MARK_PICTURE) { if (m.plays) { try film(m.open, m); } else if (m.open != 0) { try link(m.open, click); } else { try view(s, n); } return true; }
+        if (n > 0 && m.kind == MARK_LINK && m.plays) { try film(m.open, m); return true; }
         if (n > 0 && m.kind == MARK_FILE && m.image) { try Lay::turn(m.id); try Glide::jump(); try App::redraw(); return true; }
         if (!click) {
             if (Chat::pins) { try Chat::jump(App::chat, s.id); return true; }
             if (try thread(s.m) || try answered(s) || try forwarded(s)) { return true; }
         }
-        if (n > 0 && (m.kind == MARK_FILE || m.kind == MARK_LINK)) { try link(m.url, click); return true; }
+        if (n > 0 && m.kind == MARK_FILE) { try file(m.url, m.name, m); return true; }
+        if (n > 0 && m.kind == MARK_LINK) { try link(m.url, click); return true; }
         return false;
     }
 
     // A click on an invitation does not join: only the keyboard does.
-    void link(int text, bool click) {
-        int n = try Store::get(text, url, 0, len(url));
-        int code = try invite(n);
-        if (click && code > 0) {
-            int k = try Bytes::put(name, 0, "Press Enter on the invite to join ");
-            try Bytes::move(name, k, url, code, n - code);
-            k += n - code;
-            k = try Bytes::put(name, k, ".");
-            try name[k] = 0;
-            try App::tell(name, TONE_MUTED);
-            return;
-        }
-        try Open::link(url, 0, n);
+    void link(int text, bool click) { try Open::link(url, 0, try Store::get(text, url, 0, len(url)), !click); }
+    void file(int text, int called, Mark m) {
+        int n = try Store::get(text, url, 0, len(url)); int k = try Store::get(called, name, 0, len(name));
+        try Open::file(url, 0, n, name, 0, k, m.size, m.wide, m.tall);
     }
-    // Where the code of an invitation begins in url[0..n), or 0.
-    int invite(int n) {
-        int at_ = try Bytes::has(url, n, "://discord.gg/") ? 0 : -1;
-        for (int i = 0; i < n; i++) {
-            if (at_ == 0 && i >= 11 && try Bytes::is(url, i - 11, 11, "discord.gg/")) { return i; }
-            if (i >= 19 && try Bytes::is(url, i - 19, 19, "discord.com/invite/")) { return i; }
-        }
-        return 0;
+    // A film behind a link has no name but the last of its address.
+    void film(int text, Mark m) {
+        int n = try Store::get(text, url, 0, len(url)); int end = 0;
+        while (end < n && try url[end] != '?' && try url[end] != '#') { end++; }
+        int from = end;
+        while (from > 0 && try url[from - 1] != '/') { from--; }
+        try Open::file(url, 0, n, url, from, end - from, 0, m.wide, m.tall);
     }
 
     // All pictures of the message, large, beginning with this one.

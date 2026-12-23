@@ -81,7 +81,9 @@ module ChatPaint {
         Pen back; back.tag = tag; back.bg = bg;
         for (int y = 0; y < m.h; y++) { if (row + y >= pane.row && row + y < pane.row + h) { try Screen::repeat(row + y, left, ' ', m.w, back); } }
         if (!(try p.there) && row >= pane.row) { try waiting(p, m, row, left, pane.col + pane.w - left - 1, tag); }
-        if (m.h > 0) { try Pictures::place(p, row, left, m.h, m.w, selected); }
+        if (m.h == 0) { return; }
+        if (m.moves != 0) { try Pictures::moving(p, url, 0, try Store::get(m.moves, url, 0, len(url))); }
+        try Pictures::place(p, row, left, m.h, m.w, selected);
     }
 
     Picture@ wanted(Mark m) {

@@ -518,15 +518,15 @@ module Lay {
         for (int a = try Json::first(parts, try get(v, "attachments")); a != 0; a = try Json::next(parts, a)) {
             bool image = try picture(a);
             if (image && !details && try shown(try id(a, "id"))) { continue; }
-            Mark f; f.kind = MARK_FILE; f.id = try id(a, "id"); f.image = image;
+            Mark f; f.kind = MARK_FILE; f.id = try id(a, "id"); f.image = image; f.size = try id(a, "size");
+            f.wide = try Json::number(parts, raw, try get(a, "width")); f.tall = try Json::number(parts, raw, try get(a, "height"));
             f.url = try kept(a, "url"); f.name = try kept(a, "filename");
             int tag = try Marks::add(f);
             Pen muted = try Theme::ink(Theme::muted); Pen name = try Theme::ink(Theme::accent);
             muted.tag = tag; name.tag = tag;
             int n = try Json::text(parts, raw, try get(a, "filename"), words, 0, 2000);
             try Rich::say("📎 ", muted); try Rich::raw(words, 0, n, name);
-            long bytes = try id(a, "size");
-            if (bytes > 0) { n = try size(words, try Bytes::put(words, 0, " • "), bytes); try Rich::raw(words, 0, n, try Theme::ink(Theme::muted)); }
+            if (f.size > 0) { n = try size(words, try Bytes::put(words, 0, " • "), f.size); try Rich::raw(words, 0, n, try Theme::ink(Theme::muted)); }
             try Rich::flow(most);
             try rows(PART_BODY, 0);
         }
