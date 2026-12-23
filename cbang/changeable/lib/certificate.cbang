@@ -1,0 +1,304 @@
+// Certificates (X.509): whether the ones a server sent show that it is the
+// host we wanted, going up signature by signature to a root we already trust.
+//
+//     Key key = try Certificate::check(src, starts, ends, n, host, now);
+//
+// src holds the certificates as they came, the server's own first; starts and
+// ends say where each one is. The key it returns is the server's own, which
+// must then prove it holds the secret half. Any doubt is an Error.
+//
+// The roots are assets/roots.bin, which tools/roots makes from the system's.
+// Not checked: whether a certificate was revoked since it was made.
+
+error BadCertificate, WrongHost, OutOfDate, UnknownIssuer;
+
+enum KeyKind { KEY_OTHER, KEY_RSA, KEY_P256, KEY_P384 }
+enum SignKind { SIGN_OTHER, SIGN_RSA_256, SIGN_RSA_384, SIGN_RSA_512, SIGN_EC_256, SIGN_EC_384, SIGN_EC_512 }
+
+struct Key {
+    KeyKind kind;
+    int at; int n;              // the point, or RSA's modulus
+    int exp_at; int exp_n;
+}
+
+struct Der { int tag; int at; int n; int next; }        // one element: its content is [at, at + n)
+
+struct Cert {
+    int body_at; int body_n;    // what is signed
+    SignKind sign; int sig_at; int sig_n;
+    int issuer_at; int issuer_n;
+    int subject_at; int subject_n;
+    long since; long until;
+    Key key;
+    bool ca; int below;         // how many more authorities may follow; -1: any number
+    int names_at; int names_n;  // the host names it is for
+    bool may_sign_certs; bool may_sign; bool for_servers;
+    bool strange;               // it has a condition marked critical that we do not know
+}
+
+module Certificate {
+    byte roots[400000]; int roots_n; int roots_version;
+
+    Der element(const byte[] src, int at, int end) {
+        Der d;
+        if (at + 2 > end) { fail BadCertificate; }
+        d.tag = try src[at];
+        int n = try src[at + 1];
+        at += 2;
+        if (n >= 128) {
+            int more = n - 128;
+            if (more == 0 || more > 3 || at + more > end) { fail BadCertificate; }
+            n = 0;
+            for (int i = 0; i < more; i++) { n = (n << 8) | try src[at + i]; }
+            at += more;
+        }
+        if (n > end - at) { fail BadCertificate; }
+        d.at = at; d.n = n; d.next = at + n;
+        return d;
+    }
+
+    Der need(const byte[] src, int at, int end, int tag) {
+        Der d = try element(src, at, end);
+        if (d.tag != tag) { fail BadCertificate; }
+        return d;
+    }
+
+    bool holds(const byte[] src, Der d, const byte[] what) {
+        return d.n == len(what) && try Bytes::same(src, d.at, what, 0, len(what));
+    }
+
+    long moment(const byte[] src, Der d) {
+        int at = d.at;
+        int digits = d.tag == 0x18 ? 14 : d.tag == 0x17 ? 12 : 0;
+        if (digits == 0 || d.n != digits + 1 || try src[at + digits] != 'Z') { fail BadCertificate; }
+        int f[7];
+        for (int i = 0; i < digits / 2; i++) {
+            int a = try src[at + i * 2] - '0'; int b = try src[at + i * 2 + 1] - '0';
+            if (a < 0 || a > 9 || b < 0 || b > 9) { fail BadCertificate; }
+            try f[i + 7 - digits / 2] = a * 10 + b;
+        }
+        long year = f[1];
+        if (digits == 14) { year += f[0] * 100; } else { year += f[1] < 50 ? 2000 : 1900; }
+        int month = f[2];
+        // days since 1970, counting years from March so that a leap day comes last
+        if (month < 3) { year--; month += 12; }
+        long days = year * 365 + year / 4 - year / 100 + year / 400 + (153 * (month - 3) + 2) / 5 + f[3] - 719469;
+        return days * 86400 + f[4] * 3600 + f[5] * 60 + f[6];
+    }
+
+    Key public_key(const byte[] src, int at, int end) {
+        byte rsa[] = { 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01 };
+        byte ec[] = { 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
+        byte p256[] = { 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 };
+        byte p384[] = { 0x2b, 0x81, 0x04, 0x00, 0x22 };
+        Key key;
+        Der whole = try need(src, at, end, 0x30);
+        Der how = try need(src, whole.at, whole.next, 0x30);
+        Der bits = try need(src, how.next, whole.next, 3);
+        if (bits.n < 2 || try src[bits.at] != 0) { fail BadCertificate; }
+        Der kind = try need(src, how.at, how.next, 6);
+        if (try holds(src, kind, rsa)) {
+            Der pair = try need(src, bits.at + 1, bits.next, 0x30);
+            Der m = try need(src, pair.at, pair.next, 2);
+            Der e = try need(src, m.next, pair.next, 2);
+            key.kind = KEY_RSA;
+            key.at = m.at; key.n = m.n; key.exp_at = e.at; key.exp_n = e.n;
+        } else if (try holds(src, kind, ec)) {
+            Der curve = try need(src, kind.next, how.next, 6);
+            if (try holds(src, curve, p256)) { key.kind = KEY_P256; }
+            else if (try holds(src, curve, p384)) { key.kind = KEY_P384; }
+            key.at = bits.at + 1; key.n = bits.n - 1;
+        }
+        return key;
+    }
+
+    SignKind signing(const byte[] src, Der how) {
+        byte rsa[] = { 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01 };
+        byte ec[] = { 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03 };
+        Der kind = try need(src, how.at, how.next, 6);
+        if (kind.n == 9 && try Bytes::same(src, kind.at, rsa, 0, 8)) {
+            int last = try src[kind.at + 8];
+            return last == 11 ? SIGN_RSA_256 : last == 12 ? SIGN_RSA_384 : last == 13 ? SIGN_RSA_512 : SIGN_OTHER;
+        }
+        if (kind.n == 8 && try Bytes::same(src, kind.at, ec, 0, 7)) {
+            int last = try src[kind.at + 7];
+            return last == 2 ? SIGN_EC_256 : last == 3 ? SIGN_EC_384 : last == 4 ? SIGN_EC_512 : SIGN_OTHER;
+        }
+        return SIGN_OTHER;
+    }
+
+    Cert condition(Cert c, const byte[] src, Der one) {
+        Der id = try need(src, one.at, one.next, 6);
+        Der value = try element(src, id.next, one.next);
+        bool critical = false;
+        if (value.tag == 1) { critical = value.n == 1 && try src[value.at] != 0; value = try element(src, value.next, one.next); }
+        if (value.tag != 4) { fail BadCertificate; }
+        int which = -1;                             // 2.5.29.x is written 55 1d x
+        if (id.n == 3 && try src[id.at] == 0x55 && try src[id.at + 1] == 0x1d) { which = try src[id.at + 2]; }
+        if (which == 19) {                          // is it an authority?
+            Der s = try need(src, value.at, value.next, 0x30);
+            if (s.n > 0) {
+                Der f = try element(src, s.at, s.next);
+                if (f.tag == 1) {
+                    c.ca = f.n == 1 && try src[f.at] != 0;
+                    if (f.next < s.next) {
+                        Der n = try need(src, f.next, s.next, 2);
+                        if (n.n != 1 || try src[n.at] > 127) { fail BadCertificate; }
+                        c.below = try src[n.at];
+                    }
+                }
+            }
+        } else if (which == 15) {                   // what its key may be used for
+            Der b = try need(src, value.at, value.next, 3);
+            int bits = b.n >= 2 ? try src[b.at + 1] : 0;
+            c.may_sign = (bits & 0x80) != 0;
+            c.may_sign_certs = (bits & 0x04) != 0;
+        } else if (which == 37) {                   // and for what purpose: 1 is servers
+            byte server[] = { 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
+            byte any[] = { 0x55, 0x1d, 0x25, 0x00 };
+            Der s = try need(src, value.at, value.next, 0x30);
+            c.for_servers = false;
+            int at = s.at;
+            while (at < s.next) {
+                Der p = try need(src, at, s.next, 6);
+                if (try holds(src, p, server) || try holds(src, p, any)) { c.for_servers = true; }
+                at = p.next;
+            }
+        } else if (which == 17) {                   // the names it is for
+            Der s = try need(src, value.at, value.next, 0x30);
+            c.names_at = s.at; c.names_n = s.n;
+        } else if (critical) { c.strange = true; }
+        return c;
+    }
+
+    Cert parse(const byte[] src, int at, int end) {
+        Cert c;
+        c.below = -1; c.may_sign = true; c.may_sign_certs = true; c.for_servers = true;
+        Der whole = try need(src, at, end, 0x30);
+        if (whole.next != end) { fail BadCertificate; }
+        Der body = try need(src, whole.at, whole.next, 0x30);
+        c.body_at = whole.at; c.body_n = body.next - whole.at;
+        Der how = try need(src, body.next, whole.next, 0x30);
+        c.sign = try signing(src, how);
+        Der sig = try need(src, how.next, whole.next, 3);
+        if (sig.n < 2 || try src[sig.at] != 0) { fail BadCertificate; }
+        c.sig_at = sig.at + 1; c.sig_n = sig.n - 1;
+        // the body: version, serial number, how it is signed, issuer, dates, subject, key, conditions
+        Der version = try need(src, body.at, body.next, 0xa0);
+        Der number = try need(src, version.next, body.next, 2);
+        Der again = try need(src, number.next, body.next, 0x30);
+        if (again.n != how.n || !(try Bytes::same(src, again.at, src, how.at, how.n))) { fail BadCertificate; }
+        Der issuer = try need(src, again.next, body.next, 0x30);
+        c.issuer_at = again.next; c.issuer_n = issuer.next - again.next;
+        Der dates = try need(src, issuer.next, body.next, 0x30);
+        Der since = try element(src, dates.at, dates.next);
+        c.since = try moment(src, since);
+        c.until = try moment(src, try element(src, since.next, dates.next));
+        Der subject = try need(src, dates.next, body.next, 0x30);
+        c.subject_at = dates.next; c.subject_n = subject.next - dates.next;
+        Der key = try need(src, subject.next, body.next, 0x30);
+        c.key = try public_key(src, subject.next, key.next);
+        int p = key.next;
+        while (p < body.next) {
+            Der extra = try element(src, p, body.next);
+            p = extra.next;
+            if (extra.tag != 0xa3) { continue; }
+            Der all = try need(src, extra.at, extra.next, 0x30);
+            int q = all.at;
+            while (q < all.next) {
+                Der one = try need(src, q, all.next, 0x30);
+                c = try condition(c, src, one);
+                q = one.next;
+            }
+        }
+        return c;
+    }
+
+    // Whether one of the certificate's names is this host. "*.a.b" stands for one label before ".a.b".
+    bool names(const byte[] src, Cert c, const byte[] host) {
+        int size = try Bytes::length(host);
+        int at = c.names_at; int end = c.names_at + c.names_n;
+        while (at < end) {
+            Der d = try element(src, at, end);
+            at = d.next;
+            if (d.tag != 0x82 || d.n == 0) { continue; }
+            int from = d.at; int n = d.n; int skip = 0;
+            if (n > 2 && try src[from] == '*' && try src[from + 1] == '.') {
+                while (skip < size && try host[skip] != '.') { skip++; }
+                from++; n--;                    // compare from the first dot on
+                if (skip == 0) { continue; }
+            }
+            if (n != size - skip) { continue; }
+            bool same = true;
+            for (int i = 0; i < n && same; i++) {
+                same = try Bytes::lower(try src[from + i]) == try Bytes::lower(try host[skip + i]);
+            }
+            if (same) { return true; }
+        }
+        return false;
+    }
+
+    // Whether the key made the signature of the certificate in src. BadSignature if not.
+    void signed_by(const byte[] src, Cert c, const byte[] keys, Key key) {
+        byte digest[64];
+        bool rsa = c.sign == SIGN_RSA_256 || c.sign == SIGN_RSA_384 || c.sign == SIGN_RSA_512;
+        if (c.sign == SIGN_OTHER || key.kind == KEY_OTHER || rsa != (key.kind == KEY_RSA)) { fail BadSignature; }
+        HashKind h = c.sign == SIGN_RSA_256 || c.sign == SIGN_EC_256 ? SHA256
+                   : c.sign == SIGN_RSA_384 || c.sign == SIGN_EC_384 ? SHA384 : SHA512;
+        int n = try Sha::of(h, src, c.body_at, c.body_n, digest, 0);
+        if (rsa) { try Rsa::verify_pkcs1(h, keys, key.at, key.n, key.exp_at, key.exp_n, digest, src, c.sig_at, c.sig_n); }
+        else { try Ec::verify(key.kind == KEY_P256 ? P256 : P384, keys, key.at, key.n, digest, n, src, c.sig_at, c.sig_n); }
+    }
+
+    // roots.bin: for each root, its name and its key as they stand in certificates, each after a 2-byte size.
+    bool by_root(const byte[] src, Cert c) {
+        if (asset_version("roots.bin") != roots_version) {
+            roots_n = try asset_read("roots.bin", roots);
+            roots_version = asset_version("roots.bin");
+        }
+        int at = 0;
+        while (at < roots_n) {
+            int name = try Bytes::get16(roots, at);
+            int key_at = at + 2 + name;
+            int size = try Bytes::get16(roots, key_at);
+            if (name == c.issuer_n && try Bytes::same(roots, at + 2, src, c.issuer_at, name)) {
+                Key key = try public_key(roots, key_at + 2, key_at + 2 + size);
+                bool good = true;
+                signed_by(src, c, roots, key) catch (e) { if (e != BadSignature) { fail e; } good = false; }
+                if (good) { return true; }
+            }
+            at = key_at + 2 + size;
+        }
+        return false;
+    }
+
+    pub Key check(const byte[] src, const int[] starts, const int[] ends, int n, const byte[] host, long now) {
+        if (n < 1 || n > 10) { fail BadCertificate; }
+        Cert c = try parse(src, try starts[0], try ends[0]);
+        Key mine = c.key;
+        if (mine.kind == KEY_OTHER || c.strange || !c.may_sign || !c.for_servers) { fail BadCertificate; }
+        if (!(try names(src, c, host))) { fail WrongHost; }
+        if (now < c.since || now > c.until) { fail OutOfDate; }
+        int used = 1;                               // a bit for each certificate already in the chain
+        for (int step = 0; step < 6; step++) {
+            if (try by_root(src, c)) { return mine; }
+            bool found = false;
+            for (int i = 1; i < n && !found; i++) {
+                if (((used >> i) & 1) == 1) { continue; }
+                Cert up;
+                bool fine = true;
+                up = parse(src, try starts[i], try ends[i]) catch (e) { if (e == OutOfBudget) { fail e; } fine = false; continue; }
+                if (!fine || !up.ca || up.strange || !up.may_sign_certs || !up.for_servers) { continue; }
+                if (up.below >= 0 && up.below < step) { continue; }
+                if (now < up.since || now > up.until) { continue; }
+                if (up.subject_n != c.issuer_n || !(try Bytes::same(src, up.subject_at, src, c.issuer_at, c.issuer_n))) { continue; }
+                signed_by(src, c, src, up.key) catch (e) { if (e != BadSignature) { fail e; } continue; }
+                used |= 1 << i;
+                c = up;
+                found = true;
+            }
+            if (!found) { fail UnknownIssuer; }
+        }
+        fail UnknownIssuer;
+    }
+}

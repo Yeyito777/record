@@ -1,0 +1,58 @@
+// Moving and comparing stretches of byte arrays.
+module Bytes {
+    // dst[at..at + n) = src[from..from + n). They must not overlap, unless dst's stretch starts lower.
+    pub void move(byte[] dst, int at, const byte[] src, int from, int n) {
+        int i = 0;
+        while (i + 4 <= n) { try put_int(dst, at + i, try get_int(src, from + i)); i += 4; }
+        while (i < n) { try dst[at + i] = try src[from + i]; i++; }
+    }
+
+    // Copies text in and returns where it ends.
+    pub int put(byte[] dst, int at, const byte[] text) {
+        int n = try length(text);
+        try move(dst, at, text, 0, n);
+        return at + n;
+    }
+
+    // Text held in a larger array ends at its first zero byte.
+    pub int length(const byte[] text) {
+        int n = 0;
+        while (n < len(text) && try text[n] != 0) { n++; }
+        return n;
+    }
+
+    // Writes a whole number in decimal and returns where it ends.
+    pub int put_number(byte[] dst, int at, long value) {
+        byte digits[20];
+        int n = 0;
+        if (value < 0) { try dst[at] = '-'; at++; }
+        while (n == 0 || value != 0) {
+            int d = (int)(value % 10);
+            try digits[n] = (byte)('0' + (d < 0 ? -d : d));
+            n++;
+            value = value / 10;
+        }
+        for (int i = 0; i < n; i++) { try dst[at + i] = try digits[n - 1 - i]; }
+        return at + n;
+    }
+
+    pub bool same(const byte[] a, int at, const byte[] b, int from, int n) {
+        for (int i = 0; i < n; i++) { if (try a[at + i] != try b[from + i]) { return false; } }
+        return true;
+    }
+
+    pub int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+    // Whether a[at..at + n) is this text, capitals or not.
+    pub bool is(const byte[] a, int at, int n, const byte[] text) {
+        if (n != try length(text)) { return false; }
+        for (int i = 0; i < n; i++) { if (try lower(try a[at + i]) != try lower(try text[i])) { return false; } }
+        return true;
+    }
+
+    // Numbers as the network writes them, highest byte first.
+    pub int get16(const byte[] a, int at) { return ((try a[at]) << 8) | try a[at + 1]; }
+    pub int get24(const byte[] a, int at) { return ((try a[at]) << 16) | ((try a[at + 1]) << 8) | try a[at + 2]; }
+    pub void put16(byte[] a, int at, int v) { try a[at] = (byte)(v >> 8); try a[at + 1] = (byte)v; }
+    pub void put24(byte[] a, int at, int v) { try a[at] = (byte)(v >> 16); try a[at + 1] = (byte)(v >> 8); try a[at + 2] = (byte)v; }
+}

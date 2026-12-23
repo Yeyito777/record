@@ -1,0 +1,69 @@
+// Every server is sent bytes that it sends back. A server that lies must be refused, for the right reason.
+module Test {
+    byte list[20000]; int listed; int at; int good; int bad;
+    byte host[256]; byte outcome[64]; int port; int size; int sent; int got; int big;
+    byte data[3000004]; byte back[3000004];
+    Tls@ t;
+
+    int word(byte[] dst) {
+        int n = 0;
+        fill(dst, 0);
+        while (try list[at] != ' ' && try list[at] != '\n') { try dst[n] = try list[at]; n++; at++; }
+        at++;
+        return n;
+    }
+
+    void name(Error e, byte[] dst) {
+        fill(dst, 0);
+        if (e == NoError) { copy(dst, "ok"); } else if (e == WrongHost) { copy(dst, "WrongHost"); }
+        else if (e == OutOfDate) { copy(dst, "OutOfDate"); } else if (e == UnknownIssuer) { copy(dst, "UnknownIssuer"); }
+        else if (e == BadCertificate) { copy(dst, "BadCertificate"); } else if (e == Refused) { copy(dst, "Refused"); }
+        else if (e == BadSignature) { copy(dst, "BadSignature"); } else if (e == BadMessage) { copy(dst, "BadMessage"); }
+        else if (e == BadTag) { copy(dst, "BadTag"); } else if (e == NotOffered) { copy(dst, "NotOffered"); }
+        else if (e == BadKey) { copy(dst, "BadKey"); } else if (e == CutOff) { copy(dst, "CutOff"); }
+        else { copy(dst, "other"); print("unexpected:", e); }
+    }
+
+    pub void begin() {
+        listed = try asset_read("cases.txt", list);
+        try System::random(data, 0, len(data));
+    }
+
+    void next() {
+        byte digits[8];
+        int n = try word(digits);
+        port = 0;
+        for (int i = 0; i < n; i++) { port = port * 10 + (try digits[i]) - '0'; }
+        try word(host); try word(outcome);
+        size = big < 2 && outcome[0] == 'o' ? 3000000 : 60000;
+        if (size > 60000) { big++; }
+        sent = 0; got = 0;
+        try put_int(data, 0, size);
+        t = try Tlsc::open_via(host, "127.0.0.1", port);
+    }
+
+    void work() {
+        try Tlsc::step(t);
+        if (try t.state == TLS_OPEN && sent < size + 4) { sent += try Tlsc::write(t, data, sent, size + 4 - sent); }
+        if (try t.state == TLS_OPEN || try t.text_n > 0) { got += try Tlsc::read(t, back, got, len(back)); }
+        if (try t.state != TLS_CLOSED) { return; }
+        byte end[64];
+        try name(try t.why, end);
+        bool right = try Bytes::same(end, 0, outcome, 0, 64);
+        if (outcome[0] == 'o') { right = right && got == size && try Bytes::same(back, 0, data, 4, size); }
+        if (right) { good++; } else { bad++; print("WRONG", host, "ended", end, "alert", try t.alert, "wanted", outcome, "got", got, "of", size); }
+        try Tlsc::close(t);
+        t = null;
+    }
+
+    pub void step() {
+        if (t == null) {
+            if (at >= listed) { print("tls:", good, "right,", bad, "wrong"); quit(); return; }
+            try next();
+        }
+        work() catch (e) { bad++; print("WRONG", host, "threw", e); free t catch { } t = null; }
+    }
+}
+
+void init() { try Test::begin(); }
+void tick() { Test::step() catch (e) { print("stopped:", e); quit(); } }

@@ -1,0 +1,563 @@
+// TLS 1.3 (RFC 8446), the client's side: a TCP connection nobody else can read
+// or change, to a server whose certificate checks out.
+//
+//     Tls@ t = try Tlsc::open("example.com", 443);
+//     each tick:
+//         try Tlsc::step(t);                         // never waits
+//         if (t.state == TLS_OPEN) {
+//             took = try Tlsc::write(t, src, from, n);    // as much as there is room for
+//             got = try Tlsc::read(t, dst, at, limit);    // what has arrived, 0 if nothing
+//         }
+//     try Tlsc::close(t);
+//
+// A connection that fails goes to TLS_CLOSED with the Error in t.why; NoError
+// there means the server ended it properly. What arrived before the end can
+// still be read.
+//
+// There is one way to encrypt (ChaCha20-Poly1305), one to agree on keys
+// (X25519) and no older version of TLS. Discord's servers and Cloudflare's
+// speak it. A server that does not is refused with NotOffered.
+
+error NoError, BadMessage, NotOffered, Refused, CutOff;
+
+enum TlsState { TLS_FINDING, TLS_DIALING, TLS_HELLO, TLS_SETTINGS, TLS_CERTIFICATE, TLS_PROOF, TLS_FINISH, TLS_OPEN, TLS_CLOSED }
+
+const int TLS_RAW = 50000;
+const int TLS_HAND = 65536;
+const int TLS_OUT = 66000;
+
+struct TlsKeys {
+    byte secret[32];
+    int key[8];
+    byte iv[12];
+    long number;                // of the next record
+}
+
+struct Tls {
+    TlsState state;
+    Error why;
+    int alert;                  // what the server said when it refused; see RFC 8446, 6
+    int port;
+    int conn;
+    int since;                  // time_ms() when it began
+    byte host[256];
+    byte via[256];              // where to connect, if that is not the host itself
+    byte secret[32];            // our half of the key agreement
+    byte session[32];
+    Hash said;                  // of every handshake message so far
+    byte shake[32];             // the handshake's secret
+    TlsKeys theirs;
+    TlsKeys ours;
+    bool hidden;                // records from them are encrypted by now
+    bool ending;                // they said goodbye
+
+    byte raw[TLS_RAW];            // as it came from the network: [raw_at, raw_n) is not looked at yet
+    int raw_at; int raw_n;
+    int text_at; int text_n;    // decrypted and waiting to be read, inside raw
+    bool eof;
+
+    byte hand[TLS_HAND];           // handshake messages; kept until the certificate has been checked
+    int hand_at; int hand_n;
+    int starts[10]; int ends[10]; int certs;
+
+    byte out[TLS_OUT];            // records waiting to be sent
+    int out_at; int out_n;
+}
+
+module Tlsc {
+    const int RECORD = 16384;           // the most text in one record
+    byte chunk[16384];                  // on its way from or to the floor
+    byte nothing[32];
+
+    pub Tls@ open(const byte[] host, int port) { return try open_via(host, host, port); }
+
+    // Connects to `via` but expects the certificate of `host`: for tests, and servers standing in for others.
+    pub Tls@ open_via(const byte[] host, const byte[] via, int port) {
+        if (try Bytes::length(host) > 253 || try Bytes::length(via) > 253) { fail BadName; }
+        Tls@ t = try new Tls;
+        try Bytes::put(t.host, 0, host);
+        try Bytes::put(t.via, 0, via);
+        try t.port = port;
+        try t.why = NoError;
+        try t.since = time_ms();
+        return t;
+    }
+
+    pub void close(Tls@ t) {
+        if (try t.state == TLS_OPEN) {
+            byte bye[] = { 1, 0 };
+            seal(t, 21, bye, 0, 2) catch { }
+            flush(t) catch { }
+        }
+        try drop(t, NoError);
+        try free t;
+    }
+
+    void drop(Tls@ t, Error why) {
+        if (try t.conn != 0) { net_close(t.conn) catch { } try t.conn = 0; }
+        if (try t.state != TLS_CLOSED) { try t.why = why; }
+        try t.state = TLS_CLOSED;
+    }
+
+    // ---- keys ----
+
+    // HKDF-Expand-Label. seen is a hash to mix in, or empty (nseen 0).
+    void label(const byte[] secret, const byte[] name, const byte[] seen, int nseen, byte[] dst, int n) {
+        byte info[80];
+        info[1] = (byte)n;
+        int size = try Bytes::length(name);
+        info[2] = (byte)(size + 6);
+        int at = try Bytes::put(info, 3, "tls13 ");
+        at = try Bytes::put(info, at, name);
+        try info[at] = (byte)nseen;
+        try Bytes::move(info, at + 1, seen, 0, nseen);
+        try Hmac::expand(secret, info, at + 1 + nseen, dst, n);
+    }
+
+    TlsKeys keys_for(const byte[] secret) {
+        TlsKeys k;
+        byte raw_key[32];
+        copy(k.secret, secret);
+        try label(secret, "key", nothing, 0, raw_key, 32);
+        for (int i = 0; i < 8; i++) { try k.key[i] = try get_int(raw_key, i * 4); }
+        try label(secret, "iv", nothing, 0, k.iv, 12);
+        return k;
+    }
+
+    void nonce(const byte[] iv, long number, int[] dst) {
+        byte mixed[12];
+        copy(mixed, iv);
+        for (int i = 0; i < 8; i++) { try mixed[11 - i] = (byte)(mixed[11 - i] ^ (int)(number >> (i * 8)) & 255); }
+        for (int i = 0; i < 3; i++) { try dst[i] = try get_int(mixed, i * 4); }
+    }
+
+    // ---- sending ----
+
+    void flush(Tls@ t) {
+        while (try t.out_at < try t.out_n) {
+            int n = try t.out_n - try t.out_at;
+            if (n > len(chunk)) { n = len(chunk); }
+            try Bytes::move(chunk, 0, t.out, t.out_at, n);
+            int took = try tcp_send(t.conn, chunk, n);
+            try t.out_at += took;
+            if (took < n) { break; }
+        }
+        if (try t.out_at == try t.out_n) { try t.out_at = 0; try t.out_n = 0; }
+    }
+
+    int room(Tls@ t) {
+        if (try t.out_at > 0) {
+            int n = try t.out_n - try t.out_at;
+            try Bytes::move(t.out, 0, t.out, t.out_at, n);
+            try t.out_at = 0; try t.out_n = n;
+        }
+        return TLS_OUT - try t.out_n;
+    }
+
+    void plain(Tls@ t, int kind, const byte[] src, int n) {
+        if (try room(t) < n + 5) { fail TooBig; }
+        int at = try t.out_n;
+        try t.out[at] = (byte)kind;
+        try Bytes::put16(t.out, at + 1, 0x0303);
+        try Bytes::put16(t.out, at + 3, n);
+        try Bytes::move(t.out, at + 5, src, 0, n);
+        try t.out_n = at + 5 + n;
+    }
+
+    // One encrypted record.
+    void seal(Tls@ t, int kind, const byte[] src, int from, int n) {
+        if (try room(t) < n + 22) { fail TooBig; }
+        int at = try t.out_n;
+        byte head[5];
+        int mix[3];
+        head[0] = 23; head[1] = 3; head[2] = 3;
+        try Bytes::put16(head, 3, n + 17);
+        try Bytes::move(t.out, at, head, 0, 5);
+        try Bytes::move(t.out, at + 5, src, from, n);
+        try t.out[at + 5 + n] = (byte)kind;
+        try nonce(t.ours.iv, t.ours.number, mix);
+        try t.ours.number += 1;
+        try Aead::seal(t.ours.key, mix, head, 5, t.out, at + 5, n + 1);
+        try t.out_n = at + 22 + n;
+    }
+
+    // Takes as much of src[from..from + n) as there is room for, and says how much that was.
+    pub int write(Tls@ t, const byte[] src, int from, int n) {
+        if (try t.state != TLS_OPEN) { return 0; }
+        int done = 0;
+        while (done < n) {
+            int size = n - done < RECORD ? n - done : RECORD;
+            int free_now = try room(t) - 22;
+            if (free_now < size) { flush(t) catch (e) { try drop(t, CutOff); return done; } free_now = try room(t) - 22; }
+            if (free_now < size) { break; }
+            try seal(t, 23, src, from + done, size);
+            done += size;
+        }
+        flush(t) catch (e) { try drop(t, CutOff); }
+        return done;
+    }
+
+    // Bytes written but not taken by the network yet.
+    pub int unsent(Tls@ t) { return try t.out_n - try t.out_at; }
+
+    // ---- the first message ----
+
+    void hello(Tls@ t) {
+        byte m[700];
+        byte ours[32];
+        try System::random(t.secret, 0, 32);
+        try System::random(t.session, 0, 32);
+        try X25519::open_half(t.secret, ours);
+        m[0] = 1;
+        try Bytes::put16(m, 4, 0x0303);
+        try System::random(m, 6, 32);
+        m[38] = 32;
+        try Bytes::move(m, 39, t.session, 0, 32);
+        // one cipher, no compression
+        byte fixed[] = { 0, 2, 0x13, 0x03, 1, 0 };
+        try Bytes::move(m, 71, fixed, 0, 6);
+        int at = 79;
+        int n = try Bytes::length(t.host);
+        try Bytes::put16(m, at + 2, n + 5);             // the host, so that the server picks the right certificate
+        try Bytes::put16(m, at + 4, n + 3);
+        try Bytes::put16(m, at + 7, n);
+        try Bytes::move(m, at + 9, t.host, 0, n);
+        at += 9 + n;
+        byte rest[] = {
+            0, 10, 0, 4, 0, 2, 0, 29,                                       // keys are agreed on with X25519
+            0, 13, 0, 18, 0, 16, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1,    // signatures we can check
+            0, 16, 0, 11, 0, 9, 8, 'h', 't', 't', 'p', '/', '1', '.', '1',
+            0, 43, 0, 3, 2, 3, 4,                                           // TLS 1.3 only
+            0, 51, 0, 38, 0, 36, 0, 29, 0, 32 };
+        try Bytes::move(m, at, rest, 0, len(rest));
+        at += len(rest);
+        try Bytes::move(m, at, ours, 0, 32);
+        at += 32;
+        try Bytes::put16(m, 77, at - 79);
+        try Bytes::put24(m, 1, at - 4);
+        try t.said = try Sha::start(SHA256);
+        try heard(t, m, 0, at);
+        try plain(t, 22, m, at);
+    }
+
+    void heard(Tls@ t, const byte[] m, int from, int n) { try t.said = try Sha::add(try t.said, m, from, n); }
+
+    // ---- the server's messages ----
+
+    void server_hello(Tls@ t, const byte[] m, int at, int end) {
+        // m[at..end) is the message without its 4-byte head
+        byte retry[] = { 0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11 };
+        if (end - at < 40 || try Bytes::get16(m, at) != 0x0303) { fail BadMessage; }
+        if (try Bytes::same(m, at + 2, retry, 0, 8)) { fail NotOffered; }       // it wants another kind of key
+        int p = at + 34;
+        if (try m[p] != 32 || end - p < 38 || !(try Bytes::same(m, p + 1, t.session, 0, 32))) { fail NotOffered; }
+        p += 33;
+        if (try Bytes::get16(m, p) != 0x1303 || try m[p + 2] != 0) { fail NotOffered; }
+        p += 3;
+        if (p + 2 > end || p + 2 + try Bytes::get16(m, p) != end) { fail BadMessage; }
+        p += 2;
+        bool modern = false; int share = 0;
+        while (p < end) {
+            if (p + 4 > end) { fail BadMessage; }
+            int kind = try Bytes::get16(m, p); int n = try Bytes::get16(m, p + 2);
+            p += 4;
+            if (p + n > end) { fail BadMessage; }
+            if (kind == 43) { modern = n == 2 && try Bytes::get16(m, p) == 0x0304; }
+            else if (kind == 51) { if (n == 36 && try Bytes::get16(m, p) == 29 && try Bytes::get16(m, p + 2) == 32) { share = p + 4; } }
+            else { fail BadMessage; }
+            p += n;
+        }
+        if (!modern || share == 0) { fail NotOffered; }
+
+        byte secret[32]; byte early[32]; byte mixed[32]; byte seen[32]; byte agreed[32];
+        try X25519::shared(t.secret, m, share, agreed);
+        try Hmac::extract(nothing, 0, nothing, 32, early);
+        try Sha::of(SHA256, nothing, 0, 0, seen, 0);
+        try label(early, "derived", seen, 32, mixed, 32);
+        try Hmac::extract(mixed, 32, agreed, 32, t.shake);
+        try Sha::finish(t.said, seen, 0);
+        try label(t.shake, "s hs traffic", seen, 32, secret, 32);
+        try t.theirs = try keys_for(secret);
+        try label(t.shake, "c hs traffic", seen, 32, secret, 32);
+        try t.ours = try keys_for(secret);
+        try t.hidden = true;
+        try fill(t.secret, 0);
+    }
+
+    void certificates(Tls@ t, const byte[] m, int at, int end) {
+        if (end - at < 4 || try m[at] != 0) { fail BadMessage; }
+        int p = at + 4;
+        if (p + try Bytes::get24(m, at + 1) != end) { fail BadMessage; }
+        int n = 0;
+        while (p < end) {
+            if (p + 3 > end) { fail BadMessage; }
+            int size = try Bytes::get24(m, p);
+            p += 3;
+            if (size > end - p - 2) { fail BadMessage; }
+            if (n == 10) { fail BadCertificate; }
+            try t.starts[n] = p; try t.ends[n] = p + size;
+            n++;
+            p += size;
+            p += 2 + try Bytes::get16(m, p);
+            if (p > end) { fail BadMessage; }
+        }
+        try t.certs = n;
+    }
+
+    // The server signs everything said so far, with the key its certificate is for.
+    void proof(Tls@ t, const byte[] m, int at, int end) {
+        if (end - at < 4 || at + 4 + try Bytes::get16(m, at + 2) != end) { fail BadMessage; }
+        Key key = try Certificate::check(m, t.starts, t.ends, t.certs, t.host, try System::now());
+        byte text[130]; byte digest[64];
+        for (int i = 0; i < 64; i++) { try text[i] = ' '; }
+        try Bytes::put(text, 64, "TLS 1.3, server CertificateVerify");
+        try Sha::finish(t.said, text, 98);
+        int how = try Bytes::get16(m, at); int sig = at + 4; int n = end - sig;
+        HashKind h = how == 0x0403 || how == 0x0804 ? SHA256 : how == 0x0503 || how == 0x0805 ? SHA384 : SHA512;
+        int size = try Sha::of(h, text, 0, 130, digest, 0);
+        if (how == 0x0403 && key.kind == KEY_P256) { try Ec::verify(P256, m, key.at, key.n, digest, size, m, sig, n); }
+        else if (how == 0x0503 && key.kind == KEY_P384) { try Ec::verify(P384, m, key.at, key.n, digest, size, m, sig, n); }
+        else if (how >= 0x0804 && how <= 0x0806 && key.kind == KEY_RSA) {
+            try Rsa::verify_pss(h, m, key.at, key.n, key.exp_at, key.exp_n, digest, m, sig, n);
+        } else { fail BadSignature; }
+    }
+
+    // What a Finished message holds: a checksum of everything said, which only the two of us can make.
+    void closing(Tls@ t, const byte[] secret, byte[] dst) {
+        byte key[32]; byte seen[32];
+        try label(secret, "finished", nothing, 0, key, 32);
+        try Sha::finish(t.said, seen, 0);
+        try Hmac::of(key, 32, seen, 0, 32, dst, 0);
+    }
+
+    void finished(Tls@ t, const byte[] m, int from, int at, int end) {
+        byte want[32];
+        try closing(t, t.theirs.secret, want);
+        if (end - at != 32) { fail BadMessage; }
+        int wrong = 0;
+        for (int i = 0; i < 32; i++) { wrong |= try want[i] ^ try m[at + i]; }
+        if (wrong != 0) { fail BadMessage; }
+        try heard(t, m, from, end - from);
+
+        byte seen[32]; byte empty[32]; byte mixed[32]; byte main[32]; byte secret[32];
+        try Sha::finish(t.said, seen, 0);
+        try Sha::of(SHA256, nothing, 0, 0, empty, 0);
+        try label(t.shake, "derived", empty, 32, mixed, 32);
+        try Hmac::extract(mixed, 32, nothing, 32, main);
+
+        // our own Finished, after a record that only makes old routers happy
+        byte one[] = { 1 };
+        byte ours[36];
+        try plain(t, 20, one, 1);
+        ours[0] = 20; ours[3] = 32;
+        byte sum[32];
+        try closing(t, t.ours.secret, sum);
+        try Bytes::move(ours, 4, sum, 0, 32);
+        try seal(t, 22, ours, 0, 36);
+
+        try label(main, "s ap traffic", seen, 32, secret, 32);
+        try t.theirs = try keys_for(secret);
+        try label(main, "c ap traffic", seen, 32, secret, 32);
+        try t.ours = try keys_for(secret);
+        try fill(t.shake, 0);
+        try t.hand_at = 0; try t.hand_n = 0;
+        try t.state = TLS_OPEN;
+    }
+
+    // Moves on to the next key, as either side may ask at any time.
+    TlsKeys next_keys(const byte[] old) {
+        byte secret[32];
+        try label(old, "traffic upd", nothing, 0, secret, 32);
+        return try keys_for(secret);
+    }
+
+    void message(Tls@ t, int kind, const byte[] m, int from, int end) {
+        int at = from + 4;
+        TlsState s = try t.state;
+        if (s == TLS_OPEN) {
+            if (kind == 4) { return; }                          // a ticket for coming back faster: not used
+            if (kind != 24 || end - at != 1 || try m[at] > 1) { fail BadMessage; }
+            bool both = try m[at] == 1;
+            if (try t.hand_n != end) { fail BadMessage; }       // nothing may follow under the old key
+            try t.theirs = try next_keys(t.theirs.secret);
+            if (both) {
+                byte same[] = { 24, 0, 0, 1, 0 };
+                try seal(t, 22, same, 0, 5);
+                try t.ours = try next_keys(t.ours.secret);
+            }
+            return;
+        }
+        if (s == TLS_HELLO && kind == 2) {
+            try heard(t, m, from, end - from);
+            if (try t.hand_n != end) { fail BadMessage; }
+            try server_hello(t, m, at, end);
+            try t.state = TLS_SETTINGS;
+        } else if (s == TLS_SETTINGS && kind == 8) {
+            try heard(t, m, from, end - from);
+            try t.state = TLS_CERTIFICATE;
+        } else if (s == TLS_CERTIFICATE && kind == 11) {
+            try certificates(t, m, at, end);
+            try heard(t, m, from, end - from);
+            try t.state = TLS_PROOF;
+        } else if (s == TLS_CERTIFICATE && kind == 13) { fail NotOffered; }     // it wants a certificate from us
+        else if (s == TLS_PROOF && kind == 15) {
+            try proof(t, m, at, end);
+            try heard(t, m, from, end - from);
+            try t.state = TLS_FINISH;
+        } else if (s == TLS_FINISH && kind == 20) {
+            if (try t.hand_n != end) { fail BadMessage; }
+            try finished(t, m, from, at, end);
+        } else { fail BadMessage; }
+    }
+
+    void messages(Tls@ t) {
+        while (true) {
+            int at = try t.hand_at; int n = try t.hand_n;
+            if (n - at < 4) { break; }
+            int size = try Bytes::get24(t.hand, at + 1);
+            if (size > TLS_HAND - 4 - at) { fail TooBig; }
+            if (n - at < size + 4) { break; }
+            try t.hand_at = at + 4 + size;
+            try message(t, t.hand[at], t.hand, at, at + 4 + size);
+            if (try t.state == TLS_OPEN && try t.hand_at == try t.hand_n) { try t.hand_at = 0; try t.hand_n = 0; }
+            if (try t.hand_n == 0) { break; }
+        }
+        if (try t.state == TLS_OPEN && try t.hand_at > 0) {
+            int left = try t.hand_n - try t.hand_at;
+            try Bytes::move(t.hand, 0, t.hand, t.hand_at, left);
+            try t.hand_at = 0; try t.hand_n = left;
+        }
+    }
+
+    // ---- records ----
+
+    void receive(Tls@ t) {
+        // keep what is not looked at yet at the front, where there is room behind it for more
+        if (try t.raw_at > 0) {
+            int left = try t.raw_n - try t.raw_at;
+            try Bytes::move(t.raw, 0, t.raw, t.raw_at, left);
+            try t.raw_at = 0; try t.raw_n = left;
+        }
+        while (!(try t.eof) && TLS_RAW - try t.raw_n >= len(chunk)) {
+            int n = tcp_recv(t.conn, chunk) catch (e) { try t.eof = true; break; }
+            if (n < 0) { try t.eof = true; break; }
+            if (n == 0) { break; }
+            try Bytes::move(t.raw, t.raw_n, chunk, 0, n);
+            try t.raw_n += n;
+            if (n < len(chunk)) { break; }
+        }
+    }
+
+    // Deals with one record; false if a whole one has not arrived.
+    bool record(Tls@ t) {
+        int at = try t.raw_at;
+        int have = try t.raw_n - at;
+        if (have < 5) { return false; }
+        int kind = try t.raw[at]; int n = try Bytes::get16(t.raw, at + 3);
+        if (n > RECORD + 256 || (kind == 22 && n == 0)) { fail BadMessage; }
+        if (have < 5 + n) { return false; }
+        try t.raw_at = at + 5 + n;
+        int from = at + 5;
+        if (kind == 20) {                                       // means nothing in TLS 1.3, but servers send it
+            if (try t.state == TLS_OPEN || n != 1) { fail BadMessage; }
+            return true;
+        }
+        if (try t.hidden) {
+            if (kind == 21 && n == 2) { fail Refused; }         // refused before it had our keys
+            if (kind != 23) { fail BadMessage; }
+            byte head[5];
+            int mix[3];
+            try Bytes::move(head, 0, t.raw, at, 5);
+            try nonce(t.theirs.iv, t.theirs.number, mix);
+            try t.theirs.number += 1;
+            try Aead::open(t.theirs.key, mix, head, 5, t.raw, from, n);
+            n -= 16;
+            while (n > 0 && try t.raw[from + n - 1] == 0) { n--; }      // padding
+            if (n == 0) { fail BadMessage; }
+            n--;
+            kind = try t.raw[from + n];
+        } else if (kind == 23) { fail BadMessage; }
+        if (kind == 21) {
+            if (n != 2) { fail BadMessage; }
+            try t.alert = try t.raw[from + 1];
+            if (try t.alert != 0) { fail Refused; }
+            try t.ending = true;
+        } else if (kind == 22) {
+            if (n > TLS_HAND - try t.hand_n) { fail TooBig; }
+            try Bytes::move(t.hand, t.hand_n, t.raw, from, n);
+            try t.hand_n += n;
+            try messages(t);
+        } else if (kind == 23) {
+            if (try t.state != TLS_OPEN) { fail BadMessage; }
+            try t.text_at = from; try t.text_n = n;
+        } else { fail BadMessage; }
+        return true;
+    }
+
+    void records(Tls@ t) {
+        while (try t.text_n == 0 && !(try t.ending)) {
+            if (try record(t)) { continue; }
+            int before = try t.raw_n - try t.raw_at;
+            try receive(t);
+            if (try t.raw_n - try t.raw_at == before) { break; }
+        }
+    }
+
+    // Records, with anything wrong ending the connection.
+    void pump(Tls@ t) {
+        TlsState s = try t.state;
+        if (s == TLS_CLOSED || s == TLS_FINDING || s == TLS_DIALING) { return; }
+        records(t) catch (e) {
+            if (e == OutOfBudget) { fail e; }
+            // tell the server that we give up; which of the reasons is our business
+            byte no[] = { 2, 40 };
+            if (e != Refused) {
+                if (try t.hidden) { seal(t, 21, no, 0, 2) catch { } } else { plain(t, 21, no, 2) catch { } }
+                flush(t) catch { }
+            }
+            try drop(t, e);
+            return;
+        }
+        if (try t.text_n == 0 && (try t.ending || try t.eof)) {
+            try drop(t, try t.ending ? NoError : CutOff);
+            return;
+        }
+        flush(t) catch (e) { if (try t.text_n == 0) { try drop(t, CutOff); } }
+    }
+
+    // Copies what has arrived to dst[at..limit) and returns how many bytes that was.
+    pub int read(Tls@ t, byte[] dst, int at, int limit) {
+        int done = 0;
+        while (at + done < limit) {
+            if (try t.text_n == 0) { try pump(t); }
+            int n = try t.text_n;
+            if (n == 0) { break; }
+            if (n > limit - at - done) { n = limit - at - done; }
+            try Bytes::move(dst, at + done, t.raw, t.text_at, n);
+            try t.text_at += n; try t.text_n -= n;
+            done += n;
+        }
+        return done;
+    }
+
+    pub void step(Tls@ t) {
+        TlsState s = try t.state;
+        if (s == TLS_CLOSED) { return; }
+        if (s != TLS_OPEN && time_ms() - try t.since > 20000) { try drop(t, CutOff); return; }
+        if (s == TLS_FINDING) {
+            int to = net_resolve(t.via, t.port) catch (e) { if (e != Busy) { try drop(t, e); } return; }
+            int c = tcp_connect(to) catch (e) { try drop(t, e); return; }
+            try t.conn = c;
+            try t.state = TLS_DIALING;
+            return;
+        }
+        if (s == TLS_DIALING) {
+            int now = tcp_state(try t.conn);
+            if (now == NET_CLOSED) { try drop(t, CutOff); return; }
+            if (now != NET_OPEN) { return; }
+            try hello(t);
+            try t.state = TLS_HELLO;
+        }
+        try pump(t);
+    }
+}

@@ -1,20 +1,32 @@
 #!/bin/sh
 # Runs the tests of dc's C! code: ./test [NAME...]. Each directory in tests/ is a
 # program that is built with everything in changeable/lib and prints "NAME: n right, 0 wrong".
+# It may have `make DIR`, which writes the files it reads, and `serve DIR`, which
+# does that and then stays to answer it, writing DIR/ready when it can.
 cd "$(dirname "$0")" || exit 1
 CB="${CBANG:-$HOME/Workspace/active-development/cbang/cbang}"
 T="${DC_TEST_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-tests}"
-bad=0
-[ $# -gt 0 ] || set -- $(ls tests)
-for name; do
-    d="$T/$name"
-    mkdir -p "$d/changeable/assets" "$d/data"
-    rm -rf "$d/changeable/lib"
+one() {
+    d="$T/$1"; a="$d/changeable/assets"; server=
+    mkdir -p "$a" "$d/data"
+    rm -rf "$d/changeable/lib" "$a/ready"
     cp -r changeable/lib "$d/changeable/lib"
-    cp tests/"$name"/*.cbang "$d/changeable/"
-    [ ! -x "tests/$name/make" ] || "tests/$name/make" "$d/changeable/assets" || { echo "$name: could not make its files"; bad=1; continue; }
-    out=$(CBANG_NO_BACKGROUND_BUILD=1 timeout "${DC_TEST_SECONDS:-120}" "$CB" "$d" --headless --fps 0 2>&1)
-    echo "$out" | grep -v "^cbang: " | head -20
-    echo "$out" | grep -q "^$name: [0-9]* right, 0 wrong" || { bad=1; echo "$name: FAILED"; echo "$out" | tail -8; }
-done
+    cp "tests/$1"/*.cbang "$d/changeable/"
+    if [ -x "tests/$1/make" ]; then "tests/$1/make" "$a" || { echo "$1: could not make its files"; return 1; }; fi
+    if [ -x "tests/$1/serve" ]; then
+        "tests/$1/serve" "$a" 2>"$d/serve.txt" & server=$!
+        i=0; while [ ! -e "$a/ready" ] && kill -0 "$server" 2>/dev/null && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+    fi
+    head -c 32 /dev/urandom > "$d/data/seed"; date +%s > "$d/data/now"
+    out=$(CBANG_NO_BACKGROUND_BUILD=1 timeout "${DC_TEST_SECONDS:-60}" "$CB" "$d" --headless --fps ${DC_TEST_FPS:-0} 2>&1)
+    [ -z "$server" ] || kill "$server" 2>/dev/null
+    echo "$out" | grep -v '^cbang: ' | head -40
+    echo "$out" | grep -q "^$1: [0-9]* right, 0 wrong" && return 0
+    echo "$1: FAILED"; echo "$out" | tail -4
+    return 1
+}
+[ $# -gt 0 ] || set -- $(ls tests)
+for name; do one "$name" & pids="$pids $!"; done
+bad=0
+for p in $pids; do wait "$p" || bad=1; done
 exit $bad

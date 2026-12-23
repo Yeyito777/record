@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+# Writes the roots a TLS client trusts, for lib/certificate.cbang.
+# Usage: tools/roots OUT [BUNDLE.pem]     (default: the system's bundle)
+import re, struct, sys, base64
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+bundle = sys.argv[2] if len(sys.argv) > 2 else "/etc/ca-certificates/extracted/tls-ca-bundle.pem"
+out = bytearray(); n = 0
+for pem in re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", open(bundle).read(), re.S):
+    c = x509.load_pem_x509_certificate(pem.encode())
+    name = c.subject.public_bytes()
+    key = c.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    if name not in c.public_bytes(Encoding.DER): sys.exit(f"name written differently: {c.subject}")
+    out += struct.pack(">H", len(name)) + name + struct.pack(">H", len(key)) + key; n += 1
+open(sys.argv[1], "wb").write(out)
+print(f"{n} roots, {len(out)} bytes", file=sys.stderr)
