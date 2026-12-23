@@ -119,24 +119,27 @@ module Pictures {
         float cols = (float)wide * scale / cw; float rows = (float)tall * scale / ch;
         int limit_w = whole ? (int)ceil(cols - 0.0001) : most_cols; int limit_h = whole ? (int)ceil(rows - 0.0001) : most_rows;
         limit_w = try within(limit_w, 1, most_cols); limit_h = try within(limit_h, 1, most_rows);
-        float shape = (float)wide / (float)tall;
+        float across = (float)wide * ch / ((float)tall * cw);       // columns for each row
         float off = 1000000.0;
         for (int i = 0; i < 4; i++) {
             Rect r;
             if (i < 2) {                            // so many rows, and the columns that go with them
                 r.h = try within((int)floor(rows) + i, 1, limit_h);
-                r.w = try within((int)floor((float)r.h * ch * shape / cw + 0.5), 1, limit_w);
+                r.w = try nearest((float)r.h * across, limit_w);
+                if (r.w == limit_w) { r.h = try nearest((float)r.w / across, limit_h); }
             } else {
                 r.w = try within((int)floor(cols) + i - 2, 1, limit_w);
-                r.h = try within((int)floor((float)r.w * cw / shape / ch + 0.5), 1, limit_h);
+                r.h = try nearest((float)r.w / across, limit_h);
+                if (r.h == limit_h) { r.w = try nearest((float)r.h * across, limit_w); }
             }
-            float wrong_by = log((float)r.w * cw / ((float)r.h * ch) / shape);
+            float wrong_by = log((float)r.w / (float)r.h / across);
             if (wrong_by < 0.0) { wrong_by = -wrong_by; }
             if (wrong_by < off - 0.005 || (wrong_by <= off + 0.005 && r.w * r.h > best.w * best.h)) { off = wrong_by; best = r; }
         }
         return best;
     }
 
+    int nearest(float v, int high) { return try within((int)floor(v + 0.5), 1, high); }
     int within(int v, int low, int high) { return v > high ? high : v < low ? low : v; }
     float least(float a, float b) { return a < b ? a : b; }
 

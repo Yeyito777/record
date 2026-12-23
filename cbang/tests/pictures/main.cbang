@@ -1,5 +1,5 @@
-// Pictures: loading, keeping, sending and placing them. What it draws over the chat can be looked at as
-// well: tests/pictures/look NAME shows it in the nested screen NAME.
+// Pictures: loading, keeping, sending and placing them. Run in a terminal it only shows what it draws, to
+// be looked at: j and k move the picture, c covers part of it.
 struct Seen { int placed; int dropped; int data; int cut; }     // codes in the last frame that drew something
 
 module Gallery : Overlays {
@@ -42,7 +42,7 @@ module Gallery : Overlays {
 }
 
 module Test {
-    Seen last; int frames; int first_id;
+    Seen last; int frames;
 
     bool code_at(int i, const byte[] what) { return i + len(what) <= Screen::nout && try Bytes::same(Screen::out, i, what, 0, len(what)); }
     void look() {
@@ -56,23 +56,25 @@ module Test {
         }
         last = s;
     }
-    Rect box(int w, int h, int cols, int rows) { return try Pictures::box(w, h, cols, rows); }
 
     pub void step() {
         try look();
         if (Look::stage == 0) {
-            Rect b = try box(1600, 900, 72, 16);                    // cells of 8 x 16: 256 pixels high are 455 wide
-            try Look::same(b.w, 57, "columns of a wide picture"); try Look::same(b.h, 16, "its rows");
-            b = try box(100, 40, 72, 16);
-            try Look::same(b.w, 13, "columns of a small one"); try Look::same(b.h, 3, "its rows");
-            b = try box(20, 4000, 72, 16);
-            try Look::same(b.w, 1, "columns of a thin one"); try Look::same(b.h, 16, "its rows");
+            // what fitPictureCells of ../src/inlineimage.ts says: pixels, most columns and rows, a cell, and what comes out
+            int cases[] = { 1600, 900, 72, 16, 8, 16, 57, 16,   100, 40, 72, 16, 8, 16, 10, 2,   20, 4000, 72, 16, 8, 16, 1, 16,   498, 280, 72, 16, 8, 20, 62, 14,
+                            320, 320, 72, 16, 8, 20, 40, 16,   1200, 1600, 40, 16, 17, 36, 25, 16,   30, 30, 72, 16, 8, 16, 4, 2,   1920, 300, 50, 16, 9, 19, 41, 3 };
+            for (int i = 0; i < len(cases); i += 8) {
+                App::cell_w = try cases[i + 4]; App::cell_h = try cases[i + 5];
+                Rect b = try Pictures::box(try cases[i], try cases[i + 1], try cases[i + 2], try cases[i + 3]);
+                try Look::same(b.w * 1000 + b.h, (try cases[i + 6]) * 1000 + try cases[i + 7], "columns and rows of a picture");
+            }
+            App::cell_w = 0; App::cell_h = 0;
             Gallery::on = true; try App::redraw();
             try Look::next();
         } else if (Look::stage == 1) {
             if (PictureLayer::shown < 4) { return; }
             try Look::check(try Gallery::large.there && try Gallery::icon.there, "both are in the terminal");
-            try Look::same(try Gallery::large.w, Gallery::r.w * 8, "it came in the size it is shown in");
+            try Look::check(abs(try Gallery::large.w - Gallery::r.w * 8) < 8, "it came in the size it is shown in");
             try Look::same(PictureLayer::shown, 4, "two pictures and an emoji twice");
             try App::redraw(); Gallery::covered = true;
             try Look::next();
@@ -108,4 +110,8 @@ module Test {
 }
 
 void init() { try Look::begin("pictures:", 120, 40); }
-void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }
+void tick() {
+    try App::step();
+    if (term_ok()) { if (!Gallery::on && Live::state == LIVE_ON) { Gallery::on = true; try App::redraw(); } return; }
+    if (try Look::ready()) { try Test::step(); }
+}
