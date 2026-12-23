@@ -52,6 +52,8 @@ module Look {
     }
 
     pub void next() { stage++; since = time_ms(); entered = false; }
+    // Something came, and more is to come: the stage has another 8 s.
+    pub void more() { since = time_ms(); }
     // True the first time it is asked in a stage.
     pub bool first() { if (entered) { return false; } entered = true; return true; }
     pub void done() { over = true; print(name, good, "right,", bad, "wrong"); quit(); }

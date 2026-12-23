@@ -71,6 +71,7 @@ module ViewerFrame {
     pub Rect draw(Rect screen, Rect inside, const byte[] above, int nabove, const byte[] below, int nbelow) {
         int w = inside.w + 4; int h = inside.h + 4;
         int row = screen.row + (screen.h - h) / 2; int col = screen.col + (screen.w - w) / 2;
+        Screen::cursor_shape = 0;
         Pen edge = try Theme::on(Theme::accent, Theme::side);
         try Screen::block(row, col, h, w, edge);
         try Screen::cell(row, col, 0x256d, 1, edge); try Screen::repeat(row, col + 1, 0x2500, w - 2, edge); try Screen::cell(row, col + w - 1, 0x256e, 1, edge);

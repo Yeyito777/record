@@ -16,9 +16,9 @@ module Pasted {
 
     void start(const byte[] kind) {
         if (alive(reading)) { return; }
-        fill(script, 0); fill(args, 0); fill(where, 0);
+        fill(script, 0); fill(args, 0);
         try asset_read("paste.sh", script);
-        if (try Bytes::length(kind) == 0) { nwhere = try Uploads::fresh(where, 0); }
+        if (try Bytes::length(kind) == 0) { fill(where, 0); nwhere = try Uploads::fresh(where, 0); }
         try Bytes::move(args, 0, where, 0, nwhere);
         reading = try Run::start(script, args, try Bytes::put(args, nwhere + 1, kind), "", 0, 30000);
     }

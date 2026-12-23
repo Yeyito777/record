@@ -359,8 +359,8 @@ module Uploads {
         } else {
             fill(args, 0);
             if (try Store::get(try p.m.why, args, 0, len(args) - 1) == 0) { copy(args, "Discord did not answer."); }
-            if (App::chat == try p.c && Editor::n == 0 && count == 0 && !alive(Prompt::reply_to) && !alive(Prompt::editing) && !Prompt::composing) { try restore(p); }
-            if (try p.command) { try refused(args); }
+            if (App::chat == try p.c && Editor::n == 0 && count == 0 && !alive(Prompt::reply_to) && !alive(Prompt::editing) && !Prompt::composing) { try restore(p); Discord::unsent = null; }
+            if (try p.command) { Discord::unsent = null; try refused(args); }
         }
         try forget(p);
         if (len(waiting) > 0) { try begin(try waiting[0]); }
