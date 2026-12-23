@@ -7,7 +7,7 @@
 # is left out unless it is named, as it asks real sites.
 cd "$(dirname "$0")" || exit 1
 CB="${CBANG:-$HOME/Workspace/active-development/cbang/cbang}"
-T="${DC_TEST_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-tests}"
+T="${DC_TEST_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-tests/$(basename "$(cd .. && pwd)")}"    # each checkout has its own
 one() {
     d="$T/$1"; a="$d/changeable/assets"; server=; fps=0
     mkdir -p "$a" "$d/data"
