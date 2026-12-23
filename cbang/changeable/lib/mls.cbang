@@ -77,7 +77,7 @@ module Mls {
 
     // ---- secrets and signatures with labels
 
-    void expand(const byte[] secret, const byte[] label, const byte[] about, int from, int n, byte[] dst, int size) {
+    pub void expand(const byte[] secret, const byte[] label, const byte[] about, int from, int n, byte[] dst, int size) {
         byte info[1000];
         int start = Wire::n;
         try Wire::u16(size);
@@ -536,9 +536,11 @@ module Mls {
         Wire::n = body + size;
     }
 
-    // `sender` is the server's ExternalSender, n bytes at `at`.
+    // `sender` is the server's ExternalSender, n bytes at `at`. A key package that was made before stays good.
     pub void begin(int s, long channel, long user, const byte[] sender, int at, int n) {
+        bool had = try packed[s];
         try end(s);
+        try packed[s] = had;
         MlsNode none;
         byte key[65]; byte low[1]; byte whole[32]; byte tag[32];
         int start = Wire::n;

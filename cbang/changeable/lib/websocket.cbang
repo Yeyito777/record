@@ -122,6 +122,12 @@ module Ws {
         try put(w, 1, text, 0, n);
     }
 
+    // One message of bytes: the n of src from `from`.
+    pub void send_bytes(Socket@ w, const byte[] src, int from, int n) {
+        if (try w.state != WS_OPEN) { fail CutOff; }
+        try put(w, 2, src, from, n);
+    }
+
     void greeted(Socket@ w) {
         Http@ h = try w.h;
         HttpState s = try h.state;

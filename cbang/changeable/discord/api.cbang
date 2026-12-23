@@ -41,10 +41,10 @@ module Hosts {
         if (port != 0) { return try Web::open_via(host, via, port); }
         return try Web::open(host);
     }
-    pub Socket@ socket(const byte[] host, const byte[] path, const byte[] headers) {
+    pub Socket@ socket(const byte[] host, int at, const byte[] path, const byte[] headers) {     // at: the port, mostly 443
         if (port < 0) { fail NotSaid; }
         if (port != 0) { return try Ws::open_via(host, via, port, path, headers); }
-        return try Ws::open(host, path, headers);
+        return try Ws::open_via(host, host, at, path, headers);
     }
 }
 

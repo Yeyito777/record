@@ -1,0 +1,79 @@
+// One voice connection; what it should do and what it ought to hear is in serve.ts, which it tells all.
+module Test {
+    int line; byte held[1000000]; int nheld; byte bit[60000];
+    int nqueue; byte queue[1000000];
+    int said; int stamp; int spoke_at; bool gone;
+
+    void answer(int kind, const byte[] src, int from, int n) {
+        try put_int(queue, nqueue, n); try queue[nqueue + 4] = (byte)kind;
+        try Bytes::move(queue, nqueue + 5, src, from, n);
+        nqueue += n + 5;
+    }
+    int text(int at, byte[] dst) { int n = 0; while (try held[at + n] != 0) { try dst[n] = try held[at + n]; n++; } return at + n + 1; }
+
+    void one(int kind, int at, int n) {
+        if (kind == 'O') {
+            byte session[128]; byte token[256]; byte place[256];
+            if (!alive(Model::me)) { Model::me = try new User; try Model::me.id = try Wire::get64(held, at); }
+            int p = try text(try text(try text(at + 24, session), token), place);
+            try Rtc::open(0, try Wire::get64(held, at + 8), try Wire::get64(held, at + 16), session, token, place, false);
+            gone = false;
+        } else if (kind == 'X') {
+            print("rtc:", try get_int(held, at), "right,", try get_int(held, at + 4), "wrong");
+            quit();
+        }
+    }
+
+    // the same as `words` in serve.ts
+    void speak() {
+        byte b[256];
+        said++;
+        int n = 6 + (said * 13) % 200;
+        b[0] = 'T'; b[1] = 255; try Bytes::put16(b, 2, said >> 16); try Bytes::put16(b, 4, said);
+        for (int i = 6; i < n; i++) { try b[i] = (byte)(said * 31 + i * 7 + 255); }
+        stamp += 960;
+        try Rtc::speak(0, b, n, stamp);
+    }
+
+    pub void begin() {
+        byte port[8];
+        try asset_read("port.bin", port);
+        copy(Hosts::via, "127.0.0.1"); Hosts::port = try get_int(port, 4);
+        line = try tcp_connect(try net_resolve("127.0.0.1", get_int(port, 0)));
+    }
+    pub void step() {
+        while (true) {
+            int n = try tcp_recv(line, bit);
+            if (n <= 0) { break; }
+            try Bytes::move(held, nheld, bit, 0, n);
+            nheld += n;
+        }
+        while (nheld >= 5 && nheld >= 5 + try get_int(held, 0)) {
+            int n = try get_int(held, 0);
+            try one(try held[4], 5, n);
+            nheld -= n + 5;
+            try Bytes::move(held, 0, held, n + 5, nheld);
+        }
+        try Rtc::step();
+        byte what[4200];
+        while (try Rtc::hear(0)) {
+            for (int i = 0; i < 8; i++) { try what[i] = (byte)(Rtc::it.who >> (8 * i)); }
+            try Bytes::move(what, 8, Rtc::packet, 0, Rtc::it.n);
+            try answer('H', what, 0, Rtc::it.n + 8);
+        }
+        if (try Rtc::state(0) == RTC_ENDED && !gone) {
+            gone = true; print("ended:", try Rtc::code(0), try Rtc::why(0));
+            try put_int(what, 0, try Rtc::code(0));
+            try answer('E', what, 0, 4);
+        }
+        if (try Rtc::state(0) == RTC_ON && time_ms() - spoke_at >= 10) { spoke_at = time_ms(); try speak(); }
+        if (nqueue > 0) {
+            int sent = try tcp_send(line, queue, nqueue);
+            nqueue -= sent;
+            try Bytes::move(queue, 0, queue, sent, nqueue);
+        }
+    }
+}
+
+void init() { try Test::begin(); }
+void tick() { try Test::step(); }

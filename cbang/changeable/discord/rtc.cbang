@@ -1,0 +1,411 @@
+// A connection to one of Discord's voice servers. There is one for the call we are
+// in, and one more for each stream that we watch or show.
+//
+// It is two connections in one: a WebSocket, over which the server says who is there
+// and what the keys are, and packets with sound and pictures in them, which may get
+// lost, come twice or in the wrong order. Each packet is encrypted between us and the
+// server, and what is in it once more between the people in the call (Dave).
+//
+//     Rtc::open(k, server, channel, session, token, place)     line k connects; Rtc::state(k) says how far it is
+//     while (try Rtc::hear(k)) { ... Rtc::packet ... }         the next thing someone sent
+//     Rtc::speak(k, opus, n, stamp)                            20 ms of sound
+//
+// A line that is cut comes back by itself if the server still knows us. If it does
+// not, the line is RTC_ENDED, and whoever opened it asks Discord for another.
+
+enum RtcState { RTC_OFF, RTC_GREETING, RTC_FINDING, RTC_AGREEING, RTC_ON, RTC_ENDED }
+
+const int RTC_LINES = DAVE_LINES;
+const int RTC_IN = 262144;
+const int SOUND = 120;              // what a packet carries: the numbers that we chose for each
+const int PICTURE = 103;
+const int PICTURE_AGAIN = 104;
+
+struct RtcLine {
+    RtcState state; Error why; int code;        // what it ended with
+    int since;                                  // when this state began
+    long server; long channel; long user;       // server: the guild, or the channel of a private call
+    byte session[128]; byte token[256]; byte place[256];
+    bool video;                                 // it is for a stream
+    Socket@ w; int got; bool back;              // back: this connection is to go on with the last
+    int numbered;                               // the last message that had a number
+    int beat_every; int beat_at; bool unanswered; int tries;
+
+    int sock; bool has_sock; int there; int asked_at;
+    int ssrc; int key[8]; bool keyed;
+    int count; int seq; int kept_at; int kept;
+    bool speaking;
+    int ssrcs[1024]; long whose[1024]; int nssrcs;
+}
+
+// What somebody sent: n bytes of packet[]. stamp counts samples; marked: the last part of a picture.
+struct Packet { int kind; int n; int seq; int stamp; int ssrc; bool marked; long who; }
+
+module Rtc {
+    RtcLine line[RTC_LINES];
+    byte inbox[RTC_LINES][RTC_IN];
+    Json1 list[20000]; JsonReader@ reader;
+    byte out[16384]; int out_n;
+    byte part[4096];
+
+    pub byte packet[4096]; pub Packet it;               // what the last `hear` found
+    pub int bad;                                        // packets that nobody could make sense of
+
+    pub RtcState state(int k) { return try line[k].state; }
+    pub Error why(int k) { return try line[k].why; }
+    pub int code(int k) { return try line[k].code; }
+    pub int people(int k) { return try line[k].nssrcs; }
+
+    // ---- writing ----
+
+    void add(const byte[] text) { out_n = try Bytes::put(out, out_n, text); }
+    void add_text(const byte[] text) { out_n = try Json::put(out, out_n, text, 0, try Bytes::length(text)); }
+    void add_number(long v) { out_n = try Bytes::put_number(out, out_n, v); }
+    void add_id(long v) { try add("\""); try add_number(v); try add("\""); }
+    void begin(const byte[] text) { out_n = 0; try add(text); }
+
+    void say(int k) {
+        Socket@ w = try line[k].w;
+        if (!alive(w)) { return; }
+        Ws::send(w, out, out_n) catch (e) { if (e == OutOfBudget) { fail e; } try cut(k, e); }
+    }
+
+    pub void say_number(int k, int op, const byte[] name, int v) {
+        try begin("{\"op\":"); try add_number(op); try add(",\"d\":{"); try add_text(name); try add(":"); try add_number(v); try add("}}");
+        try say(k);
+    }
+
+    pub void say_bytes(int k, int op, const byte[] src, int from, int many) {
+        Socket@ w = try line[k].w;
+        if (!alive(w)) { return; }
+        int start = Wire::n;
+        try Wire::u8(op);
+        try Wire::bytes(src, from, many);
+        Ws::send_bytes(w, Wire::b, start, many + 1) catch (e) { Wire::n = start; if (e == OutOfBudget) { fail e; } try cut(k, e); }
+        Wire::n = start;
+    }
+
+    // ---- the connection ----
+
+    void turn(int k, RtcState to) { try line[k].state = to; try line[k].since = time_ms(); Model::changed++; }
+
+    pub void open(int k, long server, long channel, const byte[] session, const byte[] token, const byte[] place, bool video) {
+        try close(k);
+        if (reader == null) { reader = try new JsonReader; }
+        try line[k].server = server; try line[k].channel = channel; try line[k].user = try Model::me.id;
+        try line[k].video = video; try line[k].numbered = -1;
+        try copy(line[k].session, session); try copy(line[k].token, token); try copy(line[k].place, place);
+        try connect(k, false);
+    }
+
+    void connect(int k, bool back) {
+        byte headers[1024]; byte host[256];
+        int m = try Bytes::put(headers, 0, "Origin: https://discord.com\nUser-Agent: ");
+        m = try Agent::put(headers, m);
+        try Bytes::put(headers, m, "\n");
+        // "c-yyz04-1b2c3d.discord.media:443"
+        int port = 0; int size = try Bytes::length(line[k].place); int i = 0;
+        while (i < size && try line[k].place[i] != ':') { try host[i] = try line[k].place[i]; i++; }
+        for (i++; i < size; i++) { port = port * 10 + try line[k].place[i] - '0'; }
+        try line[k].got = 0; try line[k].beat_every = 0; try line[k].unanswered = false; try line[k].back = back;
+        try turn(k, RTC_GREETING);
+        try line[k].w = null;
+        Socket@ w = Hosts::socket(host, port == 0 ? 443 : port, "/?v=8", headers) catch (e) { if (e == OutOfBudget) { fail e; } try ended(k, 0, e); return; }
+        try line[k].w = w;
+    }
+
+    void ended(int k, int code, Error why) {
+        try hush(k);
+        try line[k].code = code; try line[k].why = why;
+        try turn(k, RTC_ENDED);
+    }
+
+    // Closes both connections; what the line was for stays known.
+    void hush(int k) {
+        if (alive(try line[k].w)) { try Ws::close(try line[k].w, 1000); }
+        try line[k].w = null;
+        if (try line[k].has_sock) { net_close(try line[k].sock) catch { } try line[k].has_sock = false; }
+        try Dave::end(k);
+    }
+
+    pub void close(int k) {
+        if (try line[k].state == RTC_OFF) { return; }
+        try hush(k);
+        RtcLine none;
+        try line[k] = none;
+        Model::changed++;
+    }
+
+    // The WebSocket is gone, not by our wish: goes on where it was, if that can be.
+    void cut(int k, Error why) { try lost(k, 1006, why); }
+    void lost(int k, int code, Error why) {
+        Socket@ w = try line[k].w;
+        if (alive(w)) { Ws::close(w, 4000) catch { } }
+        try line[k].w = null;
+        bool known = code == 1006 || code == 4015 || (code >= 1001 && code < 1016);
+        if (!known || !(try line[k].keyed) || try line[k].tries >= 3) { try ended(k, code, why); return; }
+        try line[k].tries += 1;
+        try connect(k, true);
+    }
+
+    pub void step() { for (int k = 0; k < RTC_LINES; k++) { try one(k); } }
+
+    void one(int k) {
+        RtcState s = try line[k].state;
+        if (s == RTC_OFF || s == RTC_ENDED) { return; }
+        int now = time_ms();
+        for (int i = 0; i < 200 && alive(try line[k].w); i++) {
+            Socket@ w = try line[k].w;
+            int had = try line[k].got;
+            int got = had + try Ws::read(w, inbox[k], had, RTC_IN);
+            try line[k].got = got;
+            if (!(try w.whole)) {
+                if (try w.state == WS_CLOSED) { int code = try w.code; try lost(k, code == 0 ? 1006 : code, try w.why); }
+                else if (got == RTC_IN) { try ended(k, 0, TooBig); }
+                break;
+            }
+            try line[k].got = 0;                // from here on a failure skips this message instead of repeating it
+            if (try w.text) { try heard_text(k, got); } else { try heard_bytes(k, got); }
+        }
+        s = try line[k].state;
+        if (s == RTC_OFF || s == RTC_ENDED) { return; }
+        if (s != RTC_ON && now - try line[k].since >= 10000) {
+            if (try line[k].back) { try lost(k, 1006, CutOff); } else { try ended(k, 0, CutOff); }
+            return;
+        }
+        if (try line[k].beat_every > 0 && now - try line[k].beat_at >= 0) {
+            if (try line[k].unanswered) { try cut(k, CutOff); return; }
+            try line[k].unanswered = true; try line[k].beat_at = now + try line[k].beat_every;
+            try beat(k);
+        }
+        if (s == RTC_FINDING && now - try line[k].asked_at >= 1000) { try ask_where(k); }
+        if (s == RTC_ON && now - try line[k].kept_at >= 5000) {         // so that routers on the way keep the way back open
+            byte ping[8];
+            try line[k].kept_at = now;
+            try put_int(ping, 0, try line[k].kept); try line[k].kept += 1;
+            udp_send(try line[k].sock, try line[k].there, ping, 8) catch { }
+        }
+    }
+
+    void beat(int k) {
+        try begin("{\"op\":3,\"d\":{\"t\":"); try add_number(try utc_ms());
+        try add(",\"seq_ack\":"); try add_number(try line[k].numbered); try add("}}");
+        try say(k);
+    }
+
+    void greet(int k) {
+        bool back = try line[k].back;
+        try begin(back ? "{\"op\":7,\"d\":{\"server_id\":" : "{\"op\":0,\"d\":{\"server_id\":"); try add_id(try line[k].server);
+        try add(",\"channel_id\":"); try add_id(try line[k].channel);
+        try add(",\"session_id\":"); try add_text(line[k].session);
+        try add(",\"token\":"); try add_text(line[k].token);
+        if (back) { try add(",\"seq_ack\":"); try add_number(try line[k].numbered); }
+        else {
+            try add(",\"user_id\":"); try add_id(try line[k].user);
+            try add(try line[k].video ? ",\"video\":true" : ",\"video\":false");
+            try add(",\"max_dave_protocol_version\":1");
+        }
+        try add("}}");
+        try say(k);
+        fill(out, 0);
+    }
+
+    // ---- what the server says ----
+
+    void heard_bytes(int k, int size) {
+        if (size < 3) { return; }
+        int seq = try Bytes::get16(inbox[k], 0);
+        if (seq > try line[k].numbered) { try line[k].numbered = seq; }
+        try Dave::told_bytes(k, try inbox[k][2], inbox[k], 3, size - 3);
+    }
+
+    int field(int k, int d, const byte[] name) {
+        int v = try Json::get(list, inbox[k], d, name);
+        return try Json::there(list, v) ? try Json::number(list, inbox[k], v) : -1;
+    }
+    long field_id(int k, int d, const byte[] name) { return try Json::id(list, inbox[k], try Json::get(list, inbox[k], d, name)); }
+
+    void heard_text(int k, int size) {
+        try Json::begin(reader, 0, size);
+        while (!(try Json::parse(reader, inbox[k], list, 100000))) { }
+        int op = try field(k, 1, "op"); int seq = try field(k, 1, "seq");
+        int d = try Json::get(list, inbox[k], 1, "d");
+        if (seq > try line[k].numbered) { try line[k].numbered = seq; }
+        if (op == 8) {
+            int every = try field(k, d, "heartbeat_interval");
+            try line[k].beat_every = every < 1000 ? 1000 : every;
+            try line[k].beat_at = time_ms() + try line[k].beat_every;
+            try greet(k);
+        } else if (op == 6) { try line[k].unanswered = false; try line[k].tries = 0; }
+        else if (op == 3) { try beat(k); }
+        else if (op == 9) { try turn(k, RTC_ON); }
+        else if (op == 2) {
+            try line[k].ssrc = try field(k, d, "ssrc");
+            byte ip[64];
+            try Json::text(list, inbox[k], try Json::get(list, inbox[k], d, "ip"), ip, 0, 63);
+            try line[k].there = try net_resolve(ip, try field(k, d, "port"));
+            if (!(try line[k].has_sock)) { try line[k].sock = try udp_open(0); try line[k].has_sock = true; }
+            try turn(k, RTC_FINDING);
+            try ask_where(k);
+        } else if (op == 4) {
+            int secret = try Json::get(list, inbox[k], d, "secret_key");
+            byte raw[32]; int i = 0;
+            for (int v = try Json::first(list, secret); v != 0 && i < 32; v = try Json::next(list, v)) { try raw[i] = (byte)(try Json::number(list, inbox[k], v)); i++; }
+            if (i != 32) { try ended(k, 0, BadMessage); return; }
+            for (i = 0; i < 8; i++) { try line[k].key[i] = try get_int(raw, i * 4); }
+            try line[k].keyed = true; try line[k].tries = 0;
+            int version = try field(k, d, "dave_protocol_version");
+            try turn(k, RTC_ON);
+            try Dave::start(k, line[k].channel, line[k].user, version < 0 ? 0 : version);
+        } else if (op == 5) {
+            long user = try field_id(k, d, "user_id"); int ssrc = try field(k, d, "ssrc");
+            if (user != 0) { try Dave::there(k, user); if (ssrc != -1) { try belongs(k, ssrc, user); } }
+        } else if (op == 11) {
+            for (int v = try Json::first(list, try Json::get(list, inbox[k], d, "user_ids")); v != 0; v = try Json::next(list, v)) { try Dave::there(k, try Json::id(list, inbox[k], v)); }
+        } else if (op == 12) {
+            long user = try field_id(k, d, "user_id"); int ssrc = try field(k, d, "audio_ssrc");
+            if (user != 0 && ssrc != 0 && ssrc != -1) { try belongs(k, ssrc, user); }
+        } else if (op == 13) {
+            long user = try field_id(k, d, "user_id");
+            try Dave::gone(k, user);
+            try left(k, user);
+        } else if (op == 21 || op == 22 || op == 24) {
+            try Dave::told(k, op, try field(k, d, "transition_id"), try field(k, d, "protocol_version"), try field(k, d, "epoch"));
+        }
+    }
+
+    // ---- whose packets are whose ----
+
+    void belongs(int k, int ssrc, long user) {
+        int m = try line[k].nssrcs;
+        for (int i = 0; i < m; i++) { if (try line[k].ssrcs[i] == ssrc) { try line[k].whose[i] = user; return; } }
+        if (m == 1024) { return; }
+        try line[k].ssrcs[m] = ssrc; try line[k].whose[m] = user;
+        try line[k].nssrcs = m + 1;
+    }
+
+    void left(int k, long user) {
+        int m = try line[k].nssrcs; int j = 0;
+        for (int i = 0; i < m; i++) {
+            if (try line[k].whose[i] == user) { continue; }
+            try line[k].ssrcs[j] = try line[k].ssrcs[i]; try line[k].whose[j] = try line[k].whose[i];
+            j++;
+        }
+        try line[k].nssrcs = j;
+    }
+
+    // Whose sound this is; 0 if the server has not said.
+    long owner(int k, int ssrc) {
+        for (int i = 0; i < try line[k].nssrcs; i++) { if (try line[k].ssrcs[i] == ssrc) { return try line[k].whose[i]; } }
+        return 0;
+    }
+
+    // ---- packets ----
+
+    // How the server sees us, which it wants to hear from us: routers on the way may have changed it.
+    void ask_where(int k) {
+        byte ask[74];
+        try Bytes::put16(ask, 0, 1); try Bytes::put16(ask, 2, 70);
+        int s = try line[k].ssrc;
+        try Bytes::put16(ask, 4, s >> 16); try Bytes::put16(ask, 6, s);
+        try line[k].asked_at = time_ms();
+        udp_send(try line[k].sock, try line[k].there, ask, 74) catch { }
+    }
+
+    void found(int k) {
+        byte address[65];
+        for (int i = 0; i < 64 && try part[8 + i] != 0; i++) { try address[i] = try part[8 + i]; }
+        try begin("{\"op\":1,\"d\":{\"protocol\":\"udp\",\"data\":{\"address\":"); try add_text(address);
+        try add(",\"port\":"); try add_number(try Bytes::get16(part, 72));
+        try add(",\"mode\":\"aead_xchacha20_poly1305_rtpsize\"},\"codecs\":[{\"name\":\"opus\",\"type\":\"audio\",\"priority\":1000,\"payload_type\":120,\"encode\":true,\"decode\":true}");
+        if (try line[k].video) { try add(",{\"name\":\"H264\",\"type\":\"video\",\"priority\":1000,\"payload_type\":103,\"rtx_payload_type\":104,\"encode\":true,\"decode\":true}"); }
+        try add("],\"rtc_connection_id\":\"");
+        byte id[16];
+        try System::random(id, 0, 16);
+        id[6] = (byte)((id[6] & 15) | 64); id[8] = (byte)((id[8] & 63) | 128);
+        for (int i = 0; i < 16; i++) {
+            if (i == 4 || i == 6 || i == 8 || i == 10) { try add("-"); }
+            for (int half = 0; half < 2; half++) {
+                int v = half == 0 ? try id[i] >> 4 : try id[i] & 15;
+                try out[out_n] = (byte)(v < 10 ? '0' + v : 'a' + v - 10); out_n++;
+            }
+        }
+        try add("\"}}");
+        try turn(k, RTC_AGREEING);
+        try say(k);
+    }
+
+    // The next packet that somebody sent us, decrypted: see `it`. False if there is none.
+    // Sound is ready to be decoded; a part of a picture is encrypted still, as only the whole can be decrypted.
+    pub bool hear(int k) {
+        if (!(try line[k].has_sock)) { return false; }
+        while (true) {
+            int size = udp_recv(try line[k].sock, part) catch { return false; }
+            if (size < 0) { return false; }
+            if (size == 74 && try Bytes::get16(part, 0) == 2) { if (try line[k].state == RTC_FINDING) { try found(k); } continue; }
+            if (size < 32 || !(try line[k].keyed) || (try part[0] >> 6) != 2) { continue; }
+            int second = try part[1];
+            if (second >= 192 && second <= 223) { continue; }           // reports on how well packets arrive
+            int head = 12 + 4 * (try part[0] & 15); bool more = (try part[0] & 16) != 0;
+            if (more) { head += 4; }
+            int body = size - head - 20;
+            if (body < 0) { bad++; continue; }
+            int nonce[4]; int sub[8]; int zero[3];
+            nonce[0] = try get_int(part, size - 4);
+            try Aead::longer(line[k].key, nonce, sub);
+            bool good = true;
+            Aead::open(sub, zero, part, head, part, head, body + 16) catch { good = false; }
+            if (!good) { bad++; continue; }
+            int at = head; int n = body;
+            if (more) { int skip = 4 * try Bytes::get16(part, head - 2); at += skip; n -= skip; }
+            if ((try part[0] & 32) != 0 && n > 0) { n -= try part[at + n - 1]; }
+            if (n <= 0) { continue; }
+            it.kind = second & 127; it.marked = second > 127;
+            it.seq = try Bytes::get16(part, 2);
+            it.stamp = (try Bytes::get16(part, 4) << 16) | try Bytes::get16(part, 6);
+            it.ssrc = (try Bytes::get16(part, 8) << 16) | try Bytes::get16(part, 10);
+            it.who = try owner(k, it.ssrc);
+            if (it.kind == SOUND) {
+                n = try Dave::open(k, it.who, part, at, n);
+                if (n < 0) { continue; }
+            }
+            try Bytes::move(packet, 0, part, at, n);
+            it.n = n;
+            return true;
+        }
+        return false;
+    }
+
+    // Tells the others that we begin or stop to speak: 1 for a voice, 2 for the sound of a stream, 0 for nothing.
+    pub void speaking(int k, int how) {
+        if (try line[k].state != RTC_ON) { return; }
+        try begin("{\"op\":5,\"d\":{\"speaking\":"); try add_number(how);
+        try add(",\"delay\":0,\"ssrc\":"); try add_number((long)(try line[k].ssrc) & 0xffffffffL); try add("}}");
+        try say(k);
+        try line[k].speaking = how != 0;
+    }
+
+    // Sends n bytes of Opus; stamp counts samples. The others know from it how long we were silent.
+    pub void speak(int k, const byte[] opus, int many, int stamp) {
+        if (!(try line[k].keyed) || !(try line[k].has_sock)) { return; }
+        byte p[2048];
+        if (many > 1500) { fail TooBig; }
+        try Bytes::move(p, 12, opus, 0, many);
+        int size = try Dave::seal(k, p, 12, many);
+        if (size < 0) { return; }
+        int seq = try line[k].seq; int s = try line[k].ssrc;
+        try line[k].seq = (seq + 1) & 0xffff;
+        p[0] = 0x80; p[1] = (byte)SOUND;
+        try Bytes::put16(p, 2, seq);
+        try Bytes::put16(p, 4, stamp >> 16); try Bytes::put16(p, 6, stamp);
+        try Bytes::put16(p, 8, s >> 16); try Bytes::put16(p, 10, s);
+        int nonce[4]; int sub[8]; int zero[3];
+        int count = try line[k].count;
+        try line[k].count = count + 1;
+        nonce[0] = count;
+        try Aead::longer(line[k].key, nonce, sub);
+        try Aead::seal(sub, zero, p, 12, p, 12, size);
+        try put_int(p, 12 + size + 16, count);
+        udp_send(try line[k].sock, try line[k].there, p, size + 32) catch { }
+    }
+}

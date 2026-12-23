@@ -1,0 +1,390 @@
+// The end-to-end encryption of calls, which Discord calls DAVE. The people in a call
+// agree on secrets (Mls) that Discord does not know, and each encrypts what they send
+// with a key of their own that follows from them.
+//
+// Whenever somebody comes or goes there are new secrets. The server tells when they
+// count: it announces a transition, we say that we are ready for it, and once all are,
+// it says to go. We send with the old key until then, and understand both all along.
+//
+// Every voice connection has an encryption of its own, `k` here, which is its Rtc line.
+
+const int DAVE_LINES = 4;
+const int GRACE = 10000;            // how long old keys, and none at all, are still taken after a change
+
+// What somebody's frames are decrypted with, for as long as the group stays as it is.
+struct Ratchet {
+    int line; long user;
+    byte base[32];                  // the key after this one follows from it
+    int turn; GcmKey key; GcmKey old;           // which key it is by now: there is a new one every 16 million frames
+    long newest; long seen[16];     // the highest number yet, and which of the 960 up to it have been
+    bool ending; int ends;          // there is a newer one, so this ends at time_ms() == ends
+}
+
+struct DaveLine {
+    bool on; long channel; long user;
+    int version;                    // what is sent now: 0 is plain
+    int next;                       // what will be, once the group that is being made counts
+    byte sender[512]; int nsender;  // who may propose members: the server
+    long known[1024]; int nknown;   // who the server says is there
+    int waiting[8]; int versions[8]; int nwaiting;      // transitions that were announced
+    bool redoing;                   // we asked to be let in anew
+    int plain_until; bool plain;    // what is not encrypted is still taken
+
+    bool ready; byte base[32]; GcmKey key; int turn; int number;       // what we send with
+}
+
+module Dave {
+    DaveLine line[DAVE_LINES]; bool named;
+    pub int opened; pub int refused; pub int plain;         // frames, for finding out what goes wrong
+    byte clear[65536]; byte inner[4194304];
+
+    // ---- keys ----
+
+    // The key of a turn, and what the next turn's follows from.
+    GcmKey turned(byte[] base, int turn) {
+        byte which[4]; byte key[16]; byte next[32];
+        try Bytes::put16(which, 0, turn >> 16); try Bytes::put16(which, 2, turn);
+        try Mls::expand(base, "key", which, 0, 4, key, 16);
+        try Mls::expand(base, "secret", which, 0, 4, next, 32);
+        try Bytes::move(base, 0, next, 0, 32);
+        return try Gcm::key(key, 0);
+    }
+
+    void secret_of(int k, long user, byte[] dst) {
+        byte who[8];
+        for (int i = 0; i < 8; i++) { try who[i] = (byte)(user >> (8 * i)); }
+        fill(dst, 0);
+        try Mls::exported(k, "Discord Secure Frames v0", who, 8, dst, 16);
+    }
+
+    void forget(int k) { for (Ratchet@ r in Ratchet) { if (try r.line == k) { try free r; } } }
+
+    // The group has changed: everyone's new keys, beside the old ones.
+    void renew(int k) {
+        int now = time_ms();
+        for (Ratchet@ r in Ratchet) { if (try r.line == k && !(try r.ending)) { try r.ending = true; try r.ends = now + GRACE; } }
+        int n = try Mls::places(k); long me = try line[k].user;
+        for (int i = 0; i < n; i++) {
+            long who = try Mls::member(k, i);
+            if (who == 0 || who == me) { continue; }
+            Ratchet@ r = try new Ratchet;
+            try r.line = k; try r.user = who; try r.newest = -1;
+            try secret_of(k, who, r.base);
+            try r.key = try turned(r.base, 0);
+        }
+    }
+
+    // From now on we send with the newest secrets.
+    void ours(int k) {
+        try line[k].ready = false;
+        if (try Mls::epoch(k) <= 0) { return; }
+        try secret_of(k, line[k].user, line[k].base);
+        try line[k].key = try turned(line[k].base, 0);
+        try line[k].turn = 0; try line[k].number = 0;
+        try line[k].ready = true;
+    }
+
+    // ---- transitions ----
+
+    void announce(int k, int id, int version) {
+        int n = try line[k].nwaiting;
+        for (int i = 0; i < n; i++) { if (try line[k].waiting[i] == id) { try line[k].versions[i] = version; return; } }
+        if (n == 8) { for (int i = 1; i < 8; i++) { try line[k].waiting[i - 1] = try line[k].waiting[i]; try line[k].versions[i - 1] = try line[k].versions[i]; } n = 7; }
+        try line[k].waiting[n] = id; try line[k].versions[n] = version;
+        try line[k].nwaiting = n + 1;
+    }
+
+    void go(int k, int id) {
+        int n = try line[k].nwaiting; int at = -1;
+        for (int i = 0; i < n; i++) { if (try line[k].waiting[i] == id) { at = i; } }
+        if (at < 0) { return; }
+        int version = try line[k].versions[at];
+        for (int i = at + 1; i < n; i++) { try line[k].waiting[i - 1] = try line[k].waiting[i]; try line[k].versions[i - 1] = try line[k].versions[i]; }
+        try line[k].nwaiting = n - 1;
+        if (version == 0) { try line[k].plain = true; try line[k].ready = false; }
+        else {
+            if (try line[k].plain) { try line[k].plain = false; try line[k].plain_until = time_ms() + GRACE; }
+            try ours(k);
+        }
+        try line[k].version = version;
+        try line[k].redoing = false;
+    }
+
+    // What others need to take us into their group, and one of our own, in case we are the first.
+    void anew(int k) {
+        try Mls::end(k);
+        if (try line[k].next == 0) { return; }
+        try alone(k);
+        int start = Wire::n;
+        try Mls::key_package(k, line[k].user);
+        try Rtc::say_bytes(k, 26, Wire::b, start, Wire::n - start);
+        Wire::n = start;
+    }
+    void alone(int k) {
+        if (try line[k].nsender > 0) { try Mls::begin(k, line[k].channel, line[k].user, line[k].sender, 0, line[k].nsender); }
+    }
+
+    // We cannot follow the others any more: asks to be put out and let in again.
+    void lost(int k, int id) {
+        if (try line[k].redoing) { return; }
+        try line[k].redoing = true;
+        try Rtc::say_number(k, 31, "transition_id", id);
+        try anew(k);
+    }
+
+    // The group that a commit or a welcome told of is ours.
+    void joined(int k, int id) {
+        try renew(k);
+        try announce(k, id, line[k].next);
+        if (id == 0) { try go(k, 0); } else { try Rtc::say_number(k, 23, "transition_id", id); }
+        try line[k].redoing = false;
+    }
+
+    // ---- what the server says ----
+
+    // The call begins, or we are in it anew. Version 0: this call is not encrypted.
+    pub void start(int k, long channel, long user, int version) {
+        if (!named) { try Mls::identity(); named = true; }      // who we are to the others: anew each time dc runs
+        try forget(k);
+        try line[k].on = true; try line[k].channel = channel; try line[k].user = user;
+        try line[k].version = version; try line[k].next = version;
+        try line[k].plain = version == 0; try line[k].plain_until = time_ms();
+        try line[k].ready = false; try line[k].nwaiting = 0; try line[k].redoing = false;
+        try there(k, user);
+        try anew(k);
+    }
+
+    pub void end(int k) {
+        try Mls::end(k);
+        try forget(k);
+        DaveLine none;
+        try line[k] = none;
+    }
+
+    pub void there(int k, long user) {
+        int n = try line[k].nknown;
+        for (int i = 0; i < n; i++) { if (try line[k].known[i] == user) { return; } }
+        if (n == 1024) { return; }
+        try line[k].known[n] = user;
+        try line[k].nknown = n + 1;
+    }
+
+    pub void gone(int k, long user) {
+        int n = try line[k].nknown;
+        for (int i = 0; i < n; i++) {
+            if (try line[k].known[i] != user) { continue; }
+            try line[k].known[i] = try line[k].known[n - 1];
+            try line[k].nknown = n - 1;
+            return;
+        }
+    }
+
+    bool knows(int k, long user) {
+        for (int i = 0; i < try line[k].nknown; i++) { if (try line[k].known[i] == user) { return true; } }
+        return false;
+    }
+
+    // Opcodes 21, 22 and 24; -1 for a number that was not given.
+    pub void told(int k, int op, int id, int version, int epoch) {
+        if (!(try line[k].on)) { return; }
+        if (op == 21 && id >= 0 && version >= 0) {
+            try announce(k, id, version);
+            if (version == 0) { try line[k].plain = true; }             // others may switch before us
+            if (id == 0) { try go(k, 0); } else { try Rtc::say_number(k, 23, "transition_id", id); }
+        } else if (op == 22 && id >= 0) { try go(k, id); }
+        else if (op == 24 && epoch == 1 && version >= 0) {
+            try line[k].next = version;
+            try anew(k);
+        }
+    }
+
+    // Opcodes 25, 27, 29 and 30: the n bytes at `at` are what follows the opcode.
+    pub void told_bytes(int k, int op, const byte[] src, int at, int n) {
+        int start = Wire::n;
+        if (op == 25) {
+            if (n > 512 || n < 1) { fail TooBig; }
+            try Bytes::move(line[k].sender, 0, src, at, n);
+            try line[k].nsender = n;
+            if (try line[k].on && try line[k].next != 0 && try Mls::epoch(k) <= 0) { try alone(k); }
+            return;
+        }
+        if (!(try line[k].on) || n < 2) { return; }
+        if (op == 27) { try proposals(k, src, at, n); return; }
+        int id = try Bytes::get16(src, at);
+        if (op == 29) { Mls::take_commit(k, src, at + 2, n - 2) catch (e) { if (e == OutOfBudget) { fail e; } Wire::n = start; try lost(k, id); return; } }
+        else if (op == 30) { Mls::welcome(k, src, at + 2, n - 2) catch (e) { if (e == OutOfBudget) { fail e; } Wire::n = start; try lost(k, id); return; } }
+        else { return; }
+        try joined(k, id);
+    }
+
+    void proposals(int k, const byte[] src, int at, int n) {
+        int end = at + n; int start = Wire::n;
+        bool revoking = try src[at] == 1;
+        Part all = try Wire::vector(src, at + 1, end);
+        int p = all.at; end = all.at + all.n;
+        while (p < end) {
+            if (revoking) { int ref = try Wire::fixed(src, p, end, 32); try Mls::revoke(k, src, ref); p = ref + 32; continue; }
+            p = try Mls::propose(k, src, p, end - p);
+            if (Mls::added != 0 && !(try knows(k, Mls::added))) { try Mls::forget_last(k); }    // nobody the server has not shown us
+        }
+        if (try Mls::proposed(k) == 0) { return; }
+        try Mls::commit(k);
+        try Rtc::say_bytes(k, 28, Wire::b, Mls::commit_at, Mls::commit_size + Mls::welcome_size);
+        Wire::n = start;
+    }
+
+    // ---- frames ----
+    //
+    // An encrypted frame is as long as the plain one, with parts of it left readable
+    // where those who pass it on must see them, and then: 8 bytes of tag, its number,
+    // where the readable parts are, how long all this is, and FA FA.
+
+    bool is_silence(const byte[] buf, int from, int n) { return n == 3 && try buf[from] == 0xf8 && try buf[from + 1] == 0xff && try buf[from + 2] == 0xfe; }
+
+    int past;                       // where the last number read ended
+    long number(const byte[] src, int at, int end) {
+        long v = 0;
+        for (int shift = 0; shift < 63; shift += 7) {
+            if (at >= end) { fail BadWire; }
+            int b = try src[at];
+            at++;
+            v |= (long)(b & 127) << shift;
+            if (b < 128) { past = at; return v; }
+        }
+        fail BadWire;
+    }
+    int put_number(byte[] dst, int at, long v) {
+        while (v > 127) { try dst[at] = (byte)((v & 127) | 128); v = v >> 7; at++; }
+        try dst[at] = (byte)v;
+        return at + 1;
+    }
+
+    // Where an encrypted frame ends, or -1 if this is none: some come with equal bytes after them.
+    int end_of(const byte[] buf, int from, int n) {
+        int end = from + n;
+        if (n < 12) { return -1; }
+        if (try buf[end - 1] == 0xfa && try buf[end - 2] == 0xfa) { return end; }
+        int same = try buf[end - 1];
+        while (end - from >= 12 && end > from + n - 256 && try buf[end - 1] == same) { end--; }
+        return try buf[end - 1] == 0xfa && try buf[end - 2] == 0xfa ? end : -1;
+    }
+
+    // Whether this frame has not been before. It is counted by `mark`, once it is known to be genuine.
+    bool fresh(Ratchet@ r, long number) {
+        long newest = try r.newest;
+        if (number > newest) { return true; }
+        if (newest - number >= 960) { return false; }
+        return ((try r.seen[(int)(number >> 6) & 15] >> (int)(number & 63)) & 1) == 0;
+    }
+    void mark(Ratchet@ r, long number) {
+        long newest = try r.newest;
+        if (number > newest) {
+            // the words that number has moved into are empty
+            long word = newest < 0 ? -1L : newest >> 6; long to = number >> 6;
+            if (to - word > 16) { word = to - 16; }
+            while (word < to) { word++; try r.seen[(int)(word & 15)] = 0; }
+            try r.newest = number;
+        }
+        try r.seen[(int)(number >> 6) & 15] |= 1L << (int)(number & 63);
+    }
+
+    // Decrypts the frame that `user` sent, where it is, and gives how long it is then; -1 if nothing can be made of it.
+    pub int open(int k, long user, byte[] buf, int from, int n) {
+        if (try is_silence(buf, from, n)) { return n; }
+        int end = try end_of(buf, from, n);
+        int now = time_ms();
+        if (end < 0) {
+            if (try line[k].plain || now - try line[k].plain_until < 0) { plain++; return n; }
+            refused++;
+            return -1;
+        }
+        int size = try buf[end - 3];
+        int tail = end - size;
+        if (size < 12 || tail < from) { refused++; return -1; }
+        long count = number(buf, tail + 8, end - 3) catch { refused++; return -1; }
+        if (count > 0xffffffffL) { refused++; return -1; }
+        int ranges = past;
+
+        // the readable parts, and what is between them
+        int body = tail - from; int nclear = 0; int ninner = 0; int done = 0;
+        bool apart = ranges < end - 3;
+        int p = ranges;
+        while (p < end - 3) {
+            long at = number(buf, p, end - 3) catch { refused++; return -1; }
+            long many = number(buf, past, end - 3) catch { refused++; return -1; }
+            p = past;
+            if (at < done || at > body || many > body - at || nclear + many > len(clear) || at - done > len(inner) - ninner) { refused++; return -1; }
+            try Bytes::move(inner, ninner, buf, from + done, (int)at - done);
+            ninner += (int)at - done;
+            try Bytes::move(clear, nclear, buf, from + (int)at, (int)many);
+            nclear += (int)many;
+            done = (int)(at + many);
+        }
+        if (apart) {
+            if (body - done > len(inner) - ninner) { refused++; return -1; }
+            try Bytes::move(inner, ninner, buf, from + done, body - done);
+            ninner += body - done;
+        }
+
+        byte nonce[12]; byte tag[8];
+        try put_int(nonce, 8, (int)count);
+        try Bytes::move(tag, 0, buf, tail, 8);
+        int turn = (int)(count >> 24);
+        Ratchet@ right = null;
+        for (int pass = 0; pass < 2 && right == null; pass++) {         // the newest first
+            for (Ratchet@ r in Ratchet) {
+                if (right != null || try r.line != k || try r.user != user || try r.ending != (pass == 1)) { continue; }
+                if (pass == 1 && now - try r.ends >= 0) { try free r; continue; }
+                int by = turn - try r.turn;
+                if (by < -1 || by > 1 || !(try fresh(r, count))) { continue; }
+                GcmKey key; byte base[32];
+                if (by == 0) { key = try r.key; }
+                else if (by < 0) { key = try r.old; }
+                else { try Bytes::move(base, 0, r.base, 0, 32); key = try turned(base, turn); }
+                bool good = true;
+                if (apart) { Gcm::open(key, nonce, clear, nclear, inner, 0, ninner, tag, 0, 8) catch { good = false; } }
+                else { Gcm::open(key, nonce, clear, 0, buf, from, body, tag, 0, 8) catch { good = false; } }
+                if (!good) { continue; }
+                if (by > 0) { try r.old = try r.key; try r.key = key; try r.turn = turn; try Bytes::move(r.base, 0, base, 0, 32); }
+                try mark(r, count);
+                right = r;
+            }
+        }
+        if (right == null) { refused++; return -1; }
+        if (apart) {                            // puts what was decrypted between the readable parts
+            p = ranges; done = 0; ninner = 0;
+            while (p < end - 3) {
+                int at = (int)(try number(buf, p, end - 3)); int many = (int)(try number(buf, past, end - 3));
+                p = past;
+                try Bytes::move(buf, from + done, inner, ninner, at - done);
+                ninner += at - done;
+                done = at + many;
+            }
+            try Bytes::move(buf, from + done, inner, ninner, body - done);
+        }
+        opened++;
+        return body;
+    }
+
+    // Encrypts n bytes of sound, where they are, and gives how long they are then: at most 17 more.
+    // -1 if it must not be sent, as nobody could be given the key.
+    pub int seal(int k, byte[] buf, int from, int n) {
+        if (try line[k].version == 0 || try is_silence(buf, from, n)) { return n; }
+        if (!(try line[k].ready)) { return -1; }
+        byte nonce[12]; byte tag[16]; byte none[1];
+        int count = try line[k].number + 1;
+        try line[k].number = count;
+        int turn = (count >> 24) & 255;
+        if (turn != try line[k].turn) { try line[k].key = try turned(line[k].base, turn); try line[k].turn = turn; }
+        try put_int(nonce, 8, count);
+        try Gcm::seal(line[k].key, nonce, none, 0, buf, from, n, tag);
+        int at = from + n;
+        try Bytes::move(buf, at, tag, 0, 8);
+        int end = try put_number(buf, at + 8, (long)count & 0xffffffffL);
+        try buf[end] = (byte)(end + 3 - at); try buf[end + 1] = (byte)0xfa; try buf[end + 2] = (byte)0xfa;
+        return end + 3 - from;
+    }
+
+    // Whether what we send and hear is encrypted end to end.
+    pub bool safe(int k) { return try line[k].version != 0 && try line[k].ready; }
+}

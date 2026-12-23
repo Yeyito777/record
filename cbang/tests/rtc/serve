@@ -1,0 +1,5 @@
+#!/bin/sh
+# Usage: serve DIR
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+python3 "$here/../cert.py" "$1" "*.discord.media" || exit 1
+exec "${BUN:-bun}" "$here/serve.ts" "$1"

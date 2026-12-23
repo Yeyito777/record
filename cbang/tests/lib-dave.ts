@@ -28,11 +28,11 @@ function signed(label: string, content: Buffer): Buffer {
 }
 
 /** One proposal of the server, and what it is referred to by. */
-export function proposal(epoch: bigint, body: Buffer): { message: Buffer; ref: Buffer } {
-  const content = Buffer.concat([u16(1), u16(1), vec(u64(BigInt(CHANNEL))), u64(epoch), u8(2), u32(0), vec(), u8(2), body]);
+export function proposal(epoch: bigint, body: Buffer, channel = CHANNEL): { message: Buffer; ref: Buffer } {
+  const content = Buffer.concat([u16(1), u16(1), vec(u64(BigInt(channel))), u64(epoch), u8(2), u32(0), vec(), u8(2), body]);
   const message = Buffer.concat([content, vec(signed("FramedContentTBS", content))]);
   const ref = createHash("sha256").update(Buffer.concat([vec(Buffer.from("MLS 1.0 Proposal Reference")), vec(message.subarray(2))])).digest();
   return { message, ref };
 }
-export const adding = (epoch: bigint, keyPackage: Buffer) => proposal(epoch, Buffer.concat([u16(1), keyPackage]));
-export const removing = (epoch: bigint, leaf: number) => proposal(epoch, Buffer.concat([u16(3), u32(leaf)]));
+export const adding = (epoch: bigint, keyPackage: Buffer, channel = CHANNEL) => proposal(epoch, Buffer.concat([u16(1), keyPackage]), channel);
+export const removing = (epoch: bigint, leaf: number, channel = CHANNEL) => proposal(epoch, Buffer.concat([u16(3), u32(leaf)]), channel);
