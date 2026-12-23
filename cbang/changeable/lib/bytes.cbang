@@ -55,7 +55,10 @@ module Bytes {
 
     // Whether the first n bytes of a have this text in them.
     pub bool has(const byte[] a, int n, const byte[] text) {
-        for (int i = 0; i + len(text) <= n; i++) { if (try same(a, i, text, 0, len(text))) { return true; } }
+        return try has_in(a, 0, n, text);
+    }
+    pub bool has_in(const byte[] a, int at, int end, const byte[] text) {
+        for (int i = at; i + len(text) <= end; i++) { if (try same(a, i, text, 0, len(text))) { return true; } }
         return false;
     }
 

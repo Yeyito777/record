@@ -134,6 +134,8 @@ module App {
     // ---- input ----
 
     void input(Input e) {
+        if (e.kind == IN_GRAPHICS) { try PictureWork::answer(e.key); return; }
+        if (e.kind == IN_KEY || e.kind == IN_PASTE || (e.kind == IN_MOUSE && e.act != MOUSE_MOVE)) { touched = time_ms(); }
         if (e.kind == IN_FOCUS) { window_focused = e.key == 1; dirty = true; return; }
         if (e.kind == IN_MODE) {                        // what st can do of its own: see Glide
             if (e.key == 2032 && (e.text == 1 || e.text == 2)) { Glide::on = true; try send("\e[?2032h"); dirty = true; }

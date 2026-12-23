@@ -1,4 +1,424 @@
-// Handing links and files to the programs that open them.
+// Handing links and files to the programs that open them: `openers` in config.json says which.
+//
+//     try Open::link(url, at, n, false);                      // true: with the Enter key, which joins an invite as well
+//     try Open::file(url, at, n, name, from, m, size, wide, tall);    // an attachment: a video plays in the viewer, the rest is fetched and opened
+//     try Open::path(path, at, n);                            // a file of this computer
 module Open {
-    pub void link(const byte[] url, int at, int n) { try App::tell("Links cannot be opened yet", TONE_WARNING); }
+    byte words[8192]; byte target[4096]; byte rules[65536]; Json1 list[4096]; JsonReader@ reader;
+    byte args[16384]; byte script[4096];
+
+    // ---- which program ----
+
+    // What config.json says when it says nothing.
+    void usual(byte[] dst) {
+        int at = try Bytes::put(dst, 0, "[{\"extensions\":[\"gif\"],\"command\":\"video-play\",\"args\":[\"{path}\"]},");
+        at = try Bytes::put(dst, at, "{\"extensions\":[\"png\",\"jpg\",\"jpeg\",\"webp\",\"bmp\",\"tif\",\"tiff\",\"avif\",\"heic\",\"heif\",\"svg\",\"ico\",\"jxl\",\"jp2\",\"ppm\",\"pgm\",\"pbm\",\"pnm\",\"pdf\"],\"command\":\"show\",\"args\":[\"{path}\"]},");
+        at = try Bytes::put(dst, at, "{\"extensions\":[\"html\"],\"command\":\"xdg-open\",\"args\":[\"{path}\"]},");
+        at = try Bytes::put(dst, at, "{\"extensions\":[\"mp3\",\"wav\",\"flac\",\"m4a\",\"aac\",\"ogg\",\"oga\",\"opus\",\"wma\",\"aif\",\"aiff\",\"alac\",\"mid\",\"midi\",\"mov\",\"mp4\",\"m4v\",\"mkv\",\"webm\",\"avi\"],\"command\":\"st\",\"args\":[\"-e\",\"zsh\",\"-ic\",\"exec audio-play {path:sh}\"]},");
+        try Bytes::put(dst, at, "{\"extensions\":[\"md\",\"py\",\"txt\"],\"command\":\"st\",\"args\":[\"-e\",\"zsh\",\"-ic\",\"exec nvim {path:sh}\"]}]");
+    }
+
+    // Reads a setting into `list`; false if there is none.
+    bool setting(const byte[] name, const byte[] otherwise) {
+        fill(rules, 0);
+        int n = try Config::there(name) ? try Config::json(name, rules) : 0;
+        if (n == 0) { if (len(otherwise) > 0) { try Bytes::put(rules, 0, otherwise); } else { try usual(rules); } n = try Bytes::length(rules); }
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        if (!(try Json::parse(reader, rules, list, len(list)))) { return false; }
+        return true;
+    }
+
+    // Where the last .xyz of a name starts, after the dot, or -1.
+    pub int ending(const byte[] name, int at, int n) {
+        for (int i = at + n - 1; i >= at; i--) {
+            int c = try name[i];
+            if (c == '/') { return -1; }
+            if (c == '.') { return i == at + n - 1 ? -1 : i + 1; }
+        }
+        return -1;
+    }
+
+    // Writes one of the command's words with {path} and {target} filled in; :sh puts it in quotes for a shell.
+    int filled(int at, int v, int n) {
+        int m = try Json::text(list, rules, v, words, 0, len(words) - 1);
+        for (int i = 0; i < m; ) {
+            int used = 0; bool quoted = false;
+            if (try same(i, m, "{path}")) { used = 6; } else if (try same(i, m, "{target}")) { used = 8; }
+            else if (try same(i, m, "{path:sh}")) { used = 9; quoted = true; } else if (try same(i, m, "{target:sh}")) { used = 11; quoted = true; }
+            if (used == 0) { try args[at] = try words[i]; at++; i++; continue; }
+            if (quoted) { try args[at] = '\''; at++; }
+            for (int k = 0; k < n; k++) {
+                if (quoted && try target[k] == '\'') { at = try Bytes::put(args, at, "'\\''"); } else { try args[at] = try target[k]; at++; }
+            }
+            if (quoted) { try args[at] = '\''; at++; }
+            i += used;
+        }
+        return at;
+    }
+    bool same(int i, int m, const byte[] what) { return i + len(what) <= m && try Bytes::same(words, i, what, 0, len(what)); }
+
+    // Starts the command v with the first n bytes of `target`.
+    bool run(int v, int n) {
+        int name = try Json::get(list, rules, v, "command");
+        if (name == 0 || try list[name].kind != JSON_TEXT) { return false; }
+        fill(args, 0);
+        int at = try filled(0, name, n);
+        int each = try Json::first(list, try Json::get(list, rules, v, "args"));
+        while (each != 0) { if (try list[each].kind == JSON_TEXT) { at = try filled(at + 1, each, n); } each = try Json::next(list, each); }
+        try Run::off("\"$@\"", args, at);
+        return true;
+    }
+
+    // Opens the first n bytes of `target`, the full path of a file. False if nothing is set for its kind.
+    bool open_path(int n) {
+        int dot = try ending(target, 0, n);
+        if (dot < 0 || !(try setting("openers.rules", ""))) { return false; }
+        int each = try Json::first(list, 1);
+        while (each != 0) {
+            int kind = try Json::first(list, try Json::get(list, rules, each, "extensions"));
+            while (kind != 0) {
+                int m = try Json::text(list, rules, kind, words, 0, 32);
+                int from = 0;
+                while (from < m && try words[from] == '.') { from++; }
+                if (m - from == n - dot) {
+                    bool alike = true;
+                    for (int i = 0; i < n - dot; i++) { if (try Bytes::lower(try words[from + i]) != try Bytes::lower(try target[dot + i])) { alike = false; } }
+                    if (alike) { return try run(each, n); }
+                }
+                kind = try Json::next(list, kind);
+            }
+            each = try Json::next(list, each);
+        }
+        return false;
+    }
+
+    // ---- saying so ----
+
+    // At the bottom: `before`, a name, `after`.
+    pub void tell(const byte[] before, const byte[] name, int at, int n, const byte[] after, Tone tone) {
+        byte line[512];
+        int m = try Bytes::put(line, 0, before);
+        if (n > 300) { n = 300; }
+        try Bytes::move(line, m, name, at, n);
+        m = try Bytes::put(line, m + n, after);
+        try line[m] = 0;
+        try App::tell(line, tone);
+    }
+
+    // Opens a file that is here. `name` is what it is called.
+    pub void there(const byte[] full, int n, const byte[] name, int at, int m, bool kept) {
+        try Bytes::move(target, 0, full, 0, n);
+        if (try open_path(n)) { try tell(kept ? "Opening cached " : "Opening ", name, at, m, "…", TONE_MUTED); }
+        else {
+            byte why[600];
+            int k = try Bytes::put(why, 0, ": No opener configured for "); k = try Bytes::put(why, k, full); k = try Bytes::put(why, k, "."); try why[k] = 0;
+            try tell("Could not open ", name, at, m, why, TONE_WARNING);
+        }
+    }
+
+    // ---- asked by the others ----
+
+    pub void path(const byte[] what, int at, int n) {
+        int from = 0;
+        fill(target, 0);
+        if (n > 1 && try what[at] == '~' && try what[at + 1] == '/') { from = env_read("HOME", target); at++; n--; }
+        try Bytes::move(target, from, what, at, n);
+        if (try open_path(from + n)) { try tell("Opening ", what, at, n, "…", TONE_MUTED); } else { try tell("No opener configured for ", what, at, n, ".", TONE_WARNING); }
+    }
+
+    pub void link(const byte[] url, int at, int n, bool entered) {
+        if (n >= len(target)) { return; }
+        int code = try Invites::code(url, at, n);
+        if (code > 0) {
+            int m = code & 65535;
+            if (entered) { try Invites::join(url, at, n, code >> 16, m); } else { try tell("Press Enter on the invite to join ", url, code >> 16, m, ".", TONE_MUTED); }
+            return;
+        }
+        if (!(try Pictures::starts(url, at, n, "http"))) { try path(url, at, n); return; }
+        int end = at;
+        while (end < at + n && try url[end] != '?' && try url[end] != '#') { end++; }
+        int dot = try ending(url, at, end - at);
+        bool page = try tenor(url, at, n);
+        if (page || (dot > 0 && try Bytes::is(url, dot, end - dot, "gif"))) {
+            int from = end;
+            while (from > at && try url[from - 1] != '/') { from--; }
+            try Downloads::fetch(url, at, n, url, from, end - from, 0, page, false);
+            return;
+        }
+        try browse(url, at, n);
+    }
+
+    bool tenor(const byte[] url, int at, int n) {
+        int from = try Pictures::starts(url, at, n, "https://") ? at + 8 : at + 7;
+        int slash = from;
+        while (slash < at + n && try url[slash] != '/') { slash++; }
+        return slash - from >= 9 && try Bytes::is(url, slash - 9, 9, "tenor.com") && (slash - from == 9 || try url[slash - 10] == '.') && slash + 6 < at + n && try Bytes::same(url, slash, "/view/", 0, 6);
+    }
+
+    pub void browse(const byte[] url, int at, int n) {
+        fill(target, 0);
+        try Bytes::move(target, 0, url, at, n);
+        if (try setting("openers.url", "{\"command\":\"xdg-open\",\"args\":[\"{target}\"]}") && try run(1, n)) { try tell("Opening ", url, at, n, "…", TONE_MUTED); }
+        else { try tell("No opener configured for ", url, at, n, ".", TONE_WARNING); }
+    }
+
+    pub bool is_video(const byte[] name, int from, int m) {
+        int dot = try ending(name, from, m);
+        if (dot < 0) { return false; }
+        int k = from + m - dot;
+        return try Bytes::is(name, dot, k, "mp4") || try Bytes::is(name, dot, k, "m4v") || try Bytes::is(name, dot, k, "mov") || try Bytes::is(name, dot, k, "webm") || try Bytes::is(name, dot, k, "mkv") || try Bytes::is(name, dot, k, "avi");
+    }
+
+    pub void file(const byte[] url, int at, int n, const byte[] name, int from, int m, long size, int wide, int tall) {
+        if (PictureFilms::able && size <= 314572800L && try is_video(name, from, m)) { try Watch::begin(url, at, n, name, from, m, size, wide, tall); return; }
+        try Downloads::fetch(url, at, n, name, from, m, size, false, false);
+    }
 }
+
+// Links that invite to a server.
+module Invites {
+    byte body[256];
+
+    // Where the code is in the link, as start * 65536 + length; 0 if it is no invite.
+    pub int code(const byte[] url, int at, int n) {
+        int end = at + n;
+        int from = try Pictures::starts(url, at, n, "https://") ? at + 8 : try Pictures::starts(url, at, n, "http://") ? at + 7 : end;
+        int slash = from;
+        while (slash < end && try url[slash] != '/') { slash++; }
+        if (slash - from > 4 && try Bytes::is(url, from, 4, "www.")) { from += 4; }
+        int start = slash + 1;
+        if (!(try Bytes::is(url, from, slash - from, "discord.gg"))) {
+            bool ours = try Bytes::is(url, from, slash - from, "discord.com") || try Bytes::is(url, from, slash - from, "discordapp.com") || try Bytes::is(url, from, slash - from, "canary.discord.com") || try Bytes::is(url, from, slash - from, "ptb.discord.com");
+            if (!ours || start + 7 >= end || !(try Bytes::is(url, start, 7, "invite/"))) { return 0; }
+            start += 7;
+        }
+        int stop = start;
+        while (stop < end && try url[stop] != '/' && try url[stop] != '?' && try url[stop] != '#') { stop++; }
+        return stop > start && start < 32768 ? start * 65536 + stop - start : 0;
+    }
+
+    pub void join(const byte[] url, int at, int n, int from, int m) { try Open::browse(url, at, n); }
+}
+
+// Files on their way to data/attachments, where the last 512 MB of them are kept.
+struct Download {
+    Http@ h; int url; int name; int page;       // texts; page: a Tenor page that says where the GIF is
+    byte path[160];                             // below data/
+    int got; int parts; long all; long size;    // got: of the part under way, all: in all, size: what there is, or 0
+    int heard; int hops; int told;
+    Running@ join;                              // puts the parts together
+    int slot; bool watched;                     // watched: Watch wants it, and nobody else is to open it
+    bool done; int why;                         // done: it is there, or why (a text) says why not
+}
+
+module Downloads {
+    const int SLOTS = 4; const int PART = 1048576;
+    byte parts[SLOTS][PART]; bool taken[SLOTS];
+    byte url[4096]; byte host[256]; byte path[4096]; byte words[4096]; byte name[1024]; byte full[2048];
+
+    // The full path of a file below data/. Returns its length.
+    pub int full_path(const byte[] below, byte[] dst) {
+        fill(dst, 0);
+        int n = env_read("DC_DATA", dst);
+        try dst[n] = '/';
+        return try Bytes::put(dst, n + 1, below);
+    }
+
+    // Gets a file, unless it is here, and has it opened.
+    pub Download@ fetch(const byte[] from_url, int at, int n, const byte[] from_name, int from, int m, long size, bool page, bool watched) {
+        Download@ d = try new Download;
+        try d.slot = -1; try d.watched = watched; try d.size = size; try d.page = page ? 1 : 0;
+        try d.url = try Store::put(from_url, at, n); try d.name = try Store::put(from_name, from, m);
+        long key = 0x4bf29ce484222325L;
+        for (int i = 0; i < n && try from_url[at + i] != '?'; i++) { key = (key ^ try from_url[at + i]) * 0x100000001b3L; }
+        int to = try Bytes::put(d.path, 0, "attachments/");
+        for (int s = 60; s >= 0; s -= 4) { int g = (int)(key >> s) & 15; try d.path[to] = (byte)(g < 10 ? '0' + g : 'a' + g - 10); to++; }
+        try d.path[to] = '-'; to++;
+        int skip = m > 100 ? m - 100 : 0;
+        for (int i = skip; i < m; i++) {
+            int c = try from_name[from + i];
+            bool plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-';
+            try d.path[to] = (byte)(plain ? c : '_'); to++;
+        }
+        if (page) { try Bytes::put(d.path, to, ".gif"); }
+        int there = file_size(d.path) catch 0;
+        if (there > 0 && (size <= 0 || there == size)) {
+            to = try full_path(d.path, full);
+            try Run::off("touch \"$1\"", full, to);
+            try finish(d, true);
+            return d;
+        }
+        if (!page && !watched) { try Open::tell("Downloading ", from_name, from, m, "…", TONE_MUTED); }
+        return d;
+    }
+
+    pub void drop(Download@ d) {
+        if (alive(try d.h)) { try Web::close(try d.h); }
+        if (alive(try d.join)) { try Run::stop(try d.join); try free d.join; }
+        if (try d.slot >= 0) { try taken[d.slot] = false; }
+        try Store::drop(try d.url); try Store::drop(try d.name); try Store::drop(try d.why);
+        try free d;
+    }
+
+    void failed(Download@ d, const byte[] why) {
+        if (try d.slot >= 0) { try taken[d.slot] = false; try d.slot = -1; }
+        if (alive(try d.h)) { try Web::close(try d.h); try d.h = null; }
+        for (int i = 0; i < try d.parts; i++) { int n = try part_name(d, i); file_remove(words) catch { } }
+        try d.done = true; try d.why = try Store::put(why, 0, try Bytes::length(why));
+        if (try d.watched) { return; }
+        int m = try Store::get(try d.name, name, 0, 1000);
+        byte line[300];
+        int at = try Bytes::put(line, 0, ": "); try Bytes::put(line, at, why);
+        try Open::tell("Could not open ", name, 0, m, line, TONE_WARNING);
+        try drop(d);
+    }
+
+    void finish(Download@ d, bool kept) {
+        try d.done = true;
+        if (try d.watched) { return; }
+        int n = try full_path(d.path, full); int m = try Store::get(try d.name, name, 0, 1000);
+        try Open::there(full, n, name, 0, m, kept);
+        try drop(d);
+    }
+
+    int part_name(Download@ d, int k) { fill(words, 0); int n = try Bytes::put(words, 0, d.path); n = try Bytes::put(words, n, "."); return try Bytes::put_number(words, n, k); }
+
+    // Asks for d.url.
+    void ask(Download@ d) {
+        fill(url, 0); fill(host, 0); fill(path, 0);
+        int n = try Store::get(try d.url, url, 0, 4000);
+        if (!(try Pictures::starts(url, 0, n, "https://"))) { try failed(d, "only https can be loaded"); return; }
+        int slash = 8;
+        while (slash < n && try url[slash] != '/' && try url[slash] != '?') { slash++; }
+        if (slash > 260) { try failed(d, "a strange address"); return; }
+        try Bytes::move(host, 0, url, 8, slash - 8);
+        path[0] = '/';
+        if (slash < n) { int skip = try url[slash] == '/' ? 1 : 0; try Bytes::move(path, 1, url, slash + skip, n - slash - skip); }
+        if (alive(try d.h)) { try Web::close(try d.h); }
+        try d.h = null;
+        try d.h = try Wire::open(host);
+        int at = 0;
+        if (try d.page != 0) { at = try Bytes::put(words, 0, "User-Agent: Mozilla/5.0\n"); }
+        else { at = try Bytes::put(words, 0, "User-Agent: "); at = try Agent::put(words, at); at = try Bytes::put(words, at, "\n"); }
+        try words[at] = 0;
+        try Web::start(try d.h, "GET", path, words, -1);
+        try d.heard = time_ms(); try d.got = 0;
+    }
+
+    pub void step() { for (Download@ d in Download) { move(d) catch (e) { if (e == OutOfBudget) { fail e; } if (alive(d)) { try failed(d, "it could not be written"); } } } }
+
+    void move(Download@ d) {
+        if (try d.done) { return; }
+        if (alive(try d.join)) {
+            if (!(try Run::over(try d.join))) { return; }
+            bool well = try d.join.status == 0;
+            try free d.join;
+            if (well) { try finish(d, false); } else { try failed(d, "it could not be written"); }
+            return;
+        }
+        if (try d.slot < 0) {
+            for (int i = 0; i < SLOTS; i++) { if (!(try taken[i])) { try taken[i] = true; try d.slot = i; break; } }
+            if (try d.slot >= 0) { try ask(d); }
+            return;
+        }
+        Http@ h = try d.h; int s = try d.slot; int took = 0;
+        while (took < 1048576) {
+            int n = try Web::read(h, parts[s], try d.got, PART);
+            if (n == 0) { break; }
+            took += n;
+            try d.got += n; try d.all += n; try d.heard = time_ms();
+            if (try d.got == PART && try d.page == 0) { try write(d); }
+        }
+        if (try h.state == HTTP_BODY && try d.told == 0) {
+            byte digits[24];
+            if (try Web::header(h, "content-length", digits) > 0 && try h.status == 200) { long v = 0; for (int i = 0; try digits[i] >= '0' && try digits[i] <= '9'; i++) { v = v * 10 + try digits[i] - '0'; } try d.size = v; }
+            try d.told = 1;
+        }
+        if (!(try d.watched) && try d.page == 0 && try d.size > 0 && took > 0 && try h.status == 200) { try progress(d); }
+        if (try d.watched && took > 0) { try App::redraw(); }
+        if (try h.state == HTTP_FAILED || time_ms() - try d.heard > 30000) { try failed(d, "the connection failed"); return; }
+        if (try h.state != HTTP_DONE) { return; }
+        int status = try h.status;
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) { try elsewhere(d); return; }
+        if (status != 200) {
+            byte why[64]; int at = try Bytes::put(why, 0, "Download failed: HTTP "); try Bytes::put_number(why, at, status);
+            try failed(d, why); return;
+        }
+        if (try d.page != 0) { try found(d); return; }
+        if (try d.got > 0) { try write(d); }
+        if (try d.parts == 0) { try failed(d, "it is empty"); return; }
+        try taken[s] = false; try d.slot = -1;
+        try Web::close(h); try d.h = null;
+        int n = try full_path(d.path, full);
+        n = try Bytes::put_number(full, n + 1, try d.parts);
+        // and what was not looked at for longest goes, down to 512 MB
+        try d.join = try Run::start("i=0; while [ $i -lt $2 ]; do cat \"$1.$i\" || exit 1; rm -f \"$1.$i\"; i=$((i+1)); done > \"$1.all\" && mv \"$1.all\" \"$1\" || exit 1; cd \"${1%/*}\" && ls -t | { t=0; while IFS= read -r f; do t=$((t + $(wc -c < \"$f\"))); [ $t -le 536870912 ] || rm -f \"./$f\"; done; }; exit 0", full, n, "", 0, 120000);
+    }
+
+    void write(Download@ d) {
+        int n = try part_name(d, try d.parts);
+        int s = try d.slot;
+        try file_write(words, parts[s], try d.got);
+        try d.parts += 1; try d.got = 0;
+    }
+
+    void progress(Download@ d) {
+        int part = try (int)(d.all * 100 / d.size);
+        if (part == try d.told) { return; }
+        try d.told = part;
+        int m = try Store::get(try d.name, name, 0, 1000);
+        byte line[96];
+        int at = try Bytes::put(line, 0, "… "); at = try Bytes::put_number(line, at, part); at = try Bytes::put(line, at, "% (");
+        at = try Sizes::put(line, at, try d.all); at = try Bytes::put(line, at, " / "); at = try Sizes::put(line, at, try d.size); try Bytes::put(line, at, ")");
+        try Open::tell("Downloading ", name, 0, m, line, TONE_MUTED);
+    }
+
+    void elsewhere(Download@ d) {
+        fill(url, 0);
+        int n = try Web::header(try d.h, "location", url);
+        try d.hops += 1;
+        if (n <= 0 || try d.hops > 5) { try failed(d, "it leads nowhere"); return; }
+        if (try url[0] == '/') {
+            byte whole[4400];
+            int at = try Bytes::put(whole, 0, "https://"); at = try Bytes::put(whole, at, d.h.host); try Bytes::move(whole, at, url, 0, n);
+            n += at; try Bytes::move(url, 0, whole, 0, n < 4096 ? n : 4096);
+        }
+        try Store::drop(try d.url); try d.url = try Store::put(url, 0, n);
+        try d.told = 0;
+        try ask(d);
+    }
+
+    // The page is here: its og:image is the GIF.
+    void found(Download@ d) {
+        int s = try d.slot; int n = try d.got; int from = -1;
+        for (int i = 0; i + 40 < n && from < 0; i++) {
+            if (try parts[s][i] != 'h' || !(try Bytes::same(parts[s], i, "https://media", 0, 13))) { continue; }
+            int k = i;
+            while (k < n && try parts[s][k] > ' ' && try parts[s][k] != '"' && try parts[s][k] != '\'' && try parts[s][k] != '<' && try parts[s][k] != '>' && try parts[s][k] != '?') { k++; }
+            if (k - i > 20 && k - i < 2000 && try Bytes::is(parts[s], k - 4, 4, ".gif")) { from = i; n = k; }
+        }
+        if (from < 0) { try failed(d, "Tenor lookup did not include a GIF URL."); return; }
+        try Store::drop(try d.url); try d.url = try Store::put(parts[s], from, n - from);
+        try d.page = 0; try d.told = 0; try d.all = 0;
+        try ask(d);
+    }
+}
+
+module Sizes {
+    // 512 B, 4.2 KB, 12 KB, 3.0 MB
+    pub int put(byte[] dst, int at, long n) { return try write(dst, at, n, 10); }
+    // 512 B, 4.2 KB, 12.3 KB, 3.0 MB
+    pub int exact(byte[] dst, int at, long n) { return try write(dst, at, n, 1024); }
+
+    int write(byte[] dst, int at, long n, int most) {        // most: from where on there are no tenths
+        if (n < 1024) { at = try Bytes::put_number(dst, at, n); return try Bytes::put(dst, at, " B"); }
+        long unit = n < 1048576 ? 1024L : n < 1073741824L ? 1048576L : 1073741824L;
+        long tenths = try (n * 10 + unit / 2) / unit;
+        if (tenths >= most * 10) { at = try Bytes::put_number(dst, at, (tenths + 5) / 10); }
+        else { at = try Bytes::put_number(dst, at, tenths / 10); try dst[at] = '.'; at = try Bytes::put_number(dst, at + 1, tenths % 10); }
+        return try Bytes::put(dst, at, unit == 1024L ? " KB" : unit == 1048576L ? " MB" : " GB");
+    }
+}
+
+module OpenWork : Works(20) { void begin() { } void step() { try Downloads::step(); } int due() { for (Download@ d in Download) { if (try d.slot < 0 && !(try d.done) && !alive(try d.join)) { return 10; } } return -1; } }

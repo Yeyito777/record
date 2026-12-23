@@ -56,7 +56,11 @@ module Run {
         while (true) {
             int n = pty_read(try r.pty, some) catch -1;
             if (n == 0) { break; }
-            if (n < 0) { try r.status = pty_status(try r.pty); try stop(r); return true; }
+            if (n < 0) {
+                if (pty_state(try r.pty) == PTY_RUNNING) { break; }         // it has let go of the terminal, but how it went is not known yet
+                try r.status = pty_status(try r.pty); try stop(r);
+                return true;
+            }
             int from = 0;
             if (!try r.ready) {
                 while (from < n && try some[from] != 1) { from++; }

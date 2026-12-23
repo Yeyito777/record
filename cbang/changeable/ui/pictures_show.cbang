@@ -247,7 +247,8 @@ module PictureWork : Works(10) {
     pub void begin() { try App::send("\e_Ga=d,d=A,q=2\e\\"); }           // what a dc before this one left behind
     // The terminal has said something about picture `id`: see Keys::said.
     pub void answer(int id) {
-        if (id >= PictureFilms::FIRST) { try PictureFilms::answer(id); }
+        if (id >= Watch::FIRST) { try Watch::answer(id); }
+        else if (id >= PictureFilms::FIRST) { try PictureFilms::answer(id); }
         else if (try Bytes::has(Keys::said, Keys::nsaid, "ENOENT")) { try PictureSender::missing(id); }
     }
     pub void step() { try PictureLoads::step(); try PictureChanges::step(); try PictureSender::step(); try PictureFilms::step(); try PictureFiles::step(); }

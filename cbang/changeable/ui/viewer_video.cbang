@@ -1,0 +1,204 @@
+// A video with its sound, in the same frame as a picture. st-play (st's own player) reads the file and
+// sends it to st at the pace the terminal can take; what passes between the two goes through here.
+module Watch : Overlays(11) {
+    pub const int FIRST = 0x75000000;
+    bool on; Download@ file; Running@ probe; Picture@ screen;       // screen: what stands for the video among the pictures
+    byte name[1024]; int nname; byte path[2048]; int npath; int wide; int tall; long lasts;
+    int pty; bool playing; bool paused; int state; long pos; int shown; int second;     // state: 0 loading, 1 playing, 2 over
+    byte passed[2097152]; int npassed; byte some[65536]; byte words[1024]; int numbers;
+
+    pub bool open() { return on; }
+
+    pub void begin(const byte[] url, int at, int n, const byte[] from_name, int from, int m, long size, int w, int h) {
+        try end();
+        nname = m < 1000 ? m : 1000;
+        try Bytes::move(name, 0, from_name, from, nname);
+        wide = w > 0 ? w : 1280; tall = h > 0 ? h : 720;
+        lasts = 0; pos = 0; shown = 0; second = -1; state = 0; paused = false; playing = false; npassed = 0;
+        file = try Downloads::fetch(url, at, n, from_name, from, m, size, false, true);
+        on = true;
+        try App::redraw();
+    }
+
+    pub void end() {
+        if (pty != 0) { pty_close(pty) catch { } pty = 0; }
+        if (alive(screen)) {
+            int n = try Bytes::put(words, 0, "\e_Ga=d,d=I,q=2,i="); n = try Bytes::put_number(words, n, try screen.id); n = try Bytes::put(words, n, "\e\\");
+            if (term_ok()) { try term_write(words, n); }
+            try free screen;
+        }
+        if (alive(file)) { try Downloads::drop(file); }
+        if (alive(probe)) { try Run::stop(probe); try free probe; }
+        on = false;
+        try App::redraw();
+    }
+
+    // It cannot be played here: the program that is set for it may.
+    void hand_over() { byte full[2048]; copy(full, path); int n = npath; try end(); try Open::there(full, n, name, 0, nname, false); }
+
+    pub void step() {
+        if (!on) { return; }
+        if (alive(file)) {
+            if (!(try file.done)) { return; }
+            if (try file.why != 0) {
+                byte why[300]; int at = try Bytes::put(why, 0, ": "); at = try Store::get(try file.why, why, at, 290); try why[at] = 0;
+                try end();
+                try Open::tell("Could not open ", name, 0, nname, why, TONE_WARNING);
+                return;
+            }
+            npath = try Downloads::full_path(file.path, path);
+            try Downloads::drop(file);
+            probe = try Run::start("ffprobe -v error -select_streams v:0 -show_entries stream=width,height:format=duration -of default=nw=1 \"$1\"", path, npath, "", 0, 15000);
+            return;
+        }
+        if (alive(probe)) {
+            if (!(try Run::over(probe))) { return; }
+            long w = try value("width="); long h = try value("height="); lasts = (try value("duration=")) * 1000000L;
+            try free probe;
+            if (w <= 0 || h <= 0) { try hand_over(); return; }
+            wide = (int)w; tall = (int)h;
+            try start();
+            return;
+        }
+        try pass();
+    }
+
+    // A number ffprobe wrote.
+    long value(const byte[] what) {
+        for (int i = 0; i + len(what) < try probe.n; i++) {
+            if (!(try Bytes::same(probe.said, i, what, 0, len(what)))) { continue; }
+            long v = 0;
+            for (int k = i + len(what); k < try probe.n && try probe.said[k] >= '0' && try probe.said[k] <= '9'; k++) { v = v * 10 + try probe.said[k] - '0'; }
+            return v;
+        }
+        return 0;
+    }
+
+    Rect inside(Rect all) { return try Pictures::grown_box(wide, tall, all.w - 8, all.h - 6, 1000.0); }
+
+    void start() {
+        numbers++;
+        screen = try new Picture;
+        try screen.id = FIRST + numbers; try screen.w = wide; try screen.h = tall; try screen.state = PICTURE_READY;
+        Rect all; all.w = Screen::cols; all.h = Screen::rows;
+        Rect r = try inside(all);
+        fill(words, 0);
+        int n = try Bytes::put(words, 0, "sh") + 1; n = try Bytes::put(words, n, "-c") + 1;
+        n = try Bytes::put(words, n, "stty raw -echo; exec st-play --pipe --id "); n = try Bytes::put_number(words, n, try screen.id);
+        n = try Bytes::put(words, n, " --size "); n = try Bytes::put_number(words, n, r.w * try Pictures::cell_w()); n = try Bytes::put(words, n, "x"); n = try Bytes::put_number(words, n, r.h * try Pictures::cell_h());
+        n = try Bytes::put(words, n, " \"$1\" 2>/dev/null") + 1; n = try Bytes::put(words, n, "sh") + 1;
+        if (n + npath > len(words)) { try hand_over(); return; }
+        try Bytes::move(words, n, path, 0, npath);
+        pty = pty_open(words, n + npath, "", 0, "", 80, 24) catch 0;
+        if (pty == 0) { try hand_over(); }
+        try App::redraw();
+    }
+
+    // Hands on what st-play has for the terminal, up to where another code may stand: not within a packet that takes several.
+    void pass() {
+        if (pty == 0) { return; }
+        bool over = false;
+        while (npassed + len(some) <= len(passed)) {
+            int n = pty_read(pty, some) catch -1;
+            if (n < 0) { over = true; }
+            if (n <= 0) { break; }
+            try Bytes::move(passed, npassed, some, 0, n);
+            npassed += n;
+        }
+        if (!(try PictureSender::busy()) && npassed > 0) {
+            int good = 0; int from = 0;
+            while (from + 3 <= npassed) {
+                int stop = from; bool going_on = false; bool head = true;
+                while (stop + 1 < npassed && !(try passed[stop] == 27 && try passed[stop + 1] == '\\')) {
+                    if (try passed[stop] == ';') { head = false; }
+                    if (head && try passed[stop] == 'm' && try passed[stop + 1] == '=' && stop + 2 < npassed && try passed[stop + 2] == '1') { going_on = true; }
+                    stop++;
+                }
+                if (stop + 1 >= npassed) { break; }
+                if (!playing && try Bytes::has_in(passed, from, stop, "k=o")) { playing = true; try screen.there = true; try App::redraw(); }
+                from = stop + 2;
+                if (!going_on) { good = from; }
+            }
+            if (good > 0) {
+                if (term_ok()) { try term_write(passed, good); }
+                for (int i = good; i < npassed; i++) { try passed[i - good] = try passed[i]; }
+                npassed -= good;
+            }
+        }
+        if (over) { pty_close(pty) catch { } pty = 0; if (shown == 0) { try hand_over(); } else { state = 2; try App::redraw(); } }
+    }
+
+    void tell(const byte[] what) {
+        if (pty == 0) { return; }
+        byte line[64];
+        int n = try Bytes::put(line, 0, "\e_!"); n = try Bytes::put(line, n, what); n = try Bytes::put(line, n, "\e\\");
+        try pty_write(pty, line, n);
+    }
+
+    // The terminal said something about it, which is for st-play; we only look at where it is.
+    pub void answer(int id) {
+        if (pty == 0 || !alive(screen) || try screen.id != id) { return; }
+        try pty_write(pty, "\e_", 2); try pty_write(pty, Keys::said, Keys::nsaid); try pty_write(pty, "\e\\", 2);
+        long at = try PictureFilms::field("pos=");
+        if (at >= 0) { pos = at; }
+        long frames = try PictureFilms::field("shown=");
+        if (frames > 0) { shown = (int)frames; }
+        int was = state; bool held = paused;
+        if (try Bytes::has(Keys::said, Keys::nsaid, "state=ended")) { state = 2; }
+        else if (try Bytes::has(Keys::said, Keys::nsaid, "state=playing")) { state = 1; paused = false; }
+        else if (try Bytes::has(Keys::said, Keys::nsaid, "state=paused")) { state = 1; paused = true; }
+        else if (try Bytes::has(Keys::said, Keys::nsaid, "state=")) { state = 0; }
+        int now = (int)(pos / 1000000L);
+        if (now != second || was != state || held != paused) { second = now; try App::redraw(); }
+    }
+
+    pub void key(Input e) {
+        if (e.phase == KEY_UP || e.kind != IN_KEY) { return; }
+        if (e.key == Keys::ESCAPE || e.key == Keys::ENTER || e.text == 'q') { try end(); return; }
+        if (e.text == ' ' || e.text == 'p') { try tell("toggle"); }
+        if (e.text == 'l' || e.key == Keys::RIGHT) { try tell("skip 5"); }
+        if (e.text == 'h' || e.key == Keys::LEFT) { try tell("skip -5"); }
+    }
+    pub void mouse(Input e, Hit h) { }
+
+    // m:ss, or h:mm:ss
+    int clock(int n, long us) {
+        int s = (int)(us / 1000000L);
+        int hours = s / 3600; int minutes = s / 60 % 60; s = s % 60;
+        if (hours > 0) { n = try Bytes::put_number(words, n, hours); n = try Bytes::put(words, n, minutes < 10 ? ":0" : ":"); }
+        n = try Bytes::put_number(words, n, minutes);
+        n = try Bytes::put(words, n, s < 10 ? ":0" : ":");
+        return try Bytes::put_number(words, n, s);
+    }
+
+    int status(bool tight) {
+        int n = 0;
+        if (alive(file)) {
+            n = try Bytes::put(words, 0, "Downloading video…");
+            if (try file.size > 0 && try file.all > 0) { try words[n] = ' '; n = try Bytes::put_number(words, n + 1, try file.all * 100 / file.size); n = try Bytes::put(words, n, "%"); }
+            return try Bytes::put(words, n, " · Esc to close");
+        }
+        if (shown == 0) { return try Bytes::put(words, 0, tight ? "Loading…" : "Loading video… · Esc to close"); }
+        if (state != 2) { n = try Bytes::put(words, 0, state == 0 ? "⋯ " : paused ? "❚❚ " : "▶ "); }
+        n = try clock(n, pos);
+        if (lasts > 0) { n = try Bytes::put(words, n, tight ? "/" : " / "); n = try clock(n, lasts); }
+        if (tight) { return try Bytes::put(words, n, state == 2 ? " · Space again" : state == 0 ? "" : paused ? " · Space" : " · Space · h/l"); }
+        if (state == 2) { return try Bytes::put(words, n, " · Space: play again · Esc to close"); }
+        return try Bytes::put(words, n, paused ? " · Space: play · h / l: seek · Esc to close" : " · Space: pause · h / l: seek · Esc to close");
+    }
+
+    pub void draw(Rect all, Rect chat, int prompt_row) {
+        Band none; Screen::pane = none;
+        if (all.w < 9 || all.h < 7) { try ViewerFrame::tiny(all); return; }
+        Rect r = try inside(all);
+        byte title[1200];
+        try Bytes::move(title, 0, name, 0, nname);
+        int m = try Bytes::put(title, nname, " · "); m = try Bytes::put_number(title, m, wide); m = try Bytes::put(title, m, "×"); m = try Bytes::put_number(title, m, tall);
+        int n = try status(false);
+        if (try Width::of(words, 0, n) > r.w + 2) { n = try status(true); }
+        r = try ViewerFrame::draw(all, r, title, m, words, n);
+        if (alive(screen)) { try Pictures::place(screen, r.row, r.col, r.h, r.w, false); }
+    }
+}
+
+module WatchWork : Works(21) { void begin() { } void step() { try Watch::step(); } int due() { return -1; } }

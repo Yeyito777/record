@@ -25,7 +25,7 @@ module PictureFilms {
     pub const int FIRST = 0x6f000000; const int PROBE = 0x6ffffffd; const int VIDEO = 0x74000000;
     const long AHEAD = 2000000L; const int WINDOW = 16384; const int BUDGET = 32768;      // bytes a second for all, and at once
     const int GUESS = 10240;                                        // what one costs before that is known
-    pub bool able;                                                  // the terminal can do it
+    pub bool able; bool begun;                                                 // the terminal can do it
     Film films[MOST]; FilmPacket packets[MOST][PACKETS]; byte bytes[MOST][ROOM];
     Picture@ offered[*]; int offered_in; Picture@ wanted[MOST]; int nwanted;
     int opened; int seq; float tokens; int tokens_at;
@@ -33,7 +33,7 @@ module PictureFilms {
     byte code[262144]; int n; byte text[128];
     pub int rounds;
 
-    pub void begin() { try App::send("\e_Ga=v,i=1879048189,k=c\e\\"); }       // PROBE
+    void begin() { begun = true; try App::send("\e_Ga=v,i=1879048189,k=c\e\\"); }       // PROBE
 
     int find(Picture@ still) { for (int i = 0; i < MOST; i++) { if (try films[i].phase != FILM_NONE && try films[i].still == still) { return i; } } return -1; }
 
@@ -81,6 +81,7 @@ module PictureFilms {
     bool is_wanted(Picture@ p) { for (int i = 0; i < nwanted; i++) { if (try wanted[i] == p) { return true; } } return false; }
 
     pub void step() {
+        if (!begun) { try begin(); }
         if (!able) { return; }
         int time = time_ms();
         if (try Glide::moving()) { App::touched = time; }
