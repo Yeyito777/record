@@ -1,0 +1,100 @@
+// A picture, or a video, over everything else and as large as the terminal allows.
+//
+//     try Viewer::begin();                                                // the pictures of one message
+//     try Viewer::add(small, url, at, n, name, from, m, wide, tall);      // small: how the chat has it, to be seen until all of it is here; or null
+//     ...
+//     try Viewer::show(which);
+struct Viewed { Picture@ small; int url; int name; int wide; int tall; }
+
+module Viewer : Overlays(10) {
+    const int EDGE = 4;                             // columns, and rows, that belong to the frame around the picture
+    Viewed all[*]; int which; bool on;
+    byte words[4096]; byte title[2048];
+
+    pub bool open() { return on; }
+
+    pub void begin() {
+        for (int i = 0; i < len(all); i++) { try Store::drop(try all[i].url); try Store::drop(try all[i].name); }
+        try resize(all, 0);
+        on = false;
+    }
+
+    pub void add(Picture@ small, const byte[] url, int at, int n, const byte[] name, int from, int m, int wide, int tall) {
+        Viewed v; v.small = small; v.wide = wide; v.tall = tall;
+        v.url = try Store::put(url, at, n); v.name = try Store::put(name, from, m);
+        try push(all, v);
+    }
+
+    pub void show(int k) { on = k >= 0 && k < len(all); which = k; try App::redraw(); }
+
+    pub void key(Input e) {
+        if (e.phase == KEY_UP || e.kind != IN_KEY) { return; }
+        if (e.key == Keys::ESCAPE || e.key == Keys::ENTER) { try begin(); return; }
+        int to = which + (e.key == Keys::RIGHT || e.text == 'l' ? 1 : e.key == Keys::LEFT || e.text == 'h' ? -1 : 0);
+        if (to >= 0 && to < len(all)) { which = to; }
+    }
+    pub void mouse(Input e, Hit h) { }
+
+    pub void draw(Rect screen, Rect chat, int prompt_row) {
+        Viewed v = try all[which];
+        Band none; Screen::pane = none;                                     // or the chat's edges would cut this picture off as well
+        int cols = screen.w - 8; int rows = screen.h - 6;
+        if (cols < 1 || rows < 1) { try ViewerFrame::tiny(screen); return; }
+        bool known = v.wide > 0 && v.tall > 0;
+        if (!known && alive(v.small)) { v.wide = try v.small.w; v.tall = try v.small.h; }
+        Rect r = try Pictures::grown_box(v.wide, v.tall, cols, rows, known ? 1.0 : 1000.0);
+        if (r.w == 0) { r.w = cols < 40 ? cols : 40; r.h = rows < 10 ? rows : 10; }
+        int n = try Store::get(v.url, words, 0, len(words));
+        Picture@ p = try Pictures::fitting(words, 0, n, v.wide, v.tall, r);
+        bool all_here = alive(p) && try p.there;
+        bool failed = !alive(p) || try p.state == PICTURE_FAILED;
+
+        n = try Store::get(v.name, title, 0, 1800);
+        if (v.wide > 0) {
+            n = try Bytes::put(title, n, " · "); n = try Bytes::put_number(title, n, v.wide);
+            n = try Bytes::put(title, n, "×"); n = try Bytes::put_number(title, n, v.tall);
+        }
+        if (len(all) > 1) {
+            n = try Bytes::put(title, n, " · "); n = try Bytes::put_number(title, n, which + 1);
+            n = try Bytes::put(title, n, " / "); n = try Bytes::put_number(title, n, len(all));
+        }
+        int m = try Bytes::put(words, 0, all_here ? "Enter or Esc to close" : failed ? "Preview only · Enter / Esc close" : "Loading full image · Esc to close");
+        if (len(all) > 1) { m = try Bytes::put(words, m, " · h / l: previous / next"); }
+        r = try ViewerFrame::draw(screen, r, title, n, words, m);
+        try Pictures::place(all_here ? p : v.small, r.row, r.col, r.h, r.w, false);
+    }
+}
+
+// The frame around it: a border, what it is called above, and what goes on below.
+module ViewerFrame {
+    // Returns where the inside of it, of h x w cells, is.
+    pub Rect draw(Rect screen, Rect inside, const byte[] above, int nabove, const byte[] below, int nbelow) {
+        int w = inside.w + 4; int h = inside.h + 4;
+        int row = screen.row + (screen.h - h) / 2; int col = screen.col + (screen.w - w) / 2;
+        Pen edge = try Theme::on(Theme::accent, Theme::side);
+        try Screen::block(row, col, h, w, edge);
+        try Screen::cell(row, col, 0x256d, 1, edge); try Screen::repeat(row, col + 1, 0x2500, w - 2, edge); try Screen::cell(row, col + w - 1, 0x256e, 1, edge);
+        for (int y = row + 1; y < row + h - 1; y++) { try Screen::cell(y, col, 0x2502, 1, edge); try Screen::cell(y, col + w - 1, 0x2502, 1, edge); }
+        try Screen::cell(row + h - 1, col, 0x2570, 1, edge); try Screen::repeat(row + h - 1, col + 1, 0x2500, w - 2, edge); try Screen::cell(row + h - 1, col + w - 1, 0x256f, 1, edge);
+        try centred(row + 1, col + 1, w - 2, above, nabove, try Theme::on(Theme::text, Theme::side));
+        try centred(row + h - 2, col + 1, w - 2, below, nbelow, try Theme::on(Theme::muted, Theme::side));
+        inside.row = row + 2; inside.col = col + 2;
+        return inside;
+    }
+
+    void centred(int row, int col, int w, const byte[] words, int n, Pen p) {
+        int wide = try Width::of(words, 0, n);
+        try Screen::short_text(row, col + (wide < w ? (w - wide) / 2 : 0), words, 0, n, w, p);
+    }
+
+    // For a terminal that has no room for it.
+    pub void tiny(Rect r) {
+        Pen p = try Theme::on(Theme::warning, Theme::side);
+        for (int i = 0; i < 3 && i < r.h; i++) {
+            try Screen::block(r.row + i, r.col, 1, r.w, p);
+            if (i == 0) { try Screen::say(r.row, r.col, "Image viewer", p); }
+            if (i == 1) { try Screen::say(r.row + 1, r.col, "Resize terminal", p); }
+            if (i == 2) { try Screen::say(r.row + 2, r.col, "Enter / Esc close", p); }
+        }
+    }
+}
