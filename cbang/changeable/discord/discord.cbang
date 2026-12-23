@@ -1,0 +1,522 @@
+// What dc does with Discord: takes in the news, asks for messages, and sends,
+// edits, deletes and marks as read. Each thing asked for shows at once and is
+// put right when the answer, or the news of it, comes.
+
+const int PAGE = 50;                    // messages asked for at a time
+const int KEEP = 2000;                  // messages of one channel held at most
+
+struct Ack { Channel@ channel; int due; }
+
+module Discord {
+    pub byte notice[512]; pub int notices;      // the last thing the user should be told, and how many there were
+    pub bool token_changed;                     // Discord gave us a new one, to be kept for next time
+    byte text[65536]; byte path[2048]; byte body[262144];
+    Json1 small[4096]; JsonReader@ reader;
+    long last_nonce;
+    int typed_at; long typed_in;
+
+    pub void step() {
+        try Api::step();
+        try Live::step();
+        int now = time_ms();
+        for (Ack@ a in Ack) {
+            if (now - try a.due < 0) { continue; }
+            if (alive(try a.channel)) { try ack(try a.channel); }
+            try free a;
+        }
+        for (Typing@ t in Typing) { if (now - try t.until >= 0) { try free t; Model::changed++; } }
+    }
+
+    // ---- being told ----
+
+    void tell(const byte[] what) { fill(notice, 0); copy(notice, what); notices++; Model::changed++; }
+
+    // The last answer was a refusal: says so in Discord's own words, if it gave any.
+    void refused(const byte[] what, int status, const Json1[] list, const byte[] src) {
+        byte note[512];
+        int at = try Bytes::put(note, 0, what);
+        at = try Bytes::put(note, at, ": ");
+        int message = try Json::get(list, src, 1, "message");
+        if (status == 0) { at = try Bytes::put(note, at, "no answer from Discord"); }
+        else if (status == 401) { at = try Bytes::put(note, at, "Discord rejected the token"); }
+        else if (try Json::get(list, src, 1, "captcha_key") != 0) { at = try Bytes::put(note, at, "Discord asks for a CAPTCHA"); }
+        else if (message != 0) { at = try Json::text(list, src, message, note, at, len(note) - 1); }
+        else { at = try Bytes::put(note, at, "Discord returned "); at = try Bytes::put_number(note, at, status); }
+        try tell(note);
+    }
+
+    // ---- paths ----
+
+    int route(const byte[] a, long id, const byte[] b) {
+        fill(path, 0);
+        int at = try Bytes::put(path, 0, "/api/v9");
+        at = try Bytes::put(path, at, a);
+        at = try Bytes::put_number(path, at, id);
+        return try Bytes::put(path, at, b);
+    }
+
+    // ---- messages ----
+
+    // Asks for the newest messages, if we do not have them.
+    pub void load(Channel@ c) {
+        if (try c.asking || (try c.held && !(try c.stale))) { return; }
+        try route("/channels/", try c.id, "/messages?limit=50");
+        Call@ a = try Api::ask(CALL_NEWEST, "GET", path, "", 0);
+        try a.about = c.id;
+        try c.asking = true;
+    }
+
+    // Asks for the ones before the oldest we have.
+    pub void older(Channel@ c) {
+        if (try c.asking || try c.begun || !(try c.held) || try c.oldest == null) { return; }
+        int at = try route("/channels/", try c.id, "/messages?limit=50&before=");
+        try Bytes::put_number(path, at, try c.oldest.id);
+        Call@ a = try Api::ask(CALL_OLDER, "GET", path, "", 0);
+        try a.about = c.id;
+        try c.asking = true;
+    }
+
+    void page(Channel@ c, const Json1[] list, const byte[] src, bool newest) {
+        int n = try Json::count(list, 1);
+        long low = 0;
+        int each = try Json::first(list, 1);
+        if (newest) {
+            // what we held is of use only if this page reaches back to it
+            int v = each;
+            while (v != 0) { low = try Json::id(list, src, try Json::get(list, src, v, "id")); v = try Json::next(list, v); }
+            long high = 0;
+            for (Message@ m = try c.newest; m != null; m = try m.older) { if (try m.state == MESSAGE_SENT) { high = try m.id; break; } }
+            if (n == PAGE && high < low) {
+                Message@ m = try c.oldest;
+                while (m != null) { Message@ after = try m.newer; if (try m.state == MESSAGE_SENT) { try Model::drop_message(m); } m = after; }
+                try c.begun = false;
+            } else {                            // and one of them that is missing from it was deleted meanwhile
+                Message@ m = try c.newest;
+                while (m != null && (try m.id >= low || n < PAGE)) {
+                    Message@ before = try m.older;
+                    try m.gone = try m.state == MESSAGE_SENT;
+                    m = before;
+                }
+            }
+        }
+        while (each != 0) {
+            Message@ m = try Model::message_from(list, src, each);
+            if (m != null) { try m.gone = false; try know(m); }
+            each = try Json::next(list, each);
+        }
+        if (newest) {
+            Message@ m = try c.newest;
+            while (m != null) { Message@ before = try m.older; if (try m.gone) { try Model::drop_message(m); } m = before; }
+            try c.held = true; try c.stale = false;
+        }
+        if (n < PAGE) { try c.begun = true; }
+        Model::changed++;
+    }
+
+    // In a server people have other names and colours, which old messages do not carry.
+    void know(Message@ m) {
+        Guild@ g = try m.channel.guild; User@ u = try m.author;
+        if (g == null || !alive(u) || try Model::member(g, u) != null) { return; }
+        try Live::who(g, u);
+    }
+
+    long nonce() {
+        long n = (utc_ms() - 1420070400000L) << 22;
+        if (n <= last_nonce) { n = last_nonce + 1; }
+        last_nonce = n;
+        return n;
+    }
+
+    // Parses `text` into `small`.
+    void read_small(int n) {
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        if (!(try Json::parse(reader, text, small, len(small)))) { fail TooBig; }
+    }
+
+    // Shows a message as being sent, and sends it. `to`: the one it answers, or null.
+    pub Message@ send(Channel@ c, const byte[] words, int n, Message@ to, bool ping) {
+        long id = try nonce();
+        int at = try Bytes::put(text, 0, "{\"id\":\"");
+        at = try Bytes::put_number(text, at, id);
+        at = try Bytes::put(text, at, "\",\"channel_id\":\"");
+        at = try Bytes::put_number(text, at, try c.id);
+        at = try Bytes::put(text, at, "\",\"type\":0,\"author\":{\"id\":\"");
+        at = try Bytes::put_number(text, at, Model::me == null ? 0L : try Model::me.id);
+        at = try Bytes::put(text, at, "\"},\"content\":");
+        at = try Json::put(text, at, words, 0, n);
+        if (alive(to)) {
+            at = try Bytes::put(text, at, ",\"message_reference\":{\"message_id\":\"");
+            at = try Bytes::put_number(text, at, try to.id);
+            at = try Bytes::put(text, at, "\",\"channel_id\":\"");
+            at = try Bytes::put_number(text, at, try to.channel.id);
+            if (alive(try c.guild)) {
+                at = try Bytes::put(text, at, "\",\"guild_id\":\"");
+                at = try Bytes::put_number(text, at, try c.guild.id);
+            }
+            at = try Bytes::put(text, at, ping ? "\"}" : "\"},\"allowed_mentions\":{\"parse\":[\"users\",\"roles\",\"everyone\"],\"replied_user\":false}");
+        }
+        at = try Bytes::put(text, at, "}");
+        try read_small(at);
+        long before = try c.last;
+        Message@ m = try Model::message_from(small, text, 1);
+        try c.last = before;                    // it is not one of Discord's yet
+        try post(m);
+        typed_in = 0;
+        return m;
+    }
+
+    // Sends one that is not Discord's yet, for the first time or once more.
+    pub void post(Message@ m) {
+        if (try m.state == MESSAGE_SENDING) { return; }
+        int n = try Store::get(try m.raw, text, 0, len(text));
+        try read_small(n);
+        int at = try Bytes::put(body, 0, "{\"content\":");
+        at = try copy_value(at, "content");
+        at = try Bytes::put(body, at, ",\"tts\":false,\"nonce\":\"");
+        at = try Bytes::put_number(body, at, try m.id);
+        at = try Bytes::put(body, at, "\"");
+        if (try Json::get(small, text, 1, "message_reference") != 0) {
+            at = try Bytes::put(body, at, ",\"message_reference\":");
+            at = try copy_value(at, "message_reference");
+        }
+        if (try Json::get(small, text, 1, "allowed_mentions") != 0) {
+            at = try Bytes::put(body, at, ",\"allowed_mentions\":");
+            at = try copy_value(at, "allowed_mentions");
+        }
+        at = try Bytes::put(body, at, "}");
+        try route("/channels/", try m.channel.id, "/messages");
+        Call@ a = try Api::ask(CALL_SEND, "POST", path, body, at);
+        try a.about = m.channel.id; try a.more = m.id;
+        try m.state = MESSAGE_SENDING;
+        Model::changed++;
+    }
+
+    int copy_value(int at, const byte[] name) {
+        int v = try Json::get(small, text, 1, name);
+        int from = try small[v].kind == JSON_TEXT ? try small[v].at - 1 : try small[v].at;
+        int n = try Model::span(small, text, v) - from;
+        try Bytes::move(body, at, text, from, n);
+        return at + n;
+    }
+
+    pub void edit(Message@ m, const byte[] words, int n) {
+        int at = try Bytes::put(body, 0, "{\"content\":");
+        at = try Json::put(body, at, words, 0, n);
+        at = try Bytes::put(body, at, "}");
+        try message_route(m);
+        Call@ a = try Api::ask(CALL_EDIT, "PATCH", path, body, at);
+        try a.about = m.channel.id; try a.more = m.id;
+    }
+
+    pub void delete(Message@ m) {
+        if (try m.state != MESSAGE_SENT) { try Model::drop_message(m); return; }
+        try message_route(m);
+        Call@ a = try Api::ask(CALL_DELETE, "DELETE", path, "", 0);
+        try a.about = m.channel.id; try a.more = m.id;
+    }
+
+    int message_route(Message@ m) {
+        int at = try route("/channels/", try m.channel.id, "/messages/");
+        return try Bytes::put_number(path, at, try m.id);
+    }
+
+    // id is 0 for an ordinary emoji, whose name is itself.
+    pub void react(Message@ m, long id, const byte[] name, int n, bool on) {
+        int at = try Bytes::put(text, 0, "{\"id\":");
+        if (id == 0) { at = try Bytes::put(text, at, "null"); }
+        else { at = try Bytes::put(text, at, "\""); at = try Bytes::put_number(text, at, id); at = try Bytes::put(text, at, "\""); }
+        at = try Bytes::put(text, at, ",\"name\":");
+        at = try Json::put(text, at, name, 0, n);
+        at = try Bytes::put(text, at, "}");
+        try read_small(at);
+        try Model::reacted(m, small, text, 1, on ? 1 : -1, true);
+        at = try message_route(m);
+        at = try Bytes::put(path, at, "/reactions/");
+        for (int i = 0; i < n; i++) {
+            int c = try name[i];
+            bool plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == '~';
+            if (plain) { try path[at] = (byte)c; at++; continue; }
+            int high = c >> 4; int low = c & 15;
+            try path[at] = '%';
+            try path[at + 1] = (byte)(high < 10 ? '0' + high : 'A' + high - 10);
+            try path[at + 2] = (byte)(low < 10 ? '0' + low : 'A' + low - 10);
+            at += 3;
+        }
+        if (id != 0) { at = try Bytes::put(path, at, "%3A"); at = try Bytes::put_number(path, at, id); }
+        try Bytes::put(path, at, "/@me");
+        Call@ a = try Api::ask(CALL_REACT, on ? "PUT" : "DELETE", path, "", 0);
+        try a.about = m.channel.id; try a.more = m.id;
+    }
+
+    // Everything in the channel has been seen. Discord hears of it once in a while, not for each message.
+    pub void read(Channel@ c) {
+        if (try c.mentions == 0 && !(try Model::unread(c))) { return; }
+        try c.read = c.last; try c.mentions = 0;
+        Model::changed++;
+        for (Ack@ a in Ack) { if (try a.channel == c) { return; } }
+        Ack@ a = try new Ack;
+        try a.channel = c; try a.due = time_ms() + 500;
+    }
+
+    void ack(Channel@ c) {
+        if (try c.read == 0) { return; }
+        int at = try route("/channels/", try c.id, "/messages/");
+        at = try Bytes::put_number(path, at, try c.read);
+        try Bytes::put(path, at, "/ack");
+        at = try Bytes::put(body, 0, "{\"last_viewed\":");
+        at = try Bytes::put_number(body, at, (utc_ms() - 1420070400000L) / 86400000 + 1);
+        at = try Bytes::put(body, at, ",\"token\":null}");
+        Call@ a = try Api::ask(CALL_READ, "POST", path, body, at);
+        try a.about = c.id; try a.more = c.read;
+    }
+
+    // Some last messages cannot be marked by themselves; this way always works.
+    void ack_bulk(long channel, long message) {
+        int at = try Bytes::put(body, 0, "{\"read_states\":[{\"channel_id\":\"");
+        at = try Bytes::put_number(body, at, channel);
+        at = try Bytes::put(body, at, "\",\"message_id\":\"");
+        at = try Bytes::put_number(body, at, message);
+        at = try Bytes::put(body, at, "\",\"read_state_type\":0}]}");
+        try Api::ask(CALL_OTHER, "POST", "/api/v9/read-states/ack-bulk", body, at);
+    }
+
+    // We are writing something there.
+    pub void typing(Channel@ c) {
+        int now = time_ms();
+        if (typed_in == try c.id && now - typed_at < 8000) { return; }
+        typed_in = try c.id; typed_at = now;
+        try route("/channels/", try c.id, "/typing");
+        try Api::ask(CALL_TYPING, "POST", path, "", 0);
+    }
+
+    // ---- answers ----
+
+    // status is 0 when none came.
+    pub void answered(Call@ a, int status, const Json1[] list, const byte[] src) {
+        CallKind k = try a.kind;
+        bool good = status >= 200 && status < 300;
+        if (k == CALL_GATEWAY) { try Live::found(list, src, good); return; }
+        Channel@ c = try Model::channel(try a.about);
+        Message@ m = try Model::message(try a.more);
+        if (k == CALL_NEWEST || k == CALL_OLDER) {
+            if (!alive(c)) { return; }
+            try c.asking = false;
+            if (good) { try page(c, list, src, k == CALL_NEWEST); return; }
+            if (k == CALL_NEWEST) { try c.held = true; try c.stale = false; }      // or it would be asked for forever
+            try refused("Could not load messages", status, list, src);
+        } else if (k == CALL_SEND) {
+            if (good) {
+                if (alive(m)) { try Model::drop_message(m); }
+                Message@ real = try Model::message_from(list, src, 1);
+                if (real != null) { try c.read = c.last; }
+                return;
+            }
+            if (alive(m)) { try m.state = MESSAGE_FAILED; }
+            try refused("Not sent", status, list, src);
+        } else if (k == CALL_EDIT) {
+            if (good) { try Model::message_from(list, src, 1); } else { try refused("Not edited", status, list, src); }
+        } else if (k == CALL_DELETE) {
+            if (good || status == 404) { if (alive(m)) { try Model::drop_message(m); } } else { try refused("Not deleted", status, list, src); }
+        } else if (k == CALL_REACT) {
+            if (!good) { try refused("No reaction", status, list, src); if (alive(c)) { try c.stale = true; } }
+        } else if (k == CALL_READ) { if (!good) { try ack_bulk(try a.about, try a.more); } }
+    }
+
+    // ---- news ----
+
+    long id_of(const Json1[] list, const byte[] src, int d, const byte[] name) { return try Json::id(list, src, try Json::get(list, src, d, name)); }
+
+    pub void news(const Json1[] list, const byte[] src, int t, int d) {
+        Guild@ g = try Model::guild(try id_of(list, src, d, "guild_id"));
+        if (!alive(g)) { g = null; }
+        Channel@ c = try Model::channel(try id_of(list, src, d, "channel_id"));
+        if (!alive(c)) { c = null; }
+        if (try Json::is(list, src, t, "MESSAGE_CREATE")) { if (c != null) { try arrived(c, list, src, d); } }
+        else if (try Json::is(list, src, t, "MESSAGE_UPDATE")) { try Model::patch(list, src, d); }
+        else if (try Json::is(list, src, t, "MESSAGE_DELETE")) { try gone(try id_of(list, src, d, "id")); }
+        else if (try Json::is(list, src, t, "MESSAGE_DELETE_BULK")) {
+            int one = try Json::first(list, try Json::get(list, src, d, "ids"));
+            while (one != 0) { try gone(try Json::id(list, src, one)); one = try Json::next(list, one); }
+        }
+        else if (try Json::is(list, src, t, "MESSAGE_REACTION_ADD")) { try reaction(list, src, d, 1); }
+        else if (try Json::is(list, src, t, "MESSAGE_REACTION_REMOVE")) { try reaction(list, src, d, -1); }
+        else if (try Json::is(list, src, t, "MESSAGE_REACTION_REMOVE_EMOJI") || try Json::is(list, src, t, "MESSAGE_REACTION_REMOVE_ALL")) {
+            try Model::reacted(try Model::message(try id_of(list, src, d, "message_id")), list, src, try Json::get(list, src, d, "emoji"), 0, false);
+        }
+        else if (try Json::is(list, src, t, "MESSAGE_REACTION_ADD_MANY")) {
+            Message@ m = try Model::message(try id_of(list, src, d, "message_id"));
+            int one = try Json::first(list, try Json::get(list, src, d, "reactions"));
+            while (one != 0) {
+                int who = try Json::first(list, try Json::get(list, src, one, "users"));
+                while (who != 0) {
+                    try Model::reacted(m, list, src, try Json::get(list, src, one, "emoji"), 1, try is_me(try Json::id(list, src, who)));
+                    who = try Json::next(list, who);
+                }
+                one = try Json::next(list, one);
+            }
+        }
+        else if (try Json::is(list, src, t, "MESSAGE_ACK")) {
+            if (c != null) {
+                try c.read = try id_of(list, src, d, "message_id");
+                try c.mentions = try Json::number(list, src, try Json::get(list, src, d, "mention_count"));
+                Model::changed++;
+            }
+        }
+        else if (try Json::is(list, src, t, "TYPING_START")) { if (c != null) { try types(g, c, list, src, d); } }
+        else if (try Json::is(list, src, t, "CHANNEL_CREATE") || try Json::is(list, src, t, "CHANNEL_UPDATE")
+                 || try Json::is(list, src, t, "THREAD_CREATE") || try Json::is(list, src, t, "THREAD_UPDATE")) {
+            if (try Model::channel_from(null, list, src, d) != null && g != null) { try Model::permissions(g); }
+        }
+        else if (try Json::is(list, src, t, "CHANNEL_DELETE") || try Json::is(list, src, t, "THREAD_DELETE")) {
+            Channel@ old = try Model::channel(try id_of(list, src, d, "id"));
+            if (alive(old)) { try Model::drop_channel(old); }
+        }
+        else if (try Json::is(list, src, t, "THREAD_LIST_SYNC")) {
+            int one = try Json::first(list, try Json::get(list, src, d, "threads"));
+            while (one != 0) { try Model::channel_from(g, list, src, one); one = try Json::next(list, one); }
+            one = try Json::first(list, try Json::get(list, src, d, "members"));
+            while (one != 0) { try joined(try id_of(list, src, one, "id"), true); one = try Json::next(list, one); }
+            if (g != null) { try Model::permissions(g); }
+        }
+        else if (try Json::is(list, src, t, "THREAD_MEMBER_UPDATE")) { try joined(try id_of(list, src, d, "id"), true); }
+        else if (try Json::is(list, src, t, "THREAD_MEMBERS_UPDATE")) {
+            int one = try Json::first(list, try Json::get(list, src, d, "added_members"));
+            while (one != 0) { if (try is_me(try id_of(list, src, one, "user_id"))) { try joined(try id_of(list, src, d, "id"), true); } one = try Json::next(list, one); }
+            one = try Json::first(list, try Json::get(list, src, d, "removed_member_ids"));
+            while (one != 0) { if (try is_me(try Json::id(list, src, one))) { try joined(try id_of(list, src, d, "id"), false); } one = try Json::next(list, one); }
+        }
+        else if (try Json::is(list, src, t, "GUILD_CREATE") || try Json::is(list, src, t, "GUILD_UPDATE")) {
+            Guild@ made = try Model::guild_from(list, src, d);
+            if (made == null) { return; }
+            int one = try Json::first(list, try Json::get(list, src, d, "members"));
+            while (one != 0) { try member(made, list, src, one); one = try Json::next(list, one); }
+            try Ready::voices(made, list, src, d);
+            try Model::permissions(made);
+        }
+        else if (try Json::is(list, src, t, "GUILD_DELETE")) {
+            Guild@ old = try Model::guild(try id_of(list, src, d, "id"));
+            if (!alive(old)) { return; }
+            if (try Json::yes(list, try Json::get(list, src, d, "unavailable"))) { try old.away = true; Model::changed++; }   // it will be back
+            else { try Model::drop_guild(old); }
+        }
+        else if (try Json::is(list, src, t, "GUILD_ROLE_CREATE") || try Json::is(list, src, t, "GUILD_ROLE_UPDATE")) {
+            if (g != null) { try Model::role(g, list, src, try Json::get(list, src, d, "role")); try Model::permissions(g); }
+        }
+        else if (try Json::is(list, src, t, "GUILD_ROLE_DELETE")) {
+            Named n = try Ids::get(try id_of(list, src, d, "role_id"));
+            if (g != null && alive(n.role)) { try Store::drop(try n.role.name); try free n.role; try Model::permissions(g); }
+        }
+        else if (try Json::is(list, src, t, "GUILD_MEMBER_UPDATE")) { if (g != null) { if (try member(g, list, src, d)) { try Model::permissions(g); } } }
+        else if (try Json::is(list, src, t, "GUILD_MEMBERS_CHUNK")) {
+            int one = try Json::first(list, try Json::get(list, src, d, "members"));
+            while (one != 0 && g != null) { try member(g, list, src, one); one = try Json::next(list, one); }
+        }
+        else if (try Json::is(list, src, t, "GUILD_EMOJIS_UPDATE")) {
+            if (g != null) { try g.emojis = try Model::keep_json(g.emojis, list, src, try Json::get(list, src, d, "emojis")); Model::changed++; }
+        }
+        else if (try Json::is(list, src, t, "USER_UPDATE")) { try Model::user(list, src, d); Model::changed++; }
+        else if (try Json::is(list, src, t, "USER_GUILD_SETTINGS_UPDATE")) { try Ready::settings(list, src, d); }
+        else if (try Json::is(list, src, t, "VOICE_STATE_UPDATE")) { try Model::voice_from(g, list, src, d); }
+        else if (try Json::is(list, src, t, "READY_SUPPLEMENTAL")) {
+            int one = try Json::first(list, try Json::get(list, src, d, "guilds"));
+            while (one != 0) {
+                Guild@ in_it = try Model::guild(try id_of(list, src, one, "id"));
+                if (alive(in_it)) { try Ready::voices(in_it, list, src, one); }
+                one = try Json::next(list, one);
+            }
+        }
+        else if (try Json::is(list, src, t, "PASSIVE_UPDATE_V2")) {     // how servers that are not on screen are kept up to date
+            int one = try Json::first(list, try Json::get(list, src, d, "updated_channels"));
+            while (one != 0) {
+                Channel@ there = try Model::channel(try id_of(list, src, one, "id"));
+                if (alive(there)) { try Model::wrote(there, try id_of(list, src, one, "last_message_id")); }
+                one = try Json::next(list, one);
+            }
+            one = try Json::first(list, try Json::get(list, src, d, "updated_voice_states"));
+            while (one != 0) { try Model::voice_from(g, list, src, one); one = try Json::next(list, one); }
+            one = try Json::first(list, try Json::get(list, src, d, "removed_voice_states"));
+            while (one != 0) {
+                long id = try Json::id(list, src, one);
+                for (Voice@ v in Voice) { if (try v.guild == g && try v.user.id == id) { try Store::drop(try v.session); try free v; Model::changed++; } }
+                one = try Json::next(list, one);
+            }
+        }
+    }
+
+    bool is_me(long id) { return alive(Model::me) && id != 0 && id == try Model::me.id; }
+
+    // True if it is ourselves.
+    bool member(Guild@ g, const Json1[] list, const byte[] src, int v) {
+        User@ u = try Model::user(list, src, try Json::get(list, src, v, "user"));
+        if (u == null) { return false; }
+        try Model::member_from(g, u, list, src, v);
+        if (!(try is_me(try u.id)) || try Json::get(list, src, v, "roles") == 0) { return false; }
+        try Model::my_roles(g, list, src, try Json::get(list, src, v, "roles"));
+        return true;
+    }
+
+    void joined(long id, bool yes) {
+        Channel@ c = try Model::channel(id);
+        if (alive(c)) { try c.joined = yes; Model::changed++; }
+    }
+
+    void gone(long id) {
+        Message@ m = try Model::message(id);
+        if (alive(m)) { try Model::drop_message(m); }
+    }
+
+    void reaction(const Json1[] list, const byte[] src, int d, int delta) {
+        try Model::reacted(try Model::message(try id_of(list, src, d, "message_id")), list, src,
+                           try Json::get(list, src, d, "emoji"), delta, try is_me(try id_of(list, src, d, "user_id")));
+    }
+
+    void types(Guild@ g, Channel@ c, const Json1[] list, const byte[] src, int d) {
+        int inside = try Json::get(list, src, d, "member");
+        User@ u = try Model::user(list, src, try Json::get(list, src, inside, "user"));
+        if (u == null) { u = try Model::someone(try id_of(list, src, d, "user_id")); }
+        if (u == null || try is_me(try u.id)) { return; }
+        try Model::member_from(g, u, list, src, inside);
+        Typing@ t = null;
+        for (Typing@ o in Typing) { if (try o.channel == c && try o.user == u) { t = o; break; } }
+        if (t == null) { t = try new Typing; try t.channel = c; try t.user = u; }
+        try t.until = time_ms() + 10000;
+        Model::changed++;
+    }
+
+    // Whether a message is for us in particular.
+    bool for_me(Channel@ c, const Json1[] list, const byte[] src, int d) {
+        int one = try Json::first(list, try Json::get(list, src, d, "mentions"));
+        while (one != 0) { if (try is_me(try id_of(list, src, one, "id"))) { return true; } one = try Json::next(list, one); }
+        if (try c.guild == null) { return !(try c.muted); }
+        if (try c.muted || try c.guild.muted) { return false; }
+        if (try Json::yes(list, try Json::get(list, src, d, "mention_everyone"))) { return true; }
+        one = try Json::first(list, try Json::get(list, src, d, "mention_roles"));
+        while (one != 0) {
+            Named n = try Ids::get(try Json::id(list, src, one));
+            if (alive(n.role) && try n.role.mine) { return true; }
+            one = try Json::next(list, one);
+        }
+        return false;
+    }
+
+    void arrived(Channel@ c, const Json1[] list, const byte[] src, int d) {
+        long id = try id_of(list, src, d, "id");
+        int author = try Json::get(list, src, d, "author");
+        bool ours = try is_me(try id_of(list, src, author, "id"));
+        if (ours) {                             // it may be one we show as being sent
+            Message@ waiting = try Model::message(try id_of(list, src, d, "nonce"));
+            if (alive(waiting) && try waiting.state != MESSAGE_SENT) { try Model::drop_message(waiting); }
+        }
+        if (id > try c.last) {
+            if (ours) { try c.read = id; try c.mentions = 0; }
+            else if (try for_me(c, list, src, d)) { try c.mentions += 1; }
+        }
+        User@ u = try Model::user(list, src, author);
+        try Model::member_from(try c.guild, u, list, src, try Json::get(list, src, d, "member"));
+        for (Typing@ t in Typing) { if (try t.channel == c && try t.user == u) { try free t; } }
+        if (!(try c.held)) { try Model::wrote(c, id); return; }     // its messages are asked for when it is opened
+        try Model::message_from(list, src, d);
+        while (try c.nmessages > KEEP) { try Model::drop_message(try c.oldest); try c.begun = false; }
+    }
+}

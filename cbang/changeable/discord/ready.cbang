@@ -1,0 +1,123 @@
+// READY: the whole account in one message, often several megabytes. It becomes
+// the Model a part at a time, so that the screen and the connection go on.
+// Whatever we knew before and it does not mention is gone.
+
+module Ready {
+    pub bool busy;
+    int d;
+    int stage;                  // which list is being gone through
+    int each;                   // the value in it that comes next
+    int members;                // each server's entry in merged_members
+
+    pub void drop() { busy = false; }
+
+    pub void begin(const Json1[] list, const byte[] src, int body) {
+        busy = true; d = body; stage = 0;
+        for (Guild@ g in Guild) { try g.seen = false; }
+        for (Channel@ c in Channel) { try c.seen = false; try c.stale = true; }
+        for (Voice@ v in Voice) { try free v; }
+        for (Typing@ t in Typing) { try free t; }
+        Model::me = try Model::user(list, src, try Json::get(list, src, d, "user"));
+        byte fresh[256];
+        int n = try Json::text(list, src, try Json::get(list, src, d, "auth_token"), fresh, 0, 255);
+        if (n > 0) { fill(Wire::token, 0); try Bytes::move(Wire::token, 0, fresh, 0, n); Discord::token_changed = true; }
+        each = try Json::first(list, try Json::get(list, src, d, "users"));
+    }
+
+    // The entries of a list that newer Discords wrap in an object.
+    int entries(const Json1[] list, const byte[] src, const byte[] name) {
+        int v = try Json::get(list, src, d, name);
+        int inner = try Json::get(list, src, v, "entries");
+        return try Json::first(list, inner != 0 ? inner : v);
+    }
+
+    // Does a part; true once all of it is done.
+    pub bool step(const Json1[] list, const byte[] src) {
+        int work = 0;
+        while (work < 1500) {
+            if (each == 0) {
+                stage++;
+                if (stage == 1) {
+                    each = try Json::first(list, try Json::get(list, src, d, "guilds"));
+                    members = try Json::first(list, try Json::get(list, src, d, "merged_members"));
+                } else if (stage == 2) { each = try Json::first(list, try Json::get(list, src, d, "private_channels")); }
+                else if (stage == 3) { each = try entries(list, src, "read_state"); }
+                else if (stage == 4) { each = try entries(list, src, "user_guild_settings"); }
+                else { try finish(); return true; }
+                continue;
+            }
+            int v = each;
+            each = try Json::next(list, v);
+            work++;
+            if (stage == 0) { try Model::user(list, src, v); }
+            else if (stage == 1) {
+                int before = count(Channel) + count(Role);
+                Guild@ g = try Model::guild_from(list, src, v);
+                if (g != null) {
+                    int one = try Json::first(list, members);
+                    while (one != 0) {
+                        int roles = try Json::get(list, src, one, "roles");
+                        if (roles != 0) { try Model::my_roles(g, list, src, roles); one = 0; }
+                        else { one = try Json::next(list, one); }
+                    }
+                    try Model::permissions(g);
+                    try voices(g, list, src, v);
+                }
+                if (members != 0) { members = try Json::next(list, members); }
+                work += 50 + count(Channel) + count(Role) - before;
+            } else if (stage == 2) { try Model::channel_from(null, list, src, v); }
+            else if (stage == 3) { try read_state(list, src, v); }
+            else { try settings(list, src, v); }
+        }
+        return false;
+    }
+
+    pub void voices(Guild@ g, const Json1[] list, const byte[] src, int v) {
+        int one = try Json::first(list, try Json::get(list, src, v, "voice_states"));
+        while (one != 0) { try Model::voice_from(g, list, src, one); one = try Json::next(list, one); }
+    }
+
+    void read_state(const Json1[] list, const byte[] src, int v) {
+        // other kinds of entry are about things that are not channels
+        if (try Json::number(list, src, try Json::get(list, src, v, "read_state_type")) != 0) { return; }
+        Channel@ c = try Model::channel(try Json::id(list, src, try Json::get(list, src, v, "id")));
+        if (!alive(c)) { return; }
+        try c.read = try Json::id(list, src, try Json::get(list, src, v, "last_message_id"));
+        try c.mentions = try Json::number(list, src, try Json::get(list, src, v, "mention_count"));
+    }
+
+    // One server's settings, also used when they change later.
+    pub void settings(const Json1[] list, const byte[] src, int v) {
+        Guild@ g = try Model::guild(try Json::id(list, src, try Json::get(list, src, v, "guild_id")));
+        if (alive(g)) { try g.muted = try Json::yes(list, try Json::get(list, src, v, "muted")); }
+        int all = try Json::get(list, src, v, "channel_overrides");
+        bool named = try list[all].kind == JSON_OBJECT;         // {"id": {...}} or [{"channel_id": "id", ...}]
+        int one = try Json::first(list, all);
+        while (one != 0) {
+            long id = named ? try key_id(list, src, one) : try Json::id(list, src, try Json::get(list, src, one, "channel_id"));
+            Channel@ c = try Model::channel(id);
+            if (alive(c)) { try c.muted = try Json::yes(list, try Json::get(list, src, one, "muted")); }
+            one = try Json::next(list, one);
+        }
+        Model::changed++;
+    }
+
+    long key_id(const Json1[] list, const byte[] src, int v) {
+        long id = 0;
+        for (int i = 0; i < try list[v].key_n; i++) {
+            int digit = try src[try list[v].key_at + i] - '0';
+            if (digit >= 0 && digit < 10) { id = id * 10 + digit; }
+        }
+        return id;
+    }
+
+    void finish() {
+        busy = false;
+        for (Guild@ g in Guild) { if (!(try g.seen)) { try Model::drop_guild(g); } }
+        for (Channel@ c in Channel) {
+            // a private channel is dropped only when READY lists them; threads we joined come with their server
+            if (!(try c.seen)) { try Model::drop_channel(c); }
+        }
+        Model::changed++;
+    }
+}

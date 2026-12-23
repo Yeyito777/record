@@ -23,11 +23,14 @@ def chunks(b, r):
         n = r.randint(1, 9000); piece = b[i:i + n]; i += n
         out += b"%x%s\r\n" % (len(piece), r.choice([b"", b";note=1"])) + piece + b"\r\n"
     return out + b"0\r\n" + r.choice([b"", b"X-After: 1\r\n"]) + b"\r\n"
+def header(f):
+    l = f.readline(); assert l.endswith(b"\r\n") and b"\r" not in l[:-2], l       # real servers insist
+    return l[:-2]
 def http(c, f, first):
     r = random.Random(1); line = first
     while line:
         method, path, _ = line.decode().split(" "); h = {}
-        while (l := f.readline().strip()): a, b = l.decode().split(":", 1); h[a.lower()] = b.strip()
+        while (l := header(f)): a, b = l.decode().split(":", 1); h[a.lower()] = b.strip()
         body = f.read(int(h.get("content-length", 0)))
         assert h["host"] == "web.test"
         def say(head, b=b"", status=b"200 OK"): c.sendall(b"HTTP/1.1 " + status + b"\r\nX-Path: " + path.encode() + b"\r\n" + head + b"\r\n" + (b if method != "HEAD" else b""))
@@ -53,7 +56,7 @@ def http(c, f, first):
         line = f.readline()
 def ws(c, f, first):
     r = random.Random(2); h = {}
-    while (l := f.readline().strip()): a, b = l.decode().split(":", 1); h[a.lower()] = b.strip()
+    while (l := header(f)): a, b = l.decode().split(":", 1); h[a.lower()] = b.strip()
     accept = base64.b64encode(hashlib.sha1(h["sec-websocket-key"].encode() + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
     if b"/wrongkey" in first: accept = b"A" + accept[1:]
     if b"/refuse" in first: c.sendall(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n"); return

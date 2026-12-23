@@ -1,44 +1,16 @@
-// Two things C! does not have yet: secure random bytes and the time in UTC.
-// Until its floor does (planned as level 24), they come from files that whoever
-// starts the program writes into data/: `seed` (32 fresh random bytes) and `now`
-// (seconds since 1970). Only this file changes when the real ones arrive.
-error NoSeed;
-
+// Secure random bytes and the time.
 module System {
-    int key[8];
-    int used;                   // blocks drawn with this key
-    bool seeded;
-    long started;               // seconds since 1970 at time_ms() == 0
-
     pub void random(byte[] dst, int at, int n) {
-        if (!seeded) {
-            byte s[32];
-            int got = file_read("seed", s) catch 0;
-            if (got != 32) { fail NoSeed; }
-            try file_remove("seed");                    // never the same bytes twice
-            for (int i = 0; i < 8; i++) { try key[i] = try get_int(s, i * 4); }
-            seeded = true;
+        byte some[256];
+        while (n > 0) {
+            int m = n < 256 ? n : 256;
+            try random_bytes(some);
+            try Bytes::move(dst, at, some, 0, m);
+            at += m; n -= m;
         }
-        int nonce[3];
-        byte next[32];
-        for (int i = 0; i < n; i++) { try dst[at + i] = 0; }
-        try nonce[0] = 1;
-        try Aead::stream(key, nonce, 0, dst, at, n);
-        // a new key each time, so what was handed out cannot be worked out later
-        try nonce[0] = 2;
-        try Aead::stream(key, nonce, 0, next, 0, 32);
-        for (int i = 0; i < 8; i++) { try key[i] = try get_int(next, i * 4); }
+        fill(some, 0);
     }
 
     // Seconds since 1970, UTC.
-    pub long now() {
-        if (started == 0) {
-            byte text[32];
-            int n = try file_read("now", text);
-            long v = 0;
-            for (int i = 0; i < n && try text[i] >= '0' && try text[i] <= '9'; i++) { v = v * 10 + try text[i] - '0'; }
-            started = v - time_ms() / 1000;
-        }
-        return started + time_ms() / 1000;
-    }
+    pub long now() { return utc_ms() / 1000; }
 }

@@ -1,0 +1,298 @@
+// The connection Discord sends its news over: joining, staying joined, and coming
+// back after it was cut. What the news says goes to Ready and Discord.
+//
+// Coming back means resuming: Discord then sends what was missed. Only if it
+// will not is the whole account asked for again, which is what READY holds.
+
+enum LiveState { LIVE_OFF, LIVE_FINDING, LIVE_JOINING, LIVE_ON, LIVE_REFUSED }
+
+struct Want { long guild; long user; }          // somebody whose name in a server we lack
+
+const int LIVE_IN = 16777216;
+
+module Live {
+    pub LiveState state;
+    pub Error why;                              // the last thing that went wrong
+    pub byte presence[16];                      // "online", "idle", "dnd" or "invisible"
+    pub int joins;                              // how often we started from nothing
+    pub int resumes;
+    Socket@ w;
+    byte place[256]; byte resume_place[256];    // hosts
+    byte session[128];
+    bool counted; long seq;                     // of the last piece of news
+    int beat_every; int beat_at; bool unanswered; int answered_at;
+    int attempt; int not_before;
+    byte inbox[LIVE_IN]; int got;
+    Json1 list[2000000];
+    JsonReader@ reader;
+    bool parsing;
+    byte out[65536]; int out_n;
+    Guild@ shown_guild; Channel@ shown;         // what is on screen: Discord sends typing and members only for that
+    int asked_at;                               // when names were last asked for
+
+    pub void start() {
+        if (state != LIVE_OFF && state != LIVE_REFUSED) { return; }
+        if (presence[0] == 0) { copy(presence, "online"); }
+        if (reader == null) { reader = try new JsonReader; }
+        state = LIVE_FINDING;
+        not_before = time_ms();
+        attempt = 0;
+    }
+
+    pub void stop() { try cut(1000); state = LIVE_OFF; }
+
+    // ---- writing ----
+
+    void add(const byte[] text) { out_n = try Bytes::put(out, out_n, text); }
+    void add_text(const byte[] text) { out_n = try Json::put(out, out_n, text, 0, try Bytes::length(text)); }
+    void add_number(long v) { out_n = try Bytes::put_number(out, out_n, v); }
+
+    void begin(const byte[] text) { out_n = 0; try add(text); }
+
+    void say() {
+        if (!alive(w)) { return; }
+        Ws::send(w, out, out_n) catch (e) { if (e == OutOfBudget) { fail e; } why = e; }
+    }
+
+    // ---- the connection ----
+
+    void cut(int code) {
+        if (alive(w)) { try Ws::close(w, code); }
+        w = null;
+        got = 0; parsing = false; beat_every = 0; unanswered = false;
+        try Ready::drop();
+        for (Want@ x in Want) { try free x; }
+        if (state == LIVE_ON) { state = LIVE_JOINING; }
+        Model::changed++;
+    }
+
+    void forget() { session[0] = 0; resume_place[0] = 0; counted = false; seq = 0; }
+
+    bool resumable() { return session[0] != 0 && time_ms() - answered_at <= 180000; }
+
+    // Tries again, after longer each time it fails.
+    void again(int code, bool at_once) {
+        try cut(code);
+        int wait = 1000;
+        for (int i = 0; i < attempt && wait < 30000; i++) { wait = wait * 2; }
+        if (wait > 30000) { wait = 30000; }
+        attempt++;
+        not_before = time_ms() + (at_once ? 0 : wait);
+    }
+
+    // The answer to where the gateway is: "wss://gateway.discord.gg".
+    pub void found(const Json1[] parts, const byte[] src, bool good) {
+        byte url[256];
+        int n = good ? try Json::text(parts, src, try Json::get(parts, src, 1, "url"), url, 0, 255) : 0;
+        fill(place, 0);
+        try host_of(url, n, place);
+        if (place[0] == 0) { why = Refused; try again(0, false); }
+        state = LIVE_FINDING;
+        finding = false;
+    }
+    bool finding;
+
+    void host_of(const byte[] url, int n, byte[] dst) {
+        if (n < 7 || !(try Bytes::is(url, 0, 6, "wss://"))) { return; }
+        int end = 6;
+        while (end < n && try url[end] != '/' && try url[end] != '?' && try url[end] != ':') { end++; }
+        try Bytes::move(dst, 0, url, 6, end - 6);
+    }
+
+    void connect() {
+        byte headers[1024];
+        int n = try Bytes::put(headers, 0, "Origin: https://discord.com\nUser-Agent: ");
+        n = try Agent::put(headers, n);
+        n = try Bytes::put(headers, n, "\n");
+        bool back = try resumable() && resume_place[0] != 0;
+        state = LIVE_JOINING;
+        byte there[256];
+        try Bytes::put(there, 0, place);
+        if (back) { fill(there, 0); try Bytes::put(there, 0, resume_place); }
+        w = Wire::socket(there, "/?v=9&encoding=json", headers) catch (e) {
+            if (e == OutOfBudget) { fail e; }
+            why = e;
+            try again(0, false);
+            return;
+        }
+    }
+
+    pub void step() {
+        if (state == LIVE_OFF || state == LIVE_REFUSED) { return; }
+        int now = time_ms();
+        if (!alive(w)) {
+            if (now - not_before < 0 || finding) { return; }
+            if (place[0] == 0) { finding = true; try Api::ask(CALL_GATEWAY, "GET", "/api/v9/gateway", "", 0); return; }
+            try connect();
+            return;
+        }
+        if (beat_every > 0 && now - beat_at >= 0) {
+            // no answer to the last one: the line is dead, even if nothing has said so (a laptop that slept)
+            if (unanswered) { try again(4000, true); return; }
+            unanswered = true;
+            beat_at = now + beat_every;
+            try beat();
+        }
+        try names();
+        for (int i = 0; i < 200 && alive(w); i++) {
+            if (Ready::busy) { if (!(try Ready::step(list, inbox))) { break; } got = 0; continue; }
+            if (!parsing) {
+                got += try Ws::read(w, inbox, got, LIVE_IN);
+                if (!(try w.whole)) {
+                    if (try w.state == WS_CLOSED) { try closed(try w.code, try w.why); }
+                    else if (got == LIVE_IN) { why = TooBig; try forget(); try again(4000, false); }
+                    break;
+                }
+                parsing = true;
+                try Json::begin(reader, 0, got);
+            }
+            bool whole = Json::parse(reader, inbox, list, 100000) catch (e) {
+                if (e == OutOfBudget) { fail e; }
+                why = e;
+                parsing = false; got = 0;
+                continue;
+            }
+            if (!whole) { break; }
+            parsing = false;
+            int size = got;
+            got = 0;                            // from here on a failure skips this message instead of repeating it
+            try handle();
+            if (size > 200000) { break; }
+        }
+    }
+
+    void closed(int code, Error reason) {
+        why = reason;
+        if (code == 4007 || code == 4009) { try forget(); }
+        if (code == 4004) {                     // the token is no longer good: asking again would only look bad
+            try cut(1000);
+            try forget();
+            state = LIVE_REFUSED;
+            return;
+        }
+        try again(0, false);
+    }
+
+    void handle() {
+        int op = try Json::number(list, inbox, try Json::get(list, inbox, 1, "op"));
+        int s = try Json::get(list, inbox, 1, "s");
+        int d = try Json::get(list, inbox, 1, "d");
+        if (try Json::there(list, s)) { seq = try Json::id(list, inbox, s); counted = true; }
+        if (op == 10) {
+            beat_every = try Json::number(list, inbox, try Json::get(list, inbox, d, "heartbeat_interval"));
+            if (beat_every < 1000) { beat_every = 1000; }
+            beat_at = time_ms() + beat_every;
+            unanswered = false;
+            if (try resumable()) { try resume(); } else { try identify(); }
+            answered_at = time_ms();
+        } else if (op == 11) { unanswered = false; answered_at = time_ms(); }
+        else if (op == 1) { try beat(); }
+        else if (op == 7) { try again(4000, true); }
+        else if (op == 9) {
+            bool good = try Json::yes(list, d) && try resumable();
+            if (!good) { try forget(); }
+            try again(good ? 4000 : 1000, good);
+        } else if (op == 0) {
+            int t = try Json::get(list, inbox, 1, "t");
+            if (try Json::is(list, inbox, t, "READY")) {
+                fill(session, 0);
+                try Json::text(list, inbox, try Json::get(list, inbox, d, "session_id"), session, 0, len(session) - 1);
+                byte url[256];
+                int n = try Json::text(list, inbox, try Json::get(list, inbox, d, "resume_gateway_url"), url, 0, 255);
+                fill(resume_place, 0);
+                try host_of(url, n, resume_place);
+                joins++;
+                try on();
+                try Ready::begin(list, inbox, d);
+            } else if (try Json::is(list, inbox, t, "RESUMED")) { resumes++; try on(); }
+            else { try Discord::news(list, inbox, t, d); }
+        }
+    }
+
+    void on() {
+        state = LIVE_ON;
+        attempt = 0;
+        why = NoError;
+        try begin("{\"op\":3,\"d\":{\"status\":");
+        try add_text(presence);
+        try add(",\"since\":0,\"activities\":[],\"afk\":false}}");
+        try say();
+        try watch(shown);
+        Model::changed++;
+    }
+
+    void beat() {
+        try begin("{\"op\":40,\"d\":{\"seq\":");
+        if (counted) { try add_number(seq); } else { try add("null"); }
+        try add(",\"qos\":{\"active\":true,\"ver\":29,\"reasons\":[\"foregrounded\"]}}}");
+        try say();
+    }
+
+    void resume() {
+        try begin("{\"op\":6,\"d\":{\"token\":");
+        try add_text(Wire::token);
+        try add(",\"session_id\":");
+        try add_text(session);
+        try add(",\"seq\":");
+        try add_number(seq);
+        try add("}}");
+        try say();
+        fill(out, 0);
+    }
+
+    void identify() {
+        try forget();
+        try begin("{\"op\":2,\"d\":{\"token\":");
+        try add_text(Wire::token);
+        try add(",\"capabilities\":30717,\"properties\":{\"os\":\"Linux\",\"browser\":\"Discord Client\",\"release_channel\":\"stable\",\"os_version\":\"\",\"os_arch\":\"x64\",\"app_arch\":\"x64\",\"system_locale\":\"en-US\",\"has_client_mods\":false,\"browser_user_agent\":\"");
+        out_n = try Agent::put(out, out_n);
+        try add("\",\"browser_version\":\"138.0.7204.251\",\"runtime_environment\":\"native\",\"client_build_number\":null,\"native_build_number\":null,\"client_event_source\":null,\"client_app_state\":\"unfocused\",\"is_fast_connect\":false},\"presence\":{\"status\":");
+        try add_text(presence);
+        try add(",\"since\":null,\"activities\":[],\"afk\":false}}}");
+        try say();
+        fill(out, 0);                           // the token is in it
+    }
+
+    // ---- what we want to hear about ----
+
+    // The channel on screen: its server then sends who types and who is there. null for none.
+    pub void watch(Channel@ c) {
+        shown = alive(c) ? c : null;
+        shown_guild = shown == null ? null : try shown.guild;
+        if (state != LIVE_ON || !alive(shown_guild)) { return; }
+        try begin("{\"op\":37,\"d\":{\"subscriptions\":{\"");
+        try add_number(try shown_guild.id);
+        try add("\":{\"typing\":true,\"activities\":true,\"threads\":true,\"channels\":{\"");
+        try add_number(try shown.id);
+        try add("\":[[0,99]]}}}}}");
+        try say();
+    }
+
+    // Asks what somebody is called in a server. Many are asked for at once, and at most once a second.
+    pub void who(Guild@ g, User@ u) {
+        long gid = try g.id; long uid = try u.id;
+        for (Want@ x in Want) { if (try x.guild == gid && try x.user == uid) { return; } }
+        Want@ n = try new Want;
+        try n.guild = gid; try n.user = uid;
+    }
+
+    void names() {
+        if (state != LIVE_ON || count(Want) == 0 || time_ms() - asked_at < 1000) { return; }
+        long gid = 0; int n = 0;
+        try begin("{\"op\":8,\"d\":{\"guild_id\":[\"");
+        for (Want@ x in Want) {
+            if (gid == 0) { gid = try x.guild; try add_number(gid); try add("\"],\"query\":null,\"presences\":false,\"user_ids\":["); }
+            if (try x.guild != gid || n == 100) { continue; }
+            try add(n == 0 ? "\"" : ",\"");
+            try add_number(try x.user);
+            try add("\"");
+            n++;
+            try free x;
+        }
+        try add("],\"limit\":");
+        try add_number(n);
+        try add("}}");
+        try say();
+        asked_at = time_ms();
+    }
+}

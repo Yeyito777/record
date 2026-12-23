@@ -1,0 +1,180 @@
+// Asking Discord for things over HTTPS. A request is a Call: it waits its turn,
+// is sent on one of a few connections, and its answer goes to Discord::answered
+// as JSON. One that is refused for coming too fast is sent again when Discord
+// says it may be; one that is cut off is tried again if asking twice does no harm.
+
+enum CallKind { CALL_GATEWAY, CALL_NEWEST, CALL_OLDER, CALL_SEND, CALL_EDIT, CALL_DELETE, CALL_REACT, CALL_READ, CALL_TYPING, CALL_OTHER }
+enum CallState { CALL_WAITING, CALL_ASKING }
+
+struct Call {
+    long number;                    // they are sent in this order
+    CallKind kind;
+    CallState state;
+    int method; int path; int body; // texts in the Store
+    bool harmless;                  // to ask twice
+    int tries;
+    int since;                      // time_ms() when it was last sent
+    int not_before;                 // time_ms() before which it must not go out
+    long about; long more;          // whatever `answered` needs to know what this was for
+}
+
+struct Line { Http@ h; Call@ call; int got; int sent; int size; int idle_since; }
+
+const int LINES = 4;
+
+// Where connections go. Tests answer for Discord themselves: then every host is at `via`, on `port`.
+module Wire {
+    pub byte via[256]; pub int port;
+    pub byte token[256];                // the account's; never printed
+    pub Http@ open(const byte[] host) {
+        if (port != 0) { return try Web::open_via(host, via, port); }
+        return try Web::open(host);
+    }
+    pub Socket@ socket(const byte[] host, const byte[] path, const byte[] headers) {
+        if (port != 0) { return try Ws::open_via(host, via, port, path, headers); }
+        return try Ws::open(host, path, headers);
+    }
+}
+
+// What the desktop app says it is. Discord turns away clients that look like nothing it knows.
+module Agent {
+    pub int put(byte[] dst, int at) {
+        return try Bytes::put(dst, at, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) discord/0.0.115 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36");
+    }
+}
+
+module Api {
+    Line lines[LINES];
+    byte bodies[LINES][4194304];
+    byte asks[LINES][1048576];
+    byte headers[4096]; byte path[4096]; byte method[16];
+    Json1 list[400000];
+    JsonReader@ reader;
+    long calls;
+    pub int refused;                // how often we were told to slow down
+
+    pub Call@ ask(CallKind kind, const byte[] how, const byte[] where, const byte[] body, int nbody) {
+        Call@ c = try new Call;
+        calls++;
+        try c.number = calls;
+        try c.kind = kind;
+        try c.method = try Store::put(how, 0, try Bytes::length(how));
+        try c.path = try Store::put(where, 0, try Bytes::length(where));
+        try c.body = try Store::put(body, 0, nbody);
+        try c.harmless = how[0] != 'P' || how[1] != 'O';    // everything but POST says how things should end up
+        return c;
+    }
+
+    void done(Call@ c) {
+        try Store::drop(try c.method); try Store::drop(try c.path); try Store::drop(try c.body);
+        try free c;
+    }
+
+    int header_lines(Call@ c) {
+        byte about[1024]; byte coded[1400];
+        int n = try Bytes::put(about, 0, "{\"os\":\"Linux\",\"browser\":\"Discord Client\",\"device\":\"\",\"system_locale\":\"en-US\",\"browser_user_agent\":\"");
+        n = try Agent::put(about, n);
+        n = try Bytes::put(about, n, "\",\"browser_version\":\"138.0.7204.251\",\"os_version\":\"\",\"referrer\":\"\",\"referring_domain\":\"\",\"release_channel\":\"stable\",\"client_build_number\":409090,\"client_event_source\":null}");
+        try Base64::encode(about, 0, n, coded, 0);
+        fill(headers, 0);
+        int at = try Bytes::put(headers, 0, "Accept: */*\nAccept-Language: en-US,en;q=0.9\nOrigin: https://discord.com\nReferer: https://discord.com/channels/@me\nSec-Fetch-Dest: empty\nSec-Fetch-Mode: cors\nSec-Fetch-Site: same-origin\nX-Debug-Options: bugReporterEnabled\nX-Discord-Locale: en-US\nUser-Agent: ");
+        at = try Agent::put(headers, at);
+        at = try Bytes::put(headers, at, "\nX-Super-Properties: ");
+        at = try Bytes::put(headers, at, coded);
+        at = try Bytes::put(headers, at, "\n");
+        if (try c.kind != CALL_GATEWAY && Wire::token[0] != 0) {
+            at = try Bytes::put(headers, at, "Authorization: ");
+            at = try Bytes::put(headers, at, Wire::token);
+            at = try Bytes::put(headers, at, "\n");
+        }
+        if (try c.body != 0) { at = try Bytes::put(headers, at, "Content-Type: application/json\n"); }
+        return at;
+    }
+
+    void begin(int i, Call@ c) {
+        if (!alive(lines[i].h catch null)) {
+            try lines[i].h = try Wire::open("discord.com");
+        }
+        fill(method, 0); fill(path, 0);
+        try Store::get(try c.method, method, 0, len(method));
+        try Store::get(try c.path, path, 0, len(path) - 1);
+        int n = try Store::get(try c.body, asks[i], 0, 1048576);
+        try header_lines(c);
+        bool body = try c.body != 0 || !(try c.harmless);
+        try Web::start(try lines[i].h, method, path, headers, body ? n : -1);
+        try lines[i].call = c; try lines[i].got = 0; try lines[i].sent = 0; try lines[i].size = n;
+        try c.state = CALL_ASKING; try c.since = time_ms(); try c.tries += 1;
+    }
+
+    Call@ next_call() {
+        Call@ best = null;
+        for (Call@ c in Call) {
+            if (try c.state != CALL_WAITING || time_ms() - try c.not_before < 0) { continue; }
+            if (best == null || try c.number < try best.number) { best = c; }
+        }
+        return best;
+    }
+
+    void again(Call@ c, int wait) { try c.state = CALL_WAITING; try c.not_before = time_ms() + wait; }
+
+    void hang_up(int i) {
+        if (alive(try lines[i].h)) { try Web::close(try lines[i].h); }
+        try lines[i].h = null; try lines[i].call = null;
+    }
+
+    void line(int i) {
+        Call@ c = try lines[i].call;
+        if (!alive(c)) {
+            Http@ idle = try lines[i].h;
+            c = try next_call();
+            if (alive(idle)) {
+                // a connection nobody has used for a while is about to be closed by the other side
+                try Web::read(idle, bodies[i], 0, 0);
+                if (!(try idle.again) || time_ms() - try lines[i].idle_since > 50000) { try hang_up(i); }
+            }
+            if (c != null) { try begin(i, c); }
+            return;
+        }
+        Http@ h = try lines[i].h;
+        if (try lines[i].sent < try lines[i].size) {
+            int s = try Web::body(h, asks[i], try lines[i].sent, try lines[i].size - try lines[i].sent);
+            try lines[i].sent += s;
+        }
+        int got = try Web::read(h, bodies[i], try lines[i].got, len(bodies[0]));
+        try lines[i].got += got;
+        HttpState s = try h.state;
+        if (s == HTTP_FAILED || time_ms() - try c.since > 15000) {
+            bool never_sent = try h.ask_at < try h.ask_n;
+            try hang_up(i);
+            if ((try c.harmless || never_sent) && try c.tries < 4) { try again(c, 1000 * try c.tries); return; }
+            try Discord::answered(c, 0, list, bodies[i]);
+            try done(c);
+            return;
+        }
+        if (s != HTTP_DONE) { return; }
+        try lines[i].call = null;
+        try lines[i].idle_since = time_ms();
+        int status = try h.status;
+        int n = try lines[i].got;
+        bool json = false;
+        if (n > 0) {
+            if (reader == null) { reader = try new JsonReader; }
+            try Json::begin(reader, 0, n);
+            json = Json::parse(reader, bodies[i], list, len(list)) catch (e) { if (e == OutOfBudget) { fail e; } }
+        }
+        if (!json) { Json1 none; list[0] = none; list[1] = none; }
+        if (status == 429) {
+            refused++;
+            double wait = try Json::real(list, bodies[i], try Json::get(list, bodies[i], 1, "retry_after"));
+            try again(c, wait > 0 && wait < 600 ? (int)(wait * 1000) + 250 : 5000);
+            return;
+        }
+        if (status >= 500 && try c.harmless && try c.tries < 4) { try again(c, 1000 * try c.tries); return; }
+        try Discord::answered(c, status, list, bodies[i]);
+        try done(c);
+    }
+
+    pub void step() { for (int i = 0; i < LINES; i++) { try line(i); } }
+
+    pub int waiting() { return count(Call); }
+}

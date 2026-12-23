@@ -76,9 +76,9 @@ module Ws {
         try System::random(raw_key, 0, 16);
         try Base64::encode(raw_key, 0, 16, w.key, 0);
         int at = try Bytes::put(all, 0, headers);
-        at = try Bytes::put_lines(all, at, "Connection: Upgrade\nUpgrade: websocket\nSec-WebSocket-Version: 13\nSec-WebSocket-Key: ");
+        at = try Bytes::put(all, at, "Connection: Upgrade\nUpgrade: websocket\nSec-WebSocket-Version: 13\nSec-WebSocket-Key: ");
         at = try Bytes::put(all, at, w.key);
-        at = try Bytes::put_lines(all, at, "\n");
+        at = try Bytes::put(all, at, "\n");
         try Web::start(h, "GET", path, all, -1);
         return w;
     }

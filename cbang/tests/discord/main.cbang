@@ -1,0 +1,261 @@
+// The whole of discord/ against the fake Discord: joining, reading, writing, and every way of being cut off.
+module Test {
+    int good; int bad; int stage; int since; bool entered;
+    byte truth[4096]; int ntruth;
+    byte words[4096]; int nwords; byte raw[262144]; Json1 parts[20000]; JsonReader@ reader;
+    Channel@ big; Channel@ direct; Message@ mine; int had; int resumed; int joined; long latest;
+
+    void check(bool right, const byte[] what) { if (right) { good++; } else { bad++; print("WRONG", what, "in stage", stage); } }
+    void same(long got, long want, const byte[] what) { if (got != want) { print("  got", got, "not", want); } try check(got == want, what); }
+
+    long known(const byte[] name) {
+        int at = 0; int n = len(name);
+        while (at + n < ntruth) {
+            if (try truth[at + n] == ' ' && try Bytes::same(truth, at, name, 0, n)) {
+                long v = 0;
+                at += n + 1;
+                while (at < ntruth && try truth[at] != '\n') { v = v * 10 + try truth[at] - '0'; at++; }
+                return v;
+            }
+            while (at < ntruth && try truth[at] != '\n') { at++; }
+            at++;
+        }
+        print("no", name, "in truth.txt");
+        fail NotFound;
+    }
+
+    pub void begin() {
+        ntruth = try asset_read("truth.txt", truth);
+        copy(Wire::via, "127.0.0.1");
+        Wire::port = (int)(try known("port"));
+        try asset_read("token.txt", Wire::token);
+        reader = try new JsonReader;
+        try Live::start();
+        since = time_ms();
+    }
+
+    // What a message says.
+    void read(Message@ m) {
+        int n = try Store::get(try m.raw, raw, 0, len(raw));
+        try Json::begin(reader, 0, n);
+        try Json::parse(reader, raw, parts, len(parts));
+        nwords = try Json::text(parts, raw, try Json::get(parts, raw, 1, "content"), words, 0, len(words));
+    }
+    bool says(Message@ m, const byte[] text) { try read(m); return nwords == len(text) && try Bytes::same(words, 0, text, 0, nwords); }
+
+    void trick(const byte[] name) {
+        byte where[64];
+        int at = try Bytes::put(where, 0, "/api/v9/test/");
+        try Bytes::put(where, at, name);
+        try Api::ask(CALL_OTHER, "POST", where, "", 0);
+    }
+
+    bool ordered(Channel@ c) {
+        int n = 0; long last = 0;
+        for (Message@ m = try c.newest; m != null; m = try m.older) { if (last != 0 && try m.id >= last) { return false; } last = try m.id; n++; }
+        return n == try c.nmessages;
+    }
+
+    void next() { stage++; since = time_ms(); entered = false; }
+    bool settled() { return Live::state == LIVE_ON && !Ready::busy; }
+    bool enter() { if (entered) { return false; } entered = true; return true; }
+
+    pub void step() {
+        bool first = try enter();
+        if (time_ms() - since > 8000) { bad++; print("WRONG: nothing came of stage", stage, "state", (int)Live::state, Live::why); print("  notice:", Discord::notice, "calls", try Api::waiting(), "refused", Api::refused); try next(); stage = 100; }
+        if (stage == 0) {
+            if (!(try settled())) { return; }
+            try same(count(Guild), try known("servers"), "servers");
+            try same(count(Channel), try known("channels"), "channels");
+            try same(count(Role), try known("roles"), "roles");
+            try same(count(Voice), try known("voices"), "people in voice channels");
+            try same(try Model::me.id, try known("self"), "who we are");
+            int muted = 0; int mentions = 0; int directs = 0; int unread = 0; int hidden = 0;
+            for (Guild@ g in Guild) { if (try g.muted) { muted++; } }
+            for (Channel@ c in Channel) {
+                mentions += try c.mentions;
+                if (try c.hidden) { hidden++; }
+                if (try c.guild == null) { directs++; if (try Model::unread(c)) { unread++; } }
+            }
+            try same(directs, try known("directs"), "direct messages");
+            try same(muted, try known("muted"), "muted servers");
+            try same(mentions, try known("mentions"), "mentions");
+            try same(unread, try known("unread"), "unread direct messages");
+            big = try Model::channel(try known("long")); direct = try Model::channel(try known("direct"));
+            try check(alive(big) && alive(direct), "the channels to test with");
+            try Live::watch(big);
+            try Discord::load(big);
+            try next();
+        } else if (stage == 1) {
+            if (try big.asking) { return; }
+            if (try big.nmessages == 50) { try same(try big.newest.id, try known("last"), "newest message"); }
+            if (!(try big.begun)) { try Discord::older(big); return; }
+            try same(try big.nmessages, try known("count"), "all messages");
+            try same(try big.oldest.id, try known("first"), "oldest message");
+            try check(try ordered(big), "messages in order");
+            had = try big.nmessages;
+            try next();
+        } else if (stage == 2) {
+            if (first) {
+                // the names of those who wrote, in this server
+                int without = 0;
+                mine = try Discord::send(big, "he said \"hi\"\nand \\ left ✓", len("he said \"hi\"\nand \\ left ✓"), null, true);
+                try check(try mine.state == MESSAGE_SENDING && try big.newest == mine, "shown at once");
+                try same(try big.nmessages, had + 1, "one more");
+            }
+            if (alive(mine)) { return; }
+            try same(try big.nmessages, had + 1, "sent once");
+            mine = try big.newest;
+            try check(try mine.state == MESSAGE_SENT && try mine.author == Model::me && try says(mine, "he said \"hi\"\nand \\ left ✓"), "as it was written");
+            try check(!(try Model::unread(big)), "our own is not unread");
+            try next();
+        } else if (stage == 3) {
+            if (first) { try Discord::edit(mine, "better", 6); }
+            if (!(try says(mine, "better"))) { return; }
+            try next();
+        } else if (stage == 4) {
+            if (first) {
+                try Discord::react(mine, 0, "👍", 4, true);
+                try reactions(1, true);
+            }
+            if (time_ms() - since < 200) { return; }            // the news of it has come by now
+            try reactions(1, true);
+            try Discord::react(mine, 0, "👍", 4, false);
+            try reactions(0, false);
+            try check(try says(mine, "better"), "still says the same");
+            try next();
+        } else if (stage == 5) {
+            if (first) { mine = try Discord::send(big, "an answer", 9, try big.oldest, false); return; }
+            if (alive(mine)) { return; }
+            mine = try big.newest;
+            try read(mine);
+            int r = try Json::get(parts, raw, 1, "message_reference");
+            try same(try Json::id(parts, raw, try Json::get(parts, raw, r, "message_id")), try big.oldest.id, "answers the oldest");
+            try next();
+        } else if (stage == 6) {
+            if (first) { try Discord::delete(mine); }
+            if (alive(mine)) { return; }
+            try same(try big.nmessages, had + 1, "one was deleted");
+            try next();
+        } else if (stage == 7) {
+            if (first) { latest = try direct.last; try direct.mentions = 0; try direct.read = latest; try trick("typing"); try trick("incoming"); }
+            if (try direct.last == latest) { return; }
+            try check(try Model::unread(direct) && try direct.mentions == 1, "a direct message came");
+            try same(try direct.nmessages, 0, "not kept before it is opened");
+            for (Channel@ c in Channel) { if (try c.guild == null) { try check(try Model::recent(c) <= try direct.last, "it is the newest"); } }
+            try Discord::load(direct);
+            try Discord::read(direct);
+            try check(!(try Model::unread(direct)), "read");
+            try next();
+        } else if (stage == 8) {
+            if (try direct.asking || time_ms() - since < 800) { return; }
+            try check(try direct.held && try ordered(direct), "opened");
+            try expect_acks("Not edited: acks 1, lines 1", first);
+            if (Discord::notices == 0) { return; }
+            try check(try Bytes::is(Discord::notice, 0, try Bytes::length(Discord::notice), "Not edited: acks 1, lines 1"), "marked as read once");
+            try next();
+        } else if (stage == 9) {
+            if (first) { had = try direct.nmessages; latest = try direct.last; resumed = Live::resumes; try trick("cut"); }
+            if (Live::resumes == resumed || try direct.last == latest) { return; }
+            try same(Live::joins, 1, "came back without starting over");
+            try same(try direct.nmessages, had + 1, "and got what it missed");
+            try check(try says(try direct.newest, "sent while you were away"), "the missed one");
+            try next();
+        } else if (stage == 10) {
+            if (first) { resumed = Live::resumes; try trick("again"); }
+            if (Live::resumes == resumed) { return; }
+            try same(Live::joins, 1, "told to reconnect");
+            try next();
+        } else if (stage == 11) {
+            if (first) { resumed = Live::resumes; try trick("silent"); }
+            if (Live::resumes == resumed) { return; }
+            try same(Live::joins, 1, "noticed a dead line");
+            try next();
+        } else if (stage == 12) {
+            if (first) { try trick("invalid"); }
+            if (Live::joins == 1 || !(try settled())) { return; }
+            try same(count(Channel), try known("channels"), "the same channels after starting over");
+            try same(count(Guild), try known("servers"), "and servers");
+            try same(count(Voice), try known("voices"), "and voices");
+            try check(alive(big) && try big.stale, "messages may have been missed");
+            had = try big.nmessages;
+            try Discord::load(big);
+            try next();
+        } else if (stage == 13) {
+            if (try big.asking) { return; }
+            try same(try big.nmessages, had, "none were");
+            try check(!(try big.stale) && try ordered(big), "up to date again");
+            try trick("slow");
+            try next();
+        } else if (stage == 14) {
+            if (time_ms() - since < 200) { return; }
+            if (mine == null || !alive(mine)) {
+                if (Api::refused == 0) { mine = try Discord::send(big, "slowly", 6, null, true); return; }
+                try same(Api::refused, 1, "slowed down once");
+                try same(try big.nmessages, had + 1, "and sent once");
+                try trick("forbid");
+                mine = null;
+                try next();
+            }
+        } else if (stage == 15) {
+            if (time_ms() - since < 200) { return; }
+            if (mine == null) { joined = Discord::notices; mine = try Discord::send(big, "no", 2, null, true); return; }
+            if (try mine.state != MESSAGE_FAILED) { return; }
+            try check(Discord::notices == joined + 1 && try Bytes::is(Discord::notice, 0, try Bytes::length(Discord::notice), "Not sent: Missing Access"), "told why");
+            try Discord::post(mine);
+            try next();
+        } else if (stage == 16) {
+            if (alive(mine)) { return; }
+            try same(try big.nmessages, had + 2, "sent the second time");
+            try check(try says(try big.newest, "no"), "the same words");
+            try trick("broken");
+            try next();
+        } else if (stage == 17) {
+            if (time_ms() - since < 200) { return; }
+            if (try big.stale == false && !(try big.asking) && joined != -1) { try big.stale = true; joined = -1; try Discord::load(big); return; }
+            if (try big.asking) { return; }
+            try same(try big.nmessages, had + 2, "asked again until it worked");
+            try trick("leave");
+            try next();
+        } else if (stage == 18) {
+            Guild@ g = try Model::guild(try known("left"));
+            if (alive(g)) { return; }
+            try same(count(Guild), try known("servers") - 1, "left a server");
+            try check(try rows_left(), "nothing of it is left");
+            try trick("logout");
+            try next();
+        } else if (stage == 19) {
+            if (Live::state != LIVE_REFUSED) { since = time_ms() - since > 5000 ? since : since; return; }
+            if (time_ms() - since < 2500) { return; }
+            try check(Live::state == LIVE_REFUSED, "does not knock again");
+            stage = 100;
+        } else if (stage == 100) {
+            print("discord:", good, "right,", bad, "wrong");
+            quit();
+        }
+    }
+
+    void expect_acks(const byte[] text, bool now) {
+        if (joined == 7) { return; }
+        joined = 7;
+        Discord::notices = 0;
+        try Api::ask(CALL_EDIT, "POST", "/api/v9/test/acks", "", 0);
+    }
+
+    bool rows_left() {
+        for (Channel@ c in Channel) { if (!alive(try c.guild) && try c.guild != null) { return false; } }
+        return true;
+    }
+
+    void reactions(int n, bool ours) {
+        try read(mine);
+        int one = try Json::first(parts, try Json::get(parts, raw, 1, "reactions"));
+        if (n == 0) { try check(one == 0, "no reaction"); return; }
+        int e = try Json::get(parts, raw, one, "emoji");
+        try check(try Json::number(parts, raw, try Json::get(parts, raw, one, "count")) == n
+                  && try Json::yes(parts, try Json::get(parts, raw, one, "me")) == ours
+                  && try Json::is(parts, raw, try Json::get(parts, raw, e, "name"), "👍") && try Json::next(parts, one) == 0, "reaction");
+    }
+}
+void init() { try Test::begin(); }
+void tick() { try Discord::step(); try Test::step(); }

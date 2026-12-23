@@ -1,0 +1,591 @@
+// What we know of Discord: servers, channels, people, roles and messages, and how
+// its JSON becomes them. Nothing here talks to the network or draws; both sides
+// meet in these pools. Model::changed goes up when anything on screen may differ.
+
+struct Guild {
+    long id;
+    int name; int icon;             // texts in the Store
+    int emojis;                     // its own, as the JSON they came in
+    long owner;
+    int place;                      // in the order Discord sent them
+    bool muted;
+    bool away;                      // Discord cannot reach it right now
+    bool seen;                      // mentioned by the READY being read
+}
+
+struct Role { long id; Guild@ guild; int name; int color; long allows; int position; bool mine; bool seen; }
+
+enum ChannelSort { SORT_TEXT, SORT_DM, SORT_GROUP, SORT_VOICE, SORT_CATEGORY, SORT_FORUM, SORT_THREAD, SORT_OTHER }
+
+struct Channel {
+    long id;
+    Guild@ guild;                   // null for direct messages
+    long parent;
+    int kind;                       // Discord's number for it
+    ChannelSort sort;
+    int position;
+    int name; int topic; int icon;
+    int overwrites;                 // who may do what here, as the JSON it came in
+    bool hidden;                    // we may not see it
+    bool muted;
+    bool joined; bool archived;     // threads
+    bool seen;
+    long last;                      // its newest message, or 0
+    long read;                      // the newest one we have read
+    int mentions;
+    long people[10]; int npeople;   // the others in a direct message
+    Message@ newest; Message@ oldest; int nmessages;
+    bool held;                      // its newest messages were loaded, and new ones are added as they come
+    bool stale;                     // some may have been missed since
+    bool begun;                     // the oldest one we hold is the first there is
+    bool asking;                    // a request for messages is under way
+}
+
+struct User { long id; int name; int shown; int avatar; bool bot; }
+
+// Somebody in a server: what they are called there, and the role that colours their name.
+struct Member { Guild@ guild; User@ user; int nick; Role@ paint; }
+
+struct Typing { Channel@ channel; User@ user; int until; }          // until: time_ms()
+
+// Somebody in a voice channel or a call.
+struct Voice { Guild@ guild; Channel@ channel; User@ user; int session; bool muted; bool deaf; bool video; bool streaming; }
+
+enum MessageState { MESSAGE_SENT, MESSAGE_SENDING, MESSAGE_FAILED }
+
+// A message keeps the JSON it came as, and what a line of chat needs is read from
+// it when it is drawn. So code that wants something new from it finds it there,
+// also in messages that arrived before that code did.
+struct Message {
+    long id;
+    Channel@ channel;
+    User@ author;
+    int kind;
+    int raw;
+    int edits;                      // goes up when raw changes
+    bool gone;                      // while a page is read: not in it
+    MessageState state;             // until Discord has it, id is a number of our own
+    Message@ older; Message@ newer;
+}
+
+module Model {
+    pub int changed;
+    pub User@ me;
+    byte old[262144]; byte mixed[524288]; Json1 parts[20000];
+    JsonReader@ reader;
+
+    // ---- small things ----
+
+    // The text of a member as a Store text, or 0. Replaces what `before` held.
+    int keep(int before, const Json1[] list, const byte[] src, int v) {
+        int n = try Json::text(list, src, v, old, 0, len(old));
+        if (before != 0) {
+            if (try Store::size(before) == n) {
+                try Store::get(before, mixed, 0, len(mixed));
+                if (try Bytes::same(old, 0, mixed, 0, n)) { return before; }
+            }
+            try Store::drop(before);
+        }
+        return try Store::put(old, 0, n);
+    }
+
+    // The same for a value of any kind, kept as the JSON it is.
+    pub int keep_json(int before, const Json1[] list, const byte[] src, int v) {
+        try Store::drop(before);
+        if (!(try Json::there(list, v))) { return 0; }
+        int from = try list[v].at;
+        return try Store::put(src, from, try span(list, src, v) - from);
+    }
+
+    // Where in src a value ends.
+    pub int span(const Json1[] list, const byte[] src, int v) {
+        Json1 j = try list[v];
+        if (j.kind == JSON_TEXT) { return j.at + j.n + 1; }
+        if (j.kind != JSON_ARRAY && j.kind != JSON_OBJECT) { return j.at + j.n; }
+        int at = j.at; int deep = 0;
+        while (at < len(src)) {
+            int c = try src[at];
+            at++;
+            if (c == '"') { while (try src[at] != '"') { at += try src[at] == '\\' ? 2 : 1; } at++; }
+            else if (c == '{' || c == '[') { deep++; }
+            else if (c == '}' || c == ']') { deep--; if (deep == 0) { return at; } }
+        }
+        fail BadJson;
+    }
+
+    pub Channel@ channel(long id) { Named n = try Ids::get(id); return n.channel; }
+    pub Guild@ guild(long id) { Named n = try Ids::get(id); return n.guild; }
+    pub Message@ message(long id) { Named n = try Ids::get(id); return n.message; }
+    pub User@ person(long id) { Named n = try Ids::get(id); return n.user; }
+
+    // ---- people ----
+
+    // Somebody of whom only the id is known, so far.
+    pub User@ someone(long id) {
+        if (id == 0) { return null; }
+        Named n = try Ids::get(id);
+        n.id = id;
+        if (!alive(n.user)) { n.user = try new User; try n.user.id = id; try Ids::set(n); }
+        return n.user;
+    }
+
+    pub User@ user(const Json1[] list, const byte[] src, int v) {
+        long id = try Json::id(list, src, try Json::get(list, src, v, "id"));
+        if (id == 0) { return null; }
+        User@ u = try someone(id);
+        int name = try Json::get(list, src, v, "username");
+        if (name != 0) {                                    // some events carry only the id
+            try u.name = try keep(u.name, list, src, name);
+            try u.shown = try keep(u.shown, list, src, try Json::get(list, src, v, "global_name"));
+            try u.avatar = try keep(u.avatar, list, src, try Json::get(list, src, v, "avatar"));
+            try u.bot = try Json::yes(list, try Json::get(list, src, v, "bot"));
+        }
+        return u;
+    }
+
+    pub Member@ member(Guild@ g, User@ u) {
+        if (!alive(g) || !alive(u)) { return null; }
+        Named n = try Ids::get(try member_id(g, u));
+        return alive(n.member) ? n.member : null;
+    }
+
+    // Two ids made into one that no other pair is likely to share, and that no real id is: they are never negative.
+    long member_id(Guild@ g, User@ u) {
+        long x = (try g.id) * 0x5851f42d4c957f2dL + (try u.id) * 0x2545f4914f6cdd1dL;
+        return x | (1L << 63);
+    }
+
+    // v holds "nick" and "roles".
+    pub void member_from(Guild@ g, User@ u, const Json1[] list, const byte[] src, int v) {
+        if (!alive(g) || !alive(u) || !(try Json::there(list, v))) { return; }
+        Named n = try Ids::get(try member_id(g, u));
+        n.id = try member_id(g, u);
+        if (!alive(n.member)) {
+            n.member = try new Member;
+            try n.member.guild = g; try n.member.user = u;
+            try Ids::set(n);
+        }
+        Member@ m = n.member;
+        try m.nick = try keep(m.nick, list, src, try Json::get(list, src, v, "nick"));
+        Role@ best = null;
+        int each = try Json::first(list, try Json::get(list, src, v, "roles"));
+        while (each != 0) {
+            Named r = try Ids::get(try Json::id(list, src, each));
+            if (alive(r.role) && try r.role.color != 0 && (best == null || try r.role.position > try best.position)) { best = r.role; }
+            each = try Json::next(list, each);
+        }
+        try m.paint = best;
+        changed++;
+    }
+
+    // ---- voice ----
+
+    pub void voice_from(Guild@ g, const Json1[] list, const byte[] src, int v) {
+        int inner = try Json::get(list, src, try Json::get(list, src, v, "member"), "user");
+        User@ u = inner != 0 ? try user(list, src, inner) : null;
+        if (u == null) { u = try someone(try Json::id(list, src, try Json::get(list, src, v, "user_id"))); }
+        if (u == null) { return; }
+        if (g == null) { g = try guild(try Json::id(list, src, try Json::get(list, src, v, "guild_id"))); }
+        if (inner != 0) { try member_from(g, u, list, src, try Json::get(list, src, v, "member")); }
+        Channel@ c = try channel(try Json::id(list, src, try Json::get(list, src, v, "channel_id")));
+        Voice@ mine = null;
+        for (Voice@ o in Voice) { if (try o.user == u && try o.guild == g) { mine = o; break; } }
+        changed++;
+        if (!alive(c)) {                                    // they left
+            if (mine != null) { try Store::drop(try mine.session); try free mine; }
+            return;
+        }
+        if (mine == null) { mine = try new Voice; try mine.user = u; try mine.guild = g; }
+        try mine.channel = c;
+        try mine.session = try keep(mine.session, list, src, try Json::get(list, src, v, "session_id"));
+        try mine.muted = try Json::yes(list, try Json::get(list, src, v, "self_mute")) || try Json::yes(list, try Json::get(list, src, v, "mute"));
+        try mine.deaf = try Json::yes(list, try Json::get(list, src, v, "self_deaf")) || try Json::yes(list, try Json::get(list, src, v, "deaf"));
+        try mine.video = try Json::yes(list, try Json::get(list, src, v, "self_video"));
+        try mine.streaming = try Json::yes(list, try Json::get(list, src, v, "self_stream"));
+    }
+
+    // ---- servers ----
+
+    pub Guild@ guild_from(const Json1[] list, const byte[] src, int v) {
+        int about = try Json::get(list, src, v, "properties");
+        if (about == 0) { about = v; }
+        long id = try Json::id(list, src, try Json::get(list, src, v, "id"));
+        if (id == 0) { id = try Json::id(list, src, try Json::get(list, src, about, "id")); }
+        if (id == 0) { return null; }
+        Named n = try Ids::get(id);
+        n.id = id;
+        if (!alive(n.guild)) {
+            n.guild = try new Guild;
+            try n.guild.id = id;
+            try n.guild.place = count(Guild);
+            try Ids::set(n);
+        }
+        Guild@ g = n.guild;
+        try g.seen = true;
+        try g.away = try Json::yes(list, try Json::get(list, src, v, "unavailable"));
+        if (try Json::get(list, src, about, "name") != 0) {
+            try g.name = try keep(g.name, list, src, try Json::get(list, src, about, "name"));
+            try g.icon = try keep(g.icon, list, src, try Json::get(list, src, about, "icon"));
+            try g.owner = try Json::id(list, src, try Json::get(list, src, about, "owner_id"));
+        }
+        if (try Json::get(list, src, v, "emojis") != 0) { try g.emojis = try keep_json(g.emojis, list, src, try Json::get(list, src, v, "emojis")); }
+        int each = try Json::first(list, try Json::get(list, src, v, "roles"));
+        while (each != 0) { try role(g, list, src, each); each = try Json::next(list, each); }
+        each = try Json::first(list, try Json::get(list, src, v, "channels"));
+        while (each != 0) { try channel_from(g, list, src, each); each = try Json::next(list, each); }
+        each = try Json::first(list, try Json::get(list, src, v, "threads"));
+        while (each != 0) { try channel_from(g, list, src, each); each = try Json::next(list, each); }
+        changed++;
+        return g;
+    }
+
+    pub void role(Guild@ g, const Json1[] list, const byte[] src, int v) {
+        long id = try Json::id(list, src, try Json::get(list, src, v, "id"));
+        if (id == 0) { return; }
+        Named n = try Ids::get(id);
+        n.id = id;
+        if (!alive(n.role)) {
+            n.role = try new Role;
+            try n.role.id = id;
+            try n.role.mine = id == try g.id;               // the one everybody has
+            try Ids::set(n);
+        }
+        Role@ r = n.role;
+        try r.guild = g;
+        try r.name = try keep(r.name, list, src, try Json::get(list, src, v, "name"));
+        try r.color = try Json::number(list, src, try Json::get(list, src, v, "color"));
+        try r.position = try Json::number(list, src, try Json::get(list, src, v, "position"));
+        try r.allows = try Json::id(list, src, try Json::get(list, src, v, "permissions"));
+    }
+
+    // Our own roles in a server: an array of their ids.
+    pub void my_roles(Guild@ g, const Json1[] list, const byte[] src, int v) {
+        for (Role@ r in Role) { if (try r.guild == g) { try r.mine = try r.id == try g.id; } }
+        int each = try Json::first(list, v);
+        while (each != 0) {
+            Named n = try Ids::get(try Json::id(list, src, each));
+            if (alive(n.role)) { try n.role.mine = true; }
+            each = try Json::next(list, each);
+        }
+    }
+
+    pub void drop_guild(Guild@ g) {
+        for (Channel@ c in Channel) { if (try c.guild == g) { try drop_channel(c); } }
+        for (Role@ r in Role) { if (try r.guild == g) { try Store::drop(try r.name); try free r; } }
+        for (Member@ m in Member) { if (try m.guild == g) { try Store::drop(try m.nick); try free m; } }
+        try Store::drop(try g.name); try Store::drop(try g.icon); try Store::drop(try g.emojis);
+        try free g;
+        changed++;
+    }
+
+    // ---- channels ----
+
+    ChannelSort sort_of(int kind) {
+        if (kind == 0 || kind == 5) { return SORT_TEXT; }
+        if (kind == 1) { return SORT_DM; }
+        if (kind == 3) { return SORT_GROUP; }
+        if (kind == 2 || kind == 13) { return SORT_VOICE; }
+        if (kind == 4) { return SORT_CATEGORY; }
+        if (kind >= 10 && kind <= 12) { return SORT_THREAD; }
+        if (kind == 15 || kind == 16) { return SORT_FORUM; }
+        return SORT_OTHER;
+    }
+
+    // g may be null: then the server is the one named inside, or it is a direct message.
+    pub Channel@ channel_from(Guild@ g, const Json1[] list, const byte[] src, int v) {
+        long id = try Json::id(list, src, try Json::get(list, src, v, "id"));
+        int kind = try Json::get(list, src, v, "type");
+        if (id == 0 || kind == 0) { return null; }
+        if (g == null) { g = try guild(try Json::id(list, src, try Json::get(list, src, v, "guild_id"))); }
+        Named n = try Ids::get(id);
+        n.id = id;
+        if (!alive(n.channel)) {
+            n.channel = try new Channel;
+            try n.channel.id = id;
+            try Ids::set(n);
+        }
+        Channel@ c = n.channel;
+        try c.seen = true;
+        try c.guild = g;
+        try c.kind = try Json::number(list, src, kind);
+        try c.sort = try sort_of(try c.kind);
+        try c.parent = try Json::id(list, src, try Json::get(list, src, v, "parent_id"));
+        try c.position = try Json::number(list, src, try Json::get(list, src, v, "position"));
+        try c.name = try keep(c.name, list, src, try Json::get(list, src, v, "name"));
+        try c.topic = try keep(c.topic, list, src, try Json::get(list, src, v, "topic"));
+        try c.icon = try keep(c.icon, list, src, try Json::get(list, src, v, "icon"));
+        try c.overwrites = try keep_json(c.overwrites, list, src, try Json::get(list, src, v, "permission_overwrites"));
+        try wrote(c, try Json::id(list, src, try Json::get(list, src, v, "last_message_id")));
+        int member = try Json::get(list, src, v, "member");
+        if (try Json::there(list, member)) {
+            try c.joined = true;
+            int m = try Json::get(list, src, member, "muted");
+            if (m != 0) { try c.muted = try Json::yes(list, m); }
+        }
+        int about = try Json::get(list, src, v, "thread_metadata");
+        if (about != 0) { try c.archived = try Json::yes(list, try Json::get(list, src, about, "archived")); }
+        int ids = try Json::first(list, try Json::get(list, src, v, "recipient_ids"));      // READY sends the people themselves separately
+        int each = try Json::first(list, try Json::get(list, src, v, "recipients"));
+        if (each != 0 || ids != 0) { try c.npeople = 0; }
+        while (ids != 0 && each == 0 && try c.npeople < 10) {
+            User@ u = try someone(try Json::id(list, src, ids));
+            if (u != null) { try c.people[c.npeople] = u.id; try c.npeople += 1; }
+            ids = try Json::next(list, ids);
+        }
+        while (each != 0 && try c.npeople < 10) {
+            User@ u = try user(list, src, each);
+            if (u != null) { try c.people[c.npeople] = u.id; try c.npeople += 1; }
+            each = try Json::next(list, each);
+        }
+        changed++;
+        return c;
+    }
+
+    // A message was written there. An older one than we know of changes nothing.
+    pub void wrote(Channel@ c, long id) { if (id > try c.last) { try c.last = id; changed++; } }
+
+    pub bool unread(Channel@ c) { return try c.last > try c.read; }
+
+    // What a direct message is ordered by: its newest message, or when it began.
+    pub long recent(Channel@ c) { return try c.last != 0 ? try c.last : try c.id; }
+
+    pub void drop_channel(Channel@ c) {
+        while (try c.newest != null) { try drop_message(try c.newest); }
+        for (Voice@ o in Voice) { if (try o.channel == c) { try Store::drop(try o.session); try free o; } }
+        for (Typing@ t in Typing) { if (try t.channel == c) { try free t; } }
+        try Store::drop(try c.name); try Store::drop(try c.topic); try Store::drop(try c.icon); try Store::drop(try c.overwrites);
+        try free c;
+        changed++;
+    }
+
+    // Writes what to call a channel: its name, or the people in it. Returns where it ends.
+    pub int channel_name(Channel@ c, byte[] dst, int at, int limit) {
+        if (try c.name != 0) { return try Store::get(try c.name, dst, at, limit); }
+        int n = try c.npeople;
+        for (int i = 0; i < n; i++) {
+            if (i > 0 && at + 2 <= limit) { at = try Bytes::put(dst, at, ", "); }
+            User@ u = try person(try c.people[i]);
+            if (u != null) { at = try user_name(u, dst, at, limit); }
+        }
+        return at;
+    }
+
+    pub int user_name(User@ u, byte[] dst, int at, int limit) {
+        return try Store::get(try u.shown != 0 ? try u.shown : try u.name, dst, at, limit);
+    }
+
+    // Works out which of a server's channels we may see.
+    pub void permissions(Guild@ g) {
+        long everywhere = 0;
+        bool known = false;
+        for (Role@ r in Role) {
+            if (try r.guild == g && try r.mine) { everywhere |= try r.allows; known = true; }
+        }
+        bool all = (everywhere & 8) != 0 || (me != null && try g.owner == try me.id);
+        for (Channel@ c in Channel) {
+            if (try c.guild != g || try c.sort == SORT_THREAD) { continue; }
+            try c.hidden = known && !all && (try allowed(c, everywhere) & 1024) == 0;
+        }
+        for (Channel@ c in Channel) {                       // a thread is as visible as the channel it is in
+            if (try c.guild != g || try c.sort != SORT_THREAD) { continue; }
+            Channel@ up = try channel(try c.parent);
+            try c.hidden = up != null && try up.hidden;
+        }
+        changed++;
+    }
+
+    // What we may do in a channel: what our roles allow anywhere, changed first by its
+    // rule for everyone, then by those for our roles, then by one for us alone.
+    pub long allowed(Channel@ c, long bits) {
+        if (try c.overwrites == 0) { return bits; }
+        int n = try Store::get(try c.overwrites, old, 0, len(old));
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        if (!(try Json::parse(reader, old, parts, len(parts)))) { return bits; }
+        long all_yes = 0; long all_no = 0; long role_yes = 0; long role_no = 0; long my_yes = 0; long my_no = 0;
+        int each = try Json::first(parts, 1);
+        while (each != 0) {
+            long id = try Json::id(parts, old, try Json::get(parts, old, each, "id"));
+            long yes = try Json::id(parts, old, try Json::get(parts, old, each, "allow"));
+            long no = try Json::id(parts, old, try Json::get(parts, old, each, "deny"));
+            if (try Json::number(parts, old, try Json::get(parts, old, each, "type")) == 1) {
+                if (me != null && id == try me.id) { my_yes = yes; my_no = no; }
+            } else if (id == try c.guild.id) { all_yes = yes; all_no = no; }
+            else {
+                Named r = try Ids::get(id);
+                if (alive(r.role) && try r.role.mine) { role_yes |= yes; role_no |= no; }
+            }
+            each = try Json::next(parts, each);
+        }
+        bits = (bits & ~all_no) | all_yes;
+        bits = (bits & ~role_no) | role_yes;
+        return (bits & ~my_no) | my_yes;
+    }
+
+    // ---- messages ----
+
+    // Adds a message where it belongs by its id, or updates the one we have.
+    pub Message@ message_from(const Json1[] list, const byte[] src, int v) {
+        long id = try Json::id(list, src, try Json::get(list, src, v, "id"));
+        Channel@ c = try channel(try Json::id(list, src, try Json::get(list, src, v, "channel_id")));
+        if (id == 0 || c == null) { return null; }
+        Named n = try Ids::get(id);
+        n.id = id;
+        Message@ m = n.message;
+        if (!alive(m)) {
+            m = try new Message;
+            try m.id = id;
+            try m.channel = c;
+            n.message = m;
+            try Ids::set(n);
+            // nearly always it goes at one of the two ends
+            Message@ below = null;
+            if (try c.oldest != null && id < try c.oldest.id) { below = try c.oldest; }
+            else {
+                Message@ above = try c.newest;
+                while (above != null && try above.id > id) { below = above; above = try above.older; }
+            }
+            Message@ over = below == null ? try c.newest : try below.older;
+            try m.newer = below; try m.older = over;
+            if (below == null) { try c.newest = m; } else { try below.older = m; }
+            if (over == null) { try c.oldest = m; } else { try over.newer = m; }
+            try c.nmessages += 1;
+        }
+        try m.raw = try keep_json(try m.raw, list, src, v);
+        try m.edits += 1;
+        try m.kind = try Json::number(list, src, try Json::get(list, src, v, "type"));
+        User@ u = try user(list, src, try Json::get(list, src, v, "author"));
+        if (u != null) { try m.author = u; }
+        int each = try Json::first(list, try Json::get(list, src, v, "mentions"));      // so that <@id> can be shown as a name
+        while (each != 0) {
+            User@ named = try user(list, src, each);
+            try member_from(try c.guild, named, list, src, try Json::get(list, src, each, "member"));
+            each = try Json::next(list, each);
+        }
+        try wrote(c, id);
+        changed++;
+        return m;
+    }
+
+    // Reads a message's JSON into `parts`, over `old`; false if it cannot be.
+    bool open_raw(Message@ m) {
+        int n = try Store::get(try m.raw, old, 0, len(old));
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        return try Json::parse(reader, old, parts, len(parts));
+    }
+
+    void close_raw(Message@ m, int at) {
+        try mixed[at] = '}';
+        try Store::drop(try m.raw);
+        try m.raw = 0;
+        try m.raw = try Store::put(mixed, 0, at + 1);
+        try m.edits += 1;
+        changed++;
+    }
+
+    // Somebody reacted (delta 1) or took it back (-1); 0 removes the emoji, or with no emoji all of them.
+    pub void reacted(Message@ m, const Json1[] list, const byte[] src, int emoji, int delta, bool mine) {
+        if (!alive(m) || !(try open_raw(m))) { return; }
+        int at = 1;
+        mixed[0] = '{';
+        int each = try Json::first(parts, 1);
+        while (each != 0) {
+            if (!(try Json::key_is(parts, old, each, "reactions"))) { at = try member_text(at, parts, old, each); }
+            each = try Json::next(parts, each);
+        }
+        at = try Bytes::put(mixed, at, at > 1 ? ",\"reactions\":[" : "\"reactions\":[");
+        bool met = false; bool some = false;
+        long id = try Json::id(list, src, try Json::get(list, src, emoji, "id"));
+        int name = try Json::get(list, src, emoji, "name");
+        each = emoji == 0 ? 0 : try Json::first(parts, try Json::get(parts, old, 1, "reactions"));
+        while (each != 0) {
+            int e = try Json::get(parts, old, each, "emoji");
+            int c = try Json::number(parts, old, try Json::get(parts, old, each, "count"));
+            bool me_too = try Json::yes(parts, try Json::get(parts, old, each, "me"));
+            long other = try Json::id(parts, old, try Json::get(parts, old, e, "id"));
+            int known = try Json::get(parts, old, e, "name");
+            bool same = id == other && (id != 0 || (try parts[known].n == try list[name].n
+                        && try Bytes::same(old, try parts[known].at, src, try list[name].at, try list[name].n)));
+            if (same) {
+                met = true;
+                // our own comes twice: at once when we ask for it, and again as news
+                if (delta == 0) { c = 0; }
+                else if (!mine) { c += delta; }
+                else if (me_too != (delta > 0)) { c += delta; me_too = delta > 0; }
+            }
+            if (c > 0) {
+                at = try reaction(at, some, c, me_too);
+                int from = try parts[e].at;
+                int n = try span(parts, old, e) - from;
+                try Bytes::move(mixed, at, old, from, n);
+                at = try Bytes::put(mixed, at + n, "}");
+                some = true;
+            }
+            each = try Json::next(parts, each);
+        }
+        if (!met && delta > 0) {
+            at = try reaction(at, some, 1, mine);
+            int from = try list[emoji].at;
+            int n = try span(list, src, emoji) - from;
+            try Bytes::move(mixed, at, src, from, n);
+            at = try Bytes::put(mixed, at + n, "}");
+        }
+        try mixed[at] = ']';
+        try close_raw(m, at + 1);
+    }
+
+    int reaction(int at, bool more, int c, bool mine) {
+        at = try Bytes::put(mixed, at, more ? ",{\"count\":" : "{\"count\":");
+        at = try Bytes::put_number(mixed, at, c);
+        return try Bytes::put(mixed, at, mine ? ",\"me\":true,\"emoji\":" : ",\"me\":false,\"emoji\":");
+    }
+
+    // An update names only what differs: its members replace ours, and the rest stays.
+    pub void patch(const Json1[] list, const byte[] src, int v) {
+        Message@ m = try message(try Json::id(list, src, try Json::get(list, src, v, "id")));
+        if (!alive(m)) { return; }
+        if (!(try open_raw(m))) { return; }
+        int at = 1;
+        mixed[0] = '{';
+        int each = try Json::first(list, v);
+        while (each != 0) { at = try member_text(at, list, src, each); each = try Json::next(list, each); }
+        each = try Json::first(parts, 1);
+        while (each != 0) {
+            Json1 j = try parts[each];
+            bool replaced = false;
+            int o = try Json::first(list, v);
+            while (o != 0 && !replaced) {
+                Json1 k = try list[o];
+                replaced = k.key_n == j.key_n && try Bytes::same(src, k.key_at, old, j.key_at, k.key_n);
+                o = k.next;
+            }
+            if (!replaced) { at = try member_text(at, parts, old, each); }
+            each = j.next;
+        }
+        try close_raw(m, at);
+    }
+
+    int member_text(int at, const Json1[] list, const byte[] src, int v) {
+        Json1 j = try list[v];
+        if (at > 1) { try mixed[at] = ','; at++; }
+        at = try Json::put(mixed, at, src, j.key_at, j.key_n);
+        try mixed[at] = ':';
+        at++;
+        int from = j.kind == JSON_TEXT ? j.at - 1 : j.at;
+        int n = try span(list, src, v) - from;
+        try Bytes::move(mixed, at, src, from, n);
+        return at + n;
+    }
+
+    pub void drop_message(Message@ m) {
+        Channel@ c = try m.channel;
+        Message@ below = try m.newer; Message@ over = try m.older;
+        if (below == null) { try c.newest = over; } else { try below.older = over; }
+        if (over == null) { try c.oldest = below; } else { try over.newer = below; }
+        try c.nmessages -= 1;
+        try Store::drop(try m.raw);
+        try free m;
+        changed++;
+    }
+}

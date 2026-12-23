@@ -1,0 +1,118 @@
+// Texts of any length, and finding things by their id.
+//
+// A text is kept in rows of 128 bytes chained together and known by a number;
+// 0 is the empty text. `get` copies it out, as memory cannot be pointed into.
+module Store {
+    byte rows[*][128];
+    int links[*];               // the row after this one, or 0
+    int sizes[*];               // of the whole text, kept at its first row
+    int spare;                  // a chain of rows nobody uses
+
+    int take() {
+        if (spare != 0) { int r = spare; spare = try links[r]; try links[r] = 0; return r; }
+        if (len(rows) == 0) { try resize(rows, 1); try resize(links, 1); try resize(sizes, 1); }
+        int n = len(rows);
+        try resize(rows, n + 1); try resize(links, n + 1); try resize(sizes, n + 1);
+        return n;
+    }
+
+    pub int put(const byte[] src, int from, int n) {
+        if (n <= 0) { return 0; }
+        int first = 0; int last = 0; int at = 0;
+        while (at < n) {
+            int r = try take();
+            if (first == 0) { first = r; } else { try links[last] = r; }
+            last = r;
+            int m = n - at < 128 ? n - at : 128;
+            try Bytes::move(rows[r], 0, src, from + at, m);
+            at += m;
+        }
+        try sizes[first] = n;
+        return first;
+    }
+
+    pub int size(int id) { return id == 0 ? 0 : try sizes[id]; }
+
+    // Copies as much as fits below `limit` and returns where it ends.
+    pub int get(int id, byte[] dst, int at, int limit) {
+        int left = try size(id);
+        int r = id;
+        while (left > 0) {
+            int m = left < 128 ? left : 128;
+            if (m > limit - at) { m = limit - at; }
+            if (m <= 0) { break; }
+            try Bytes::move(dst, at, rows[r], 0, m);
+            at += m; left -= m;
+            r = try links[r];
+        }
+        return at;
+    }
+
+    pub void drop(int id) {
+        int r = id;
+        while (r != 0) { int after = try links[r]; try links[r] = spare; spare = r; r = after; }
+    }
+
+    pub int rows_used() {
+        int idle = 0; int r = spare;
+        while (r != 0) { idle++; r = try links[r]; }
+        return len(rows) == 0 ? 0 : len(rows) - 1 - idle;
+    }
+}
+
+// Everything Discord names by an id. One id can name more than one thing: a
+// server, its first channel and its everyone-role often share theirs.
+struct Named {
+    long id;
+    Guild@ guild;
+    Channel@ channel;
+    User@ user;
+    Message@ message;
+    Role@ role;
+    Member@ member;
+}
+
+module Ids {
+    Named table[*];             // a power of two of them, at most two thirds used
+    int used;
+    Named kept[*];
+
+    int spot(long id) {
+        int mask = len(table) - 1;
+        int i = (int)((id * 0x9e3779b97f4a7c15L) >> 33) & mask;
+        while (try table[i].id != 0 && try table[i].id != id) { i = (i + 1) & mask; }
+        return i;
+    }
+
+    bool empty(Named n) { return !alive(n.guild) && !alive(n.channel) && !alive(n.user) && !alive(n.message) && !alive(n.role) && !alive(n.member); }
+
+    // Makes room, dropping the ids whose things are all gone.
+    void grow() {
+        try resize(kept, 0);
+        for (int i = 0; i < len(table); i++) {
+            Named n = try table[i];
+            if (n.id != 0 && !(try empty(n))) { try push(kept, n); }
+        }
+        int size = 1024;
+        while (size < len(kept) * 3) { size = size * 2; }
+        try resize(table, 0);
+        try resize(table, size);
+        used = len(kept);
+        for (int i = 0; i < len(kept); i++) { Named n = try kept[i]; try table[try spot(n.id)] = n; }
+        try resize(kept, 0);
+    }
+
+    pub Named get(long id) {
+        Named none;
+        if (id == 0 || len(table) == 0) { return none; }
+        return try table[try spot(id)];
+    }
+
+    pub void set(Named n) {
+        if (n.id == 0) { fail BadMessage; }
+        if ((used + 1) * 3 > len(table) * 2) { try grow(); }
+        int i = try spot(n.id);
+        if (try table[i].id == 0) { used++; }
+        try table[i] = n;
+    }
+}
