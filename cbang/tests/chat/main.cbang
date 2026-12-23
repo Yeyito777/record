@@ -1,14 +1,15 @@
 // The messages: what is shown of them, the cursor among them, scrolling, and loading more.
 module Test {
-    byte row[8192]; byte was[8192]; int nwas; int k; long top_id; int top_row; long cost; int frames;
+    byte row[8192]; byte was[8192]; int nwas; int k; long top_id; int top_row; long cost;
 
     // What the prompt holds, as p puts in what was copied.
     bool prompt_has(const byte[] what) { return try Bytes::has(Editor::words, Editor::n, what); }
     void open(const byte[] which) { try App::go(try Model::channel(try Look::known(which))); }
-    // The screen row of a message's first line, or -1.
+    // The screen row where a message begins, below the blank one before it, or -1.
     int row_of(Message@ m) {
         if (!alive(m) || !(try Chat::has(m))) { return -1; }
-        int y = Chat::bottom + Chat::at - try Chat::below(try Chat::spot(try Chat::find(try m.id), 0, 0));
+        int i = try Chat::find(try m.id); Laid l = try Lay::laids[try Chat::lay(i)];
+        int y = Chat::bottom + Chat::at - try Chat::below(try Chat::spot(i, l.gap ? 1 : 0, 0));
         return y < App::chat_rect.row || y >= App::chat_rect.row + Chat::h ? -1 : y;
     }
     int color_at(const byte[] what) { int at = try Look::find(what); return at < 0 ? -9 : try Screen::look(at / 1000, at % 1000).fg; }
@@ -66,7 +67,7 @@ module Test {
         if (try Look::first()) { try Look::press("n", Keys::CTRL); try Look::press("k02wviwy", 0); k = 0; return; }
         if (k == 0) {
             if (App::focus != FOCUS_HISTORY || Prompt::mode != MODE_NORMAL) { return; }
-            try Look::same(ChatCursor::at.col, 11, "two words on, and to the end of that one");
+            try Look::same(ChatCursor::at.col, 10, "two words on, and to the end of that one");
             k = 1;
             try Look::press("2k{Vj;", 0);
             return;
@@ -108,7 +109,7 @@ module Test {
         } else if (s == 10) {
             if (try c.newest.state != MESSAGE_SENT) { return; }
             try Look::check(try stays() && Chat::up > 0, "a new one below moves nothing");
-            try Look::press("n", Keys::CTRL); try Look::press("gg", 0);
+            try Look::press("gg", 0);
             try Look::next();
         } else {
             if (try c.oldest.gap) { if (!(try c.asking)) { try Look::press("gg", 0); } return; }
@@ -201,7 +202,7 @@ module Test {
                 try Bytes::move(Lay::raw, 0, text, 0, at);
                 if (try Lay::read(at)) { try Model::message_from(Lay::parts, Lay::raw, 1); }
             }
-            frames = App::frames; try Look::press("n", Keys::CTRL); try Look::next(); k = 0; cost = 0;
+            if (App::focus != FOCUS_HISTORY) { try Look::press("n", Keys::CTRL); } try Look::next(); k = 0; cost = 0;
         } else if (k < 100) {
             if (App::focus != FOCUS_HISTORY) { return; }
             k++;

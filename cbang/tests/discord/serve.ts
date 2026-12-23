@@ -67,12 +67,13 @@ const tricks: Record<string, () => Response | void> = {
   nomute: () => { firm = true; },
   shapes: () => {                              // one message of each kind the histories lack
     const base = (content: string, more: object) => ({ ...message(dm, content), ...more });
-    const now = (s: number) => new Date(Date.now() + s * 1000).toISOString();
+    const call = base("", { type: 3 }) as any;
+    call.call = { participants: [other.id, world.self.id], ended_timestamp: new Date(Date.parse(call.timestamp) + 65_500).toISOString() };
     for (const each of [
       base("", { type: 0, message_reference: { type: 1, message_id: history[0].id, channel_id: long.channel.id }, message_snapshots: [{ message: { content: "seen elsewhere", attachments: [], embeds: [] } }] }),
       base("a thread about it", { type: 18, message_reference: { type: 0, channel_id: wide.channel.id } }),
       base("", { type: 6, message_reference: { type: 0, message_id: history[0].id, channel_id: long.channel.id } }),
-      base("", { type: 3, call: { participants: [other.id, world.self.id], ended_timestamp: now(65) } }),
+      call,
       base("to one that is gone", { type: 19, message_reference: { type: 0, message_id: "1", channel_id: dm.id }, referenced_message: null }),
       base("", {}),
       base("| what | n |\n|:--|--:|\n| one | 1 |\n| twelve | 12 |\n\nand **words** with <@" + world.self.id + ">", { mentions: [{ id: world.self.id, username: world.self.username, global_name: world.self.globalName }] }),

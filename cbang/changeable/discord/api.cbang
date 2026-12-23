@@ -32,14 +32,17 @@ struct Line { Http@ h; Call@ call; int got; int sent; int size; int idle_since; 
 const int LINES = 4;
 
 // Where connections go. Tests answer for Discord themselves: then every host is at `via`, on `port`.
+error NotSaid;
 module Hosts {
-    pub byte via[256]; pub int port;
+    pub byte via[256]; pub int port = -1;   // 0: Discord itself. -1: not said yet, so nothing is sent; also after a swap that lost it
     pub byte token[256];                // the account's; never printed
     pub Http@ open(const byte[] host) {
+        if (port < 0) { fail NotSaid; }
         if (port != 0) { return try Web::open_via(host, via, port); }
         return try Web::open(host);
     }
     pub Socket@ socket(const byte[] host, const byte[] path, const byte[] headers) {
+        if (port < 0) { fail NotSaid; }
         if (port != 0) { return try Ws::open_via(host, via, port, path, headers); }
         return try Ws::open(host, path, headers);
     }

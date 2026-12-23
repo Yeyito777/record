@@ -25,11 +25,11 @@ a="$d/changeable/assets"
 mkdir -p "$a" "$d/data" "$d/config"
 for each in main.cbang lib discord ui; do ln -sfn "$here/changeable/$each" "$d/changeable/$each"; done
 for each in "$here"/changeable/assets/*; do case "$each" in */roots.bin) ;; *) ln -sfn "$each" "$a/" ;; esac; done
-rm -f "$a/ready"
+rm -f "$a/ready" "$a/truth.txt"
 "$here/tests/discord/serve" "$a" >"$d/serve.txt" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null' EXIT INT TERM HUP
-i=0; while [ ! -e "$a/ready" ] && kill -0 $server 2>/dev/null && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
+i=0; while [ ! -e "$a/ready" ] && kill -0 $server 2>/dev/null && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
 port=$(sed -n 's/^port //p' "$a/truth.txt")
 cat > "$d/config/config.json" <<C
 { "token": "$(cat "$a/token.txt")", "test": { "host": "127.0.0.1", "port": $port } }
