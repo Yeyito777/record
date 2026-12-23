@@ -1,0 +1,101 @@
+// HPKE (RFC 9180): encrypting something to whoever has the secret of a public
+// key. Only MLS needs it, so it is only here the way MLS uses it: P-256,
+// HKDF-SHA256, AES-128-GCM, one message for each key, and with a label.
+//
+//     Hpke::about(label, context, from, n, info)      32 bytes that say what it is for; both sides must agree
+//     Hpke::seal(theirs, at, info, text, from, n)     writes the ciphertext to Wire
+//     int n = Hpke::open(secret, info, src, at, end, dst)    BadTag if it is not for us
+//     Hpke::secret(seed, out)                         the secret key that belongs to 32 bytes
+
+module Hpke {
+    void suite(bool kem) {
+        try Wire::text("HPKE-v1");
+        if (kem) { try Wire::text("KEM"); try Wire::u16(16); }
+        else { try Wire::text("HPKE"); try Wire::u16(16); try Wire::u16(1); try Wire::u16(1); }
+    }
+
+    void extract(bool kem, const byte[] salt, int nsalt, const byte[] label, const byte[] src, int from, int n, byte[] dst) {
+        int start = Wire::n;
+        try suite(kem);
+        try Wire::text(label);
+        try Wire::bytes(src, from, n);
+        try Hmac::of(salt, nsalt, Wire::b, start, Wire::n - start, dst, 0);
+        Wire::n = start;
+    }
+
+    void expand(bool kem, const byte[] key, const byte[] label, const byte[] info, int ninfo, byte[] dst, int n) {
+        byte all[256];
+        int start = Wire::n;
+        try Wire::u16(n);
+        try suite(kem);
+        try Wire::text(label);
+        try Wire::bytes(info, 0, ninfo);
+        int size = Wire::n - start;
+        try Bytes::move(all, 0, Wire::b, start, size);
+        Wire::n = start;
+        try Hmac::expand(key, all, size, dst, n);
+    }
+
+    pub void about(const byte[] label, const byte[] context, int from, int n, byte[] info) {
+        byte none[1];
+        int start = Wire::n;
+        try Wire::u8(8 + try Bytes::length(label));
+        try Wire::text("MLS 1.0 "); try Wire::text(label);
+        try Wire::vec(context, from, n);
+        try extract(false, none, 0, "info_hash", Wire::b, start, Wire::n - start, info);
+        Wire::n = start;
+    }
+
+    // The key and the nonce that follow from what both sides got of the key exchange.
+    void keys(const byte[] dh, const byte[] enc, int enc_at, const byte[] theirs, int at, const byte[] info, byte[] key, byte[] nonce) {
+        byte none[1]; byte prk[32]; byte both[130]; byte agreed[32]; byte context[65]; byte half[32];
+        try extract(true, none, 0, "eae_prk", dh, 0, 32, prk);
+        try Bytes::move(both, 0, enc, enc_at, 65);
+        try Bytes::move(both, 65, theirs, at, 65);
+        try expand(true, prk, "shared_secret", both, 130, agreed, 32);
+        try extract(false, none, 0, "psk_id_hash", none, 0, 0, half);
+        try Bytes::move(context, 1, half, 0, 32);
+        try Bytes::move(context, 33, info, 0, 32);
+        try extract(false, agreed, 32, "secret", none, 0, 0, prk);
+        try expand(false, prk, "key", context, 65, key, 16);
+        try expand(false, prk, "base_nonce", context, 65, nonce, 12);
+    }
+
+    pub void seal(const byte[] theirs, int at, const byte[] info, const byte[] text, int from, int n) {
+        byte once[32]; byte enc[65]; byte dh[32]; byte key[16]; byte nonce[12]; byte tag[16]; byte none[1];
+        try Ec::secret(once, 0);
+        try Ec::public(once, 0, enc, 0);
+        try Ec::shared(once, theirs, at, dh);
+        try keys(dh, enc, 0, theirs, at, info, key, nonce);
+        try Wire::vec(enc, 0, 65);
+        try Wire::size(n + 16);
+        int start = Wire::n;
+        try Wire::bytes(text, from, n);
+        try Gcm::seal(try Gcm::key(key, 0), nonce, none, 0, Wire::b, start, n, tag);
+        try Wire::bytes(tag, 0, 16);
+    }
+
+    pub int open(const byte[] secret, const byte[] info, const byte[] src, int at, int end, byte[] dst) {
+        byte mine[65]; byte dh[32]; byte key[16]; byte nonce[12]; byte none[1];
+        int enc = try Wire::fixed(src, at, end, 65);
+        Span s = try Wire::vector(src, enc + 65, end);
+        if (s.n < 16) { fail BadTag; }
+        try Ec::public(secret, 0, mine, 0);
+        try Ec::shared(secret, src, enc, dh);
+        try keys(dh, src, enc, mine, 0, info, key, nonce);
+        try Bytes::move(dst, 0, src, s.at, s.n - 16);
+        try Gcm::open(try Gcm::key(key, 0), nonce, none, 0, dst, 0, s.n - 16, src, s.at + s.n - 16, 16);
+        return s.n - 16;
+    }
+
+    pub void secret(const byte[] seed, byte[] out) {
+        byte none[1]; byte prk[32]; byte count[1];
+        try extract(true, none, 0, "dkp_prk", seed, 0, 32, prk);
+        for (int i = 0; i < 256; i++) {
+            count[0] = (byte)i;
+            try expand(true, prk, "candidate", count, 1, out, 32);
+            if (try Ec::is_secret(out, 0)) { return; }
+        }
+        fail BadKey;
+    }
+}

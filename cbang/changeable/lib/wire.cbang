@@ -1,0 +1,78 @@
+// Messages as MLS writes them: numbers highest byte first, and everything whose
+// length varies after its length in 1, 2 or 4 bytes.
+//
+// Written into one long buffer that is used as a stack:
+//
+//     int from = Wire::n;
+//     try Wire::u16(1); try Wire::vec(key, 0, 65);
+//     int list = Wire::n; ...; try Wire::close(list);       // what was written since is one vector
+//     ... Wire::b[from .. Wire::n) ...
+//     Wire::n = from;                                       // and it is gone
+//
+// Read from any array: `Wire::vector` gives where the vector at src[at] begins
+// and how long it is, BadWire if it does not end before `end`.
+
+struct Span { int at; int n; }
+
+error BadWire;
+
+module Wire {
+    pub byte b[1500000];
+    pub int n;
+
+    pub void u8(int v) { try b[n] = (byte)v; n++; }
+    pub void u16(int v) { try Bytes::put16(b, n, v); n += 2; }
+    pub void u32(int v) { try u16(v >> 16); try u16(v); }
+    pub void u64(long v) { try u32((int)(v >> 32)); try u32((int)v); }
+    pub void text(const byte[] t) { n = try Bytes::put(b, n, t); }
+    pub void bytes(const byte[] src, int from, int many) { try Bytes::move(b, n, src, from, many); n += many; }
+
+    int put_size(byte[] dst, int at, int size) {
+        if (size < 64) { try dst[at] = (byte)size; return 1; }
+        if (size < 16384) { try Bytes::put16(dst, at, 0x4000 | size); return 2; }
+        try Bytes::put16(dst, at, 0x8000 | (size >> 16)); try Bytes::put16(dst, at + 2, size);
+        return 4;
+    }
+
+    pub void vec(const byte[] src, int from, int many) {
+        n += try put_size(b, n, many);
+        try bytes(src, from, many);
+    }
+
+    // Only the length of a vector of so many bytes, for one that is not written here whole.
+    pub void size(int many) { n += try put_size(b, n, many); }
+
+    pub void close(int from) {
+        int many = n - from;
+        byte head[4];
+        int k = try put_size(head, 0, many);
+        for (int i = n - 1; i >= from; i--) { try b[i + k] = try b[i]; }
+        for (int i = 0; i < k; i++) { try b[from + i] = try head[i]; }
+        n += k;
+    }
+
+    pub Span vector(const byte[] src, int at, int end) {
+        if (at >= end) { fail BadWire; }
+        int first = try src[at];
+        int k = first < 64 ? 1 : first < 128 ? 2 : 4;
+        if (first >= 192 || at + k > end) { fail BadWire; }
+        Span s;
+        s.n = first & 63;
+        for (int i = 1; i < k; i++) { s.n = (s.n << 8) | try src[at + i]; }
+        s.at = at + k;
+        if (s.n > end - s.at) { fail BadWire; }
+        return s;
+    }
+
+    // A vector that must have this length: a key, a hash, an id. Gives where it begins.
+    pub int fixed(const byte[] src, int at, int end, int many) {
+        Span s = try vector(src, at, end);
+        if (s.n != many) { fail BadWire; }
+        return s.at;
+    }
+
+    pub int get32(const byte[] src, int at) { return (try Bytes::get16(src, at) << 16) | try Bytes::get16(src, at + 2); }
+    pub long get64(const byte[] src, int at) {
+        return ((long)(try get32(src, at)) << 32) | ((long)(try get32(src, at + 4)) & 0xffffffffL);
+    }
+}

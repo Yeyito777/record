@@ -1,0 +1,102 @@
+// One member of a call; the others and the server are in serve.ts.
+module Test {
+    int line; byte held[1000000]; int nheld; int good; int bad; byte part[60000];
+    long user; int slowest; long began; byte work;
+
+    void check(bool ok, const byte[] what) { if (ok) { good++; } else { bad++; print("WRONG:", what); } }
+
+    int nqueue; byte queue[1000000];
+    void answer(int kind, const byte[] src, int from, int n) {
+        try put_int(queue, nqueue, n); try queue[nqueue + 4] = (byte)kind;
+        try Bytes::move(queue, nqueue + 5, src, from, n);
+        nqueue += n + 5;
+    }
+
+    bool proposals(int at, int n) {
+        int end = at + n;
+        Span list = try Wire::vector(held, at + 1, end);
+        int p = list.at;
+        if (try held[at] == 0) { while (p < list.at + list.n) { p = try Mls::propose(0, held, p, list.at + list.n - p); } }
+        else { while (p < list.at + list.n) { int ref = try Wire::fixed(held, p, end, 32); try Mls::revoke(0, held, ref); p = ref + 32; } }
+        return try Mls::proposed(0) > 0;
+    }
+
+    void one(int kind, int at, int n) {
+        Wire::n = 0;
+        if (kind == 'B') {
+            user = try Wire::get64(held, at + 8);
+            try Mls::begin(0, try Wire::get64(held, at), user, held, at + 16, n - 16);
+            try Mls::key_package(0, user);
+            try answer('K', Wire::b, 0, Wire::n);
+        } else if (kind == 'P') {
+            if (!(try proposals(at, n))) { try answer('N', held, 0, 0); return; }
+            try Mls::commit(0);
+            try put_int(queue, nqueue, Wire::n + 4); try queue[nqueue + 4] = 'C';           // where the welcome begins, and both
+            try put_int(queue, nqueue + 5, Mls::commit_size);
+            try Bytes::move(queue, nqueue + 9, Wire::b, Mls::commit_at, Wire::n);
+            nqueue += Wire::n + 9;
+        } else if (kind == 'p') {
+            try proposals(at, n);
+            try answer('o', held, 0, 0);
+        } else if (kind == 'T') {
+            try Mls::take_commit(0, held, at, n);
+            try answer('o', held, 0, 0);
+        } else if (kind == 'W') {
+            try Mls::welcome(0, held, at, n);
+            try answer('o', held, 0, 0);
+        } else if (kind == 't' || kind == 'w') {
+            bool refused = false;
+            long before = try Mls::epoch(0);
+            if (kind == 't') { Mls::take_commit(0, held, at, n) catch { refused = true; } }
+            else { Mls::welcome(0, held, at, n) catch { refused = true; } }
+            try check(refused && try Mls::epoch(0) == before && Wire::n == 0, "a changed message was taken");
+            try answer('o', held, 0, 0);
+        } else if (kind == 'E') {
+            byte code[32];
+            try check(try Mls::epoch(0) == try Wire::get64(held, at), "the epoch");
+            try Mls::authenticator(0, code);
+            if (try held[at + 8] == 1) { try check(try Bytes::same(code, 0, held, at + 9, 32), "the group's secret"); }
+            int members = 0; int me = -1;
+            for (int i = 0; i < try Mls::places(0); i++) {
+                long id = try Mls::member(0, i);
+                if (id != 0) { members++; }
+                if (id == user) { me = i; }
+            }
+            try check(members == try Wire::get32(held, at + 41), "how many are in it");
+            byte leaf[4]; try put_int(leaf, 0, me);
+            try answer('L', leaf, 0, 4);
+        } else {
+            print("mls:", good, "right,", bad + (kind == 'X' ? 0 : 1), "wrong");
+            quit();
+        }
+    }
+
+    pub void begin() {
+        byte port[4];
+        try asset_read("port.bin", port);
+        line = try tcp_connect(try net_resolve("127.0.0.1", get_int(port, 0)));
+        try Mls::identity();
+    }
+    pub void step() {
+        while (true) {
+            int n = try tcp_recv(line, part);
+            if (n <= 0) { break; }
+            try Bytes::move(held, nheld, part, 0, n);
+            nheld += n;
+        }
+        while (nheld >= 5 && nheld >= 5 + try get_int(held, 0)) {
+            int n = try get_int(held, 0); int kind = try held[4];
+            one(kind, 5, n) catch (e) { bad++; print("WRONG: message", kind, "of", n, "bytes:", e); answer('!', held, 0, 0) catch { } }
+            nheld -= n + 5;
+            try Bytes::move(held, 0, held, n + 5, nheld);
+        }
+        if (nqueue > 0) {
+            int sent = try tcp_send(line, queue, nqueue);
+            nqueue -= sent;
+            try Bytes::move(queue, 0, queue, sent, nqueue);
+        }
+    }
+}
+
+void init() { try Test::begin(); }
+void tick() { try Test::step(); }

@@ -1,0 +1,1132 @@
+// MLS (RFC 9420): how the people in a call come to share secrets that nobody
+// else has, and get new ones whenever someone comes or goes. Only what Discord's
+// calls use (DAVE 1.0) is here: ciphersuite 2; members come and go only as the
+// server proposes, and any member turns the proposals into a commit.
+//
+// A group lives in a session, 0 to SESSIONS - 1. A member is a user id.
+//
+//     Mls::identity()                          a new key to sign with, the same for all groups
+//     Mls::begin(s, group, sender, at, n)      a group of only us, with the server's sender in it
+//     Mls::key_package(s)                      writes to Wire what others need to add us
+//     Mls::propose(s, msg, at, n)              one proposal of the server; `Mls::added` is whom it adds, or 0
+//     Mls::forget_last(s); Mls::revoke(s, ref, at)
+//     Mls::commit(s)                           writes to Wire our commit of all that is proposed, and the
+//                                              welcome for those who are new
+//     Mls::take_commit(s, msg, at, n)          the commit that counts: ours or someone else's
+//     Mls::welcome(s, msg, at, n)              we are in
+//     Mls::exported(s, label, context, k, out, n)     a secret made from the group's
+//
+// They fail with BadGroup, BadWire, BadTag, BadKey or BadSignature, and then the
+// group is as it was.
+//
+// The members are the leaves of a binary tree. A parent has a key whose secret
+// all members below it know, so that a new secret can be sent to half the group
+// at once. Nodes are numbered from left to right: leaf i is node 2i.
+
+error BadGroup;
+
+// Where things are in a member's leaf node.
+struct MlsLeaf { int end; int key; int sign; int id; int source; int up; int nup; int body; int sig; int nsig; }
+
+struct MlsNode {
+    int kind;                               // 0 nobody, 1 a member, 2 a parent
+    byte key[65];
+    int nup; byte up[32];                   // the hash that ties it to the parent above
+    byte later[64];                         // a parent: a bit for each member below who does not know its secret
+    int size; byte raw[512]; MlsLeaf leaf;  // a member: as it was written
+    bool hashed; byte hash[32];
+}
+
+struct MlsGroup {
+    bool on;
+    byte id[8];
+    long epoch;
+    int leaves;                             // room for so many: a power of two
+    int me;
+    byte secret[32];                        // of our leaf, and of the parents above us, from below, if we know it
+    byte above[10][32]; bool knows[10];
+    byte ext[512]; int next;                // the group's extensions: the server's key
+    byte confirmed[32]; int nconfirmed;     // hashes of all that happened
+    byte interim[32]; int ninterim;
+    byte start[32]; byte exporter[32]; byte confirm[32]; byte membership[32]; byte authenticator[32];
+    MlsNode node[1023];
+}
+
+struct MlsProposal {
+    byte ref[32];
+    int removes;                            // a leaf, or -1
+    int size; byte pack[1024];              // or whom it adds: the key package,
+    int start; MlsLeaf leaf;                // the first key in it, and the leaf
+    int place;                              // where in the tree it went
+}
+
+module Mls {
+    pub const int SESSIONS = 4;
+    const int LEAVES = 512;
+    const int LEVELS = 10;
+    const int SPARE = 8;                    // the group that is being worked on
+    // for session s: s is the group, s + SESSIONS the one that our own commit would make
+    MlsGroup group[9];
+
+    MlsProposal waiting[4][512]; int nwaiting[4];
+    byte ours[4][32]; bool made[4];         // the hash of our commit
+    byte pack_ref[4][32]; byte pack_start[4][32]; byte pack_leaf[4][32]; bool packed[4];
+
+    byte sign_secret[32]; pub byte sign_public[65];
+    pub long added;
+
+    // ---- secrets and signatures with labels
+
+    void expand(const byte[] secret, const byte[] label, const byte[] about, int from, int n, byte[] dst, int size) {
+        byte info[1000];
+        int start = Wire::n;
+        try Wire::u16(size);
+        try Wire::u8(8 + try Bytes::length(label)); try Wire::text("MLS 1.0 "); try Wire::text(label);
+        try Wire::vec(about, from, n);
+        int all = Wire::n - start;
+        try Bytes::move(info, 0, Wire::b, start, all);
+        Wire::n = start;
+        try Hmac::expand(secret, info, all, dst, size);
+    }
+
+    void derive(const byte[] secret, const byte[] label, byte[] dst) {
+        byte none[1];
+        try expand(secret, label, none, 0, 0, dst, 32);
+    }
+
+    void digest_with(const byte[] label, const byte[] src, int from, int n, byte[] digest) {
+        int start = Wire::n;
+        try Wire::u8(8 + try Bytes::length(label)); try Wire::text("MLS 1.0 "); try Wire::text(label);
+        try Wire::size(n);
+        Hash h = try Sha::start(SHA256);
+        h = try Sha::add(h, Wire::b, start, Wire::n - start);
+        Wire::n = start;
+        h = try Sha::add(h, src, from, n);
+        try Sha::finish(h, digest, 0);
+    }
+
+    // Signs Wire::b[from .. from + n) and writes the signature to Wire, as a vector.
+    void sign(const byte[] label, int from, int n) {
+        byte digest[32]; byte sig[80];
+        try digest_with(label, Wire::b, from, n, digest);
+        int size = try Ec::sign(sign_secret, digest, sig, 0);
+        try Wire::vec(sig, 0, size);
+    }
+
+    void check(const byte[] label, const byte[] src, int from, int n, const byte[] key, int at, const byte[] sig, int sig_at, int sig_n) {
+        byte digest[32];
+        try digest_with(label, src, from, n, digest);
+        try Ec::verify(P256, key, at, 65, digest, 32, sig, sig_at, sig_n);
+    }
+
+    pub void identity() {
+        try Ec::secret(sign_secret, 0);
+        try Ec::public(sign_secret, 0, sign_public, 0);
+    }
+
+    // ---- the tree
+
+    int level(int x) { int k = 0; while (((x >> k) & 1) == 1) { k++; } return k; }
+    int left(int x) { return x ^ (1 << (try level(x) - 1)); }
+    int right(int x) { return x ^ (3 << (try level(x) - 1)); }
+    int parent(int x) { int k = try level(x); return (x | (1 << k)) & ~(2 << k); }
+    int sibling(int x) { int p = try parent(x); return x < p ? try right(p) : try left(p); }
+    int root(int g) { return try group[g].leaves - 1; }
+    bool over(int x, int leaf) { int k = try level(x); return (leaf * 2) >> (k + 1) == x >> (k + 1); }
+
+    // The nodes at or below x are numbered from first to last.
+    int first(int x) { return x - ((1 << try level(x)) - 1); }
+    int last(int x) { return x + ((1 << try level(x)) - 1); }
+    bool empty(int g, int x) {
+        int end = try last(x);
+        for (int i = try first(x); i <= end; i++) { if (try group[g].node[i].kind != 0) { return false; } }
+        return true;
+    }
+
+    bool has_bit(const byte[] bits, int i) { return ((try bits[i >> 3] >> (i & 7)) & 1) == 1; }
+    void set_bit(byte[] bits, int i) { try bits[i >> 3] = (byte)(bits[i >> 3] | (1 << (i & 7))); }
+
+    void touched(int g, int x) {
+        int top = try root(g);
+        while (x != top) { try group[g].node[x].hashed = false; x = try parent(x); }
+        try group[g].node[top].hashed = false;
+    }
+
+    void clear(int g, int x) { MlsNode none; try group[g].node[x] = none; }
+
+    // The nodes whose keys together reach everyone below x, but not those in `fresh`.
+    int res[512]; int nres; byte fresh[64];
+    depth(12) void resolve(int g, int x) {
+        int kind = try group[g].node[x].kind;
+        if (kind == 0) {
+            if ((x & 1) == 1) { try resolve(g, try left(x)); try resolve(g, try right(x)); }
+            return;
+        }
+        if (kind == 2 || !(try has_bit(fresh, x / 2))) { try res[nres] = x; nres++; }
+        if (kind == 2) {
+            int end = try last(x);
+            for (int i = try first(x); i <= end; i += 2) {
+                if (try has_bit(group[g].node[x].later, i / 2) && !(try has_bit(fresh, i / 2))) { try res[nres] = i; nres++; }
+            }
+        }
+    }
+
+    // What the hash of node x is of. For a parent, the hashes of the two below it are given.
+    void put_node(int g, int x, bool there, const byte[] later, const byte[] l, const byte[] r) {
+        if ((x & 1) == 0) {
+            try Wire::u8(1); try Wire::u32(x / 2);
+            try Wire::u8(there ? 1 : 0);
+            if (there) { try Wire::bytes(group[g].node[x].raw, 0, group[g].node[x].size); }
+            return;
+        }
+        try Wire::u8(2);
+        try Wire::u8(there ? 1 : 0);
+        if (there) { try put_parent(g, x, later); }
+        try Wire::vec(l, 0, 32); try Wire::vec(r, 0, 32);
+    }
+
+    void put_parent(int g, int x, const byte[] later) {
+        try Wire::vec(group[g].node[x].key, 0, 65);
+        try Wire::vec(group[g].node[x].up, 0, group[g].node[x].nup);
+        int list = Wire::n;
+        int end = try last(x);
+        for (int i = try first(x); i <= end; i += 2) { if (try has_bit(later, i / 2)) { try Wire::u32(i / 2); } }
+        try Wire::close(list);
+    }
+
+    void hash_node(int g, int x) {
+        int start = Wire::n;
+        if ((x & 1) == 0) { try put_node(g, x, group[g].node[x].kind != 0, fresh, fresh, fresh); }
+        else {
+            int l = try left(x); int r = try right(x);
+            try put_node(g, x, group[g].node[x].kind != 0, group[g].node[x].later, group[g].node[l].hash, group[g].node[r].hash);
+        }
+        try Sha::of(SHA256, Wire::b, start, Wire::n - start, group[g].node[x].hash, 0);
+        try group[g].node[x].hashed = true;
+        Wire::n = start;
+    }
+
+    void hashes(int g) {
+        int end = try group[g].leaves * 2 - 1;
+        for (int step = 1; step <= end; step = step * 2) {
+            for (int x = step - 1; x < end; x += step * 2) {
+                if (!(try group[g].node[x].hashed)) { try hash_node(g, x); }
+            }
+        }
+    }
+
+    // The hash x would have without the members in `gone`.
+    depth(12) void hash_without(int g, int x, const byte[] gone, byte[] dst) {
+        bool any = false;
+        int end = try last(x);
+        for (int i = try first(x); i <= end && !any; i += 2) { any = try has_bit(gone, i / 2); }
+        if (!any) { try Bytes::move(dst, 0, group[g].node[x].hash, 0, 32); return; }
+        byte l[32]; byte r[32]; byte later[64];
+        if ((x & 1) == 1) {
+            try hash_without(g, try left(x), gone, l); try hash_without(g, try right(x), gone, r);
+            for (int i = 0; i < 64; i++) { try later[i] = (byte)(group[g].node[x].later[i] & ~gone[i]); }
+        }
+        int start = Wire::n;
+        try put_node(g, x, (x & 1) == 1 && group[g].node[x].kind != 0, later, l, r);
+        try Sha::of(SHA256, Wire::b, start, Wire::n - start, dst, 0);
+        Wire::n = start;
+    }
+
+    // The hash that whoever gave parent p its key put into the node below it; s is p's other child.
+    void tie(int g, int p, int s, byte[] dst) {
+        byte other[32];
+        try hash_without(g, s, group[g].node[p].later, other);
+        int start = Wire::n;
+        try Wire::vec(group[g].node[p].key, 0, 65);
+        try Wire::vec(group[g].node[p].up, 0, group[g].node[p].nup);
+        try Wire::vec(other, 0, 32);
+        try Sha::of(SHA256, Wire::b, start, Wire::n - start, dst, 0);
+        Wire::n = start;
+    }
+
+    // Whether every parent's key was given to it by a member who is still below it.
+    void check_ties(int g) {
+        byte want[32];
+        fill(fresh, 0);
+        int end = try group[g].leaves * 2 - 1;
+        for (int p = 1; p < end; p += 2) {
+            if (try group[g].node[p].kind == 0) { continue; }
+            bool tied = false;
+            for (int side = 0; side < 2 && !tied; side++) {
+                int c = side == 0 ? try left(p) : try right(p); int s = try sibling(c);
+                try tie(g, p, s, want);
+                nres = 0;
+                try resolve(g, c);
+                for (int i = 0; i < nres && !tied; i++) {
+                    int d = try res[i];
+                    if (try group[g].node[d].nup != 32 || !(try Bytes::same(group[g].node[d].up, 0, want, 0, 32))) { continue; }
+                    // the others that reach c's members must be just those p knows of as added later
+                    tied = true;
+                    int count = 0;
+                    for (int j = try first(c); j <= try last(c); j += 2) { if (try has_bit(group[g].node[p].later, j / 2)) { count++; } }
+                    for (int j = 0; j < nres; j++) {
+                        int o = try res[j];
+                        if (o != d && ((o & 1) == 1 || !(try has_bit(group[g].node[p].later, o / 2)))) { tied = false; }
+                    }
+                    tied = tied && count == nres - 1;
+                }
+            }
+            if (!tied) { fail BadGroup; }
+        }
+    }
+
+    // ---- members
+
+    // A leaf node at src[at..]: where its parts are.
+    MlsLeaf read_leaf(const byte[] src, int at, int end) {
+        MlsLeaf l;
+        l.key = try Wire::fixed(src, at, end, 65);
+        l.sign = try Wire::fixed(src, l.key + 65, end, 65);
+        int p = l.sign + 65;
+        if (p + 2 > end || try Bytes::get16(src, p) != 1) { fail BadGroup; }        // a plain id
+        l.id = try Wire::fixed(src, p + 2, end, 8);
+        p = l.id + 8;
+        for (int i = 0; i < 5; i++) { Span s = try Wire::vector(src, p, end); p = s.at + s.n; }     // what it can do
+        if (p >= end) { fail BadWire; }
+        l.source = try src[p];
+        p++;
+        if (l.source == 1) { p += 16; }
+        else if (l.source == 3) { Span s = try Wire::vector(src, p, end); l.up = s.at; l.nup = s.n; p = s.at + s.n; }
+        else if (l.source != 2) { fail BadGroup; }
+        Span e = try Wire::vector(src, p, end);
+        l.body = e.at + e.n;
+        Span g = try Wire::vector(src, l.body, end);
+        l.sig = g.at; l.nsig = g.n;
+        l.end = g.at + g.n;
+        if (try src[l.key] != 4 || try src[l.sign] != 4 || (l.nup != 0 && l.nup != 32)) { fail BadGroup; }
+        return l;
+    }
+
+    // Whether the member signed the leaf node, which begins at src[at]. One that came with a commit
+    // says for which group and place it is.
+    void check_leaf(int g, int place, const byte[] src, int at, MlsLeaf l) {
+        int start = Wire::n;
+        try Wire::bytes(src, at, l.body - at);
+        if (l.source != 1) { try Wire::vec(group[g].id, 0, 8); try Wire::u32(place); }
+        check("LeafNodeTBS", Wire::b, start, Wire::n - start, src, l.sign, src, l.sig, l.nsig) catch (e) { Wire::n = start; fail e; }
+        Wire::n = start;
+    }
+
+    // Puts src[at..end) at leaf `place`; `l` says where its parts are.
+    void seat(int g, int place, const byte[] src, int at, MlsLeaf l) {
+        int x = place * 2;
+        int size = l.end - at;
+        if (size > 512) { fail TooBig; }
+        try clear(g, x);
+        try group[g].node[x].kind = 1;
+        try group[g].node[x].size = size;
+        try Bytes::move(group[g].node[x].raw, 0, src, at, size);
+        try Bytes::move(group[g].node[x].key, 0, src, l.key, 65);
+        try group[g].node[x].nup = l.nup;
+        try Bytes::move(group[g].node[x].up, 0, src, l.up, l.nup);
+        l.key -= at; l.sign -= at; l.id -= at; l.up -= at; l.body -= at; l.sig -= at; l.end -= at;
+        try group[g].node[x].leaf = l;
+        try touched(g, x);
+    }
+
+    int add(int g, const byte[] src, int at, MlsLeaf l) {
+        int place = 0;
+        int leaves = try group[g].leaves;
+        while (place < leaves && try group[g].node[place * 2].kind != 0) { place++; }
+        if (place == leaves) {
+            if (leaves == LEAVES) { fail TooBig; }
+            try group[g].leaves = leaves * 2;
+            for (int x = leaves * 2 - 1; x < leaves * 4 - 1; x++) { try clear(g, x); }
+        }
+        try seat(g, place, src, at, l);
+        int x = place * 2; int top = try root(g);
+        while (x != top) {
+            x = try parent(x);
+            if (try group[g].node[x].kind != 0) { try set_bit(group[g].node[x].later, place); }
+        }
+        return place;
+    }
+
+    void remove(int g, int place) {
+        if (place < 0 || place >= try group[g].leaves || try group[g].node[place * 2].kind == 0) { fail BadGroup; }
+        int x = place * 2; int top = try root(g);
+        try clear(g, x);
+        while (x != top) {
+            x = try parent(x);
+            try clear(g, x);
+            if (try over(x, group[g].me)) { try group[g].knows[try level(x) - 1] = false; }
+        }
+    }
+
+    // Half as much room for as long as nobody sits in the right half.
+    void shrink(int g) {
+        while (try group[g].leaves > 1 && try empty(g, try right(try root(g)))) { try group[g].leaves = group[g].leaves / 2; }
+    }
+
+    pub int places(int s) { return try group[s].on ? try group[s].leaves : 0; }
+    pub long member(int s, int place) { return try id_at(s, place); }
+    long id_at(int g, int place) {
+        if (try group[g].node[place * 2].kind == 0) { return 0; }
+        return try Wire::get64(group[g].node[place * 2].raw, group[g].node[place * 2].leaf.id);
+    }
+
+    void check_members(int g) {
+        long ids[512];
+        int n = 0;
+        for (int i = 0; i < try group[g].leaves; i++) {
+            long id = try id_at(g, i);
+            if (id == 0) { continue; }
+            for (int j = 0; j < n; j++) { if (try ids[j] == id) { fail BadGroup; } }
+            try ids[n] = id; n++;
+        }
+    }
+
+    // ---- secrets of the group
+
+    void put_context(int g) {
+        try Wire::u16(1); try Wire::u16(2);
+        try Wire::vec(group[g].id, 0, 8);
+        try Wire::u64(group[g].epoch);
+        try hashes(g);
+        try Wire::vec(group[g].node[try root(g)].hash, 0, 32);
+        try Wire::vec(group[g].confirmed, 0, group[g].nconfirmed);
+        try Wire::vec(group[g].ext, 0, group[g].next);
+    }
+
+    // From the secret of the way into this epoch: what the group's members then share.
+    void enter(int g, const byte[] joiner, byte[] welcome) {
+        byte zero[32]; byte member[32]; byte whole[32];
+        try Hmac::extract(joiner, 32, zero, 32, member);
+        try derive(member, "welcome", welcome);
+        int start = Wire::n;
+        try put_context(g);
+        try expand(member, "epoch", Wire::b, start, Wire::n - start, whole, 32);
+        Wire::n = start;
+        try derive(whole, "init", group[g].start);
+        try derive(whole, "exporter", group[g].exporter);
+        try derive(whole, "confirm", group[g].confirm);
+        try derive(whole, "membership", group[g].membership);
+        try derive(whole, "authentication", group[g].authenticator);
+    }
+
+    // The next epoch: g's tree and `confirmed` are already the new ones.
+    void advance(int g, const byte[] secret, byte[] joiner, byte[] welcome) {
+        byte prk[32];
+        try Hmac::extract(group[g].start, 32, secret, 32, prk);
+        int start = Wire::n;
+        try put_context(g);
+        try expand(prk, "joiner", Wire::b, start, Wire::n - start, joiner, 32);
+        Wire::n = start;
+        try enter(g, joiner, welcome);
+    }
+
+    void confirmation(int g, byte[] tag) {
+        try Hmac::of(group[g].confirm, 32, group[g].confirmed, 0, group[g].nconfirmed, tag, 0);
+        Hash h = try Sha::start(SHA256);
+        h = try Sha::add(h, group[g].confirmed, 0, group[g].nconfirmed);
+        byte size[1]; size[0] = 32;
+        h = try Sha::add(h, size, 0, 1);
+        h = try Sha::add(h, tag, 0, 32);
+        try Sha::finish(h, group[g].interim, 0);
+        try group[g].ninterim = 32;
+    }
+
+    pub void exported(int s, const byte[] label, const byte[] context, int k, byte[] dst, int n) {
+        if (!(try group[s].on)) { fail BadGroup; }
+        byte part[32]; byte hash[32];
+        try derive(group[s].exporter, label, part);
+        try Sha::of(SHA256, context, 0, k, hash, 0);
+        try expand(part, "exported", hash, 0, 32, dst, n);
+    }
+
+    pub long epoch(int s) { return try group[s].on ? try group[s].epoch : -1L; }
+    pub void authenticator(int s, byte[] dst) { try Bytes::move(dst, 0, group[s].authenticator, 0, 32); }
+
+    // ---- a new secret for the whole group, given to it by one member
+
+    int path[10]; int beside[10]; int npath;
+    byte steps[10][32]; byte last_step[32];        // the secrets along the path, and what follows from the last
+
+    // The parents above a leaf that get a new key: those with someone on their other side.
+    void find_path(int g, int place) {
+        npath = 0;
+        int x = place * 2; int top = try root(g);
+        while (x != top) {
+            int s = try sibling(x);
+            x = try parent(x);
+            if (!(try empty(g, s))) { try path[npath] = x; try beside[npath] = s; npath++; }
+        }
+    }
+
+    void blank_path(int g, int place) {
+        int x = place * 2; int top = try root(g);
+        while (x != top) {
+            x = try parent(x);
+            try clear(g, x);
+            if (try over(x, group[g].me)) { try group[g].knows[try level(x) - 1] = false; }
+        }
+        try touched(g, place * 2);
+    }
+
+    // Once the path's nodes have their keys: ties each to the one above. Gives what the leaf must carry.
+    int tie_path(int g, int place, byte[] low) {
+        byte hash[32];
+        int n = 0;
+        try hashes(g);
+        for (int i = npath - 1; i >= 0; i--) {
+            int x = try path[i];
+            try group[g].node[x].nup = n;
+            try Bytes::move(group[g].node[x].up, 0, hash, 0, n);
+            try tie(g, x, beside[i], hash);
+            n = 32;
+        }
+        try touched(g, place * 2);
+        try Bytes::move(low, 0, hash, 0, n);
+        return n;
+    }
+
+    // From the secret of step i on: those above it, their keys, and what the epoch begins with.
+    void climb(int g, int i, const byte[] secret, bool give) {
+        byte now[32]; byte seed[32]; byte key[32]; byte point[65];
+        try Bytes::move(now, 0, secret, 0, 32);
+        for (; i < npath; i++) {
+            int x = try path[i];
+            try Bytes::move(steps[i], 0, now, 0, 32);
+            try derive(now, "node", seed);
+            try Hpke::secret(seed, key);
+            try Ec::public(key, 0, point, 0);
+            if (give) { try group[g].node[x].kind = 2; try Bytes::move(group[g].node[x].key, 0, point, 0, 65); }
+            else if (!(try Bytes::same(group[g].node[x].key, 0, point, 0, 65))) { fail BadGroup; }
+            if (try over(x, group[g].me)) {
+                int k = try level(x) - 1;
+                try Bytes::move(group[g].above[k], 0, key, 0, 32);
+                try group[g].knows[k] = true;
+            }
+            try derive(now, "path", now);
+        }
+        try Bytes::move(last_step, 0, now, 0, 32);
+    }
+
+    // ---- what a session does
+
+    pub void end(int s) {
+        try group[s].on = false; try group[s + SESSIONS].on = false;
+        try nwaiting[s] = 0; try made[s] = false; try packed[s] = false;
+    }
+
+    // Our own leaf node. It comes with a key package, or with a commit and then carries the tie.
+    void put_leaf(int g, long id, const byte[] key, bool commit, const byte[] low, int nlow, int place) {
+        int start = Wire::n;
+        try Wire::vec(key, 0, 65);
+        try Wire::vec(sign_public, 0, 65);
+        try Wire::u16(1); try Wire::u8(8); try Wire::u64(id);
+        try Wire::u8(2); try Wire::u16(1);      // MLS 1.0,
+        try Wire::u8(2); try Wire::u16(2);      // this suite,
+        try Wire::u8(0); try Wire::u8(0);       // no extensions or proposals of our own,
+        try Wire::u8(2); try Wire::u16(1);      // plain ids
+        if (commit) { try Wire::u8(3); try Wire::vec(low, 0, nlow); }
+        else { try Wire::u8(1); try Wire::u64(0); try Wire::u64(-1L); }
+        try Wire::u8(0);
+        int body = Wire::n;
+        if (commit) { try Wire::vec(group[g].id, 0, 8); try Wire::u32(place); }
+        int end = Wire::n;
+        try sign("LeafNodeTBS", start, end - start);
+        int size = Wire::n - end;
+        try Bytes::move(Wire::b, body, Wire::b, end, size);
+        Wire::n = body + size;
+    }
+
+    // `sender` is the server's ExternalSender, n bytes at `at`.
+    pub void begin(int s, long channel, long user, const byte[] sender, int at, int n) {
+        try end(s);
+        MlsNode none;
+        byte key[65]; byte low[1]; byte whole[32]; byte tag[32];
+        int start = Wire::n;
+        try Wire::u64(channel);
+        try Bytes::move(group[s].id, 0, Wire::b, start, 8);
+        Wire::n = start;
+        try Wire::u16(5);                       // the one extension: external_senders
+        int data = Wire::n;
+        try Wire::bytes(sender, at, n);
+        try Wire::close(data); try Wire::close(data);
+        try group[s].next = Wire::n - start;
+        try Bytes::move(group[s].ext, 0, Wire::b, start, Wire::n - start);
+        Wire::n = start;
+        try group[s].epoch = 0; try group[s].leaves = 1; try group[s].me = 0;
+        try group[s].nconfirmed = 0; try group[s].ninterim = 0;
+        try fill(group[s].knows, false);
+        try Ec::secret(group[s].secret, 0);
+        try Ec::public(group[s].secret, 0, key, 0);
+        try put_leaf(s, user, key, false, low, 0, 0);
+        try seat(s, 0, Wire::b, start, try read_leaf(Wire::b, start, Wire::n));
+        Wire::n = start;
+        try System::random(whole, 0, 32);
+        try derive(whole, "init", group[s].start);
+        try derive(whole, "exporter", group[s].exporter);
+        try derive(whole, "confirm", group[s].confirm);
+        try derive(whole, "membership", group[s].membership);
+        try confirmation(s, tag);
+        try group[s].on = true;
+    }
+
+    pub void key_package(int s, long user) {
+        byte first_key[65]; byte key[65]; byte low[1];
+        try Ec::secret(pack_start[s], 0); try Ec::secret(pack_leaf[s], 0);
+        try Ec::public(pack_start[s], 0, first_key, 0); try Ec::public(pack_leaf[s], 0, key, 0);
+        int start = Wire::n;
+        try Wire::u16(1); try Wire::u16(2);
+        try Wire::vec(first_key, 0, 65);
+        try put_leaf(s, user, key, false, low, 0, 0);
+        try Wire::u8(0);
+        try sign("KeyPackageTBS", start, Wire::n - start);
+        try digest_with("KeyPackage Reference", Wire::b, start, Wire::n - start, pack_ref[s]);
+        try packed[s] = true;
+    }
+
+    // What every message in the open begins with: which group, when, who. Gives where the content is.
+    int from_leaf;                              // the member it is from, or -1 for the server
+    int read_head(int g, const byte[] m, int at, int end, int content) {
+        if (at + 4 > end || try Bytes::get16(m, at) != 1 || try Bytes::get16(m, at + 2) != 1) { fail BadGroup; }
+        int id = try Wire::fixed(m, at + 4, end, 8);
+        int p = id + 8;
+        if (p + 14 > end || !(try Bytes::same(m, id, group[g].id, 0, 8)) || try Wire::get64(m, p) != try group[g].epoch) { fail BadGroup; }
+        int who = try m[p + 8]; int which = try Wire::get32(m, p + 9);
+        if (who == 1) { from_leaf = which; } else if (who == 2 && which == 0) { from_leaf = -1; } else { fail BadGroup; }
+        Span data = try Wire::vector(m, p + 13, end);
+        p = data.at + data.n;
+        if (p >= end || try m[p] != content) { fail BadGroup; }
+        return p + 1;
+    }
+
+    pub int propose(int s, const byte[] m, int at, int n) {
+        if (!(try group[s].on)) { fail BadGroup; }
+        int end = at + n;
+        int p = try read_head(s, m, at, end, 2);
+        if (from_leaf != -1 || p + 2 > end) { fail BadGroup; }
+        MlsProposal it;
+        int kind = try Bytes::get16(m, p);
+        p += 2;
+        added = 0;
+        if (kind == 3) {
+            if (p + 4 > end) { fail BadWire; }
+            it.removes = try Wire::get32(m, p);
+            p += 4;
+            if (it.removes < 0 || it.removes >= try group[s].leaves || try group[s].node[it.removes * 2].kind == 0) { fail BadGroup; }
+        } else if (kind == 1) {
+            it.removes = -1;
+            int from = p;
+            if (p + 4 > end || try Bytes::get16(m, p) != 1 || try Bytes::get16(m, p + 2) != 2) { fail BadGroup; }
+            it.start = try Wire::fixed(m, p + 4, end, 65);
+            it.leaf = try read_leaf(m, it.start + 65, end);
+            Span ext = try Wire::vector(m, it.leaf.end, end);
+            Span sig = try Wire::vector(m, ext.at + ext.n, end);
+            try check("KeyPackageTBS", m, from, ext.at + ext.n - from, m, it.leaf.sign, m, sig.at, sig.n);
+            if (it.leaf.source != 1) { fail BadGroup; }
+            try check_leaf(s, 0, m, it.start + 65, it.leaf);
+            p = sig.at + sig.n;
+            it.size = p - from;
+            if (it.size > 1024) { fail TooBig; }
+            try Bytes::move(it.pack, 0, m, from, it.size);
+            added = try Wire::get64(m, it.leaf.id);
+            it.leaf = try read_leaf(it.pack, it.start + 65 - from, it.size);
+            it.start -= from;
+        } else { fail BadGroup; }
+        int body = p;
+        Span sig = try Wire::vector(m, p, end);
+        // the server's signature, with the key that the group has for it
+        int start = Wire::n;
+        try Wire::bytes(m, at, body - at);
+        Span ext = try Wire::vector(group[s].ext, 2, group[s].next);
+        Span one = try Wire::vector(group[s].ext, ext.at, group[s].next);
+        int key = try Wire::fixed(group[s].ext, one.at, group[s].next, 65);
+        check("FramedContentTBS", Wire::b, start, Wire::n - start, group[s].ext, key, m, sig.at, sig.n) catch (e) { Wire::n = start; fail e; }
+        Wire::n = start;
+        try digest_with("Proposal Reference", m, at + 2, sig.at + sig.n - at - 2, it.ref);
+        int k = try nwaiting[s];
+        if (k == LEAVES) { fail TooBig; }
+        try waiting[s][k] = it;
+        try nwaiting[s] = k + 1;
+        return sig.at + sig.n;                  // several can follow each other
+    }
+
+    pub int proposed(int s) { return try nwaiting[s]; }
+    pub void forget_last(int s) { try nwaiting[s] -= 1; }
+
+    pub void revoke(int s, const byte[] ref, int at) {
+        int n = try nwaiting[s]; int k = 0;
+        for (int i = 0; i < n; i++) {
+            if (try Bytes::same(waiting[s][i].ref, 0, ref, at, 32)) { continue; }
+            if (k != i) { try waiting[s][k] = waiting[s][i]; }
+            k++;
+        }
+        try nwaiting[s] = k;
+    }
+
+    // Carries out the proposals that are in `taken`. Returns whether someone goes, for then the
+    // group must have a new secret.
+    bool taken[512];
+    bool apply(int s, int g) {
+        bool goes = false;
+        fill(fresh, 0);
+        int n = try nwaiting[s];
+        for (int i = 0; i < n; i++) {
+            int place = try waiting[s][i].removes;
+            if (!(try taken[i]) || place < 0) { continue; }
+            if (place == try group[g].me) { fail BadGroup; }                        // it is we who go
+            try remove(g, place);
+            goes = true;
+        }
+        if (goes) { try shrink(g); }
+        for (int i = 0; i < n; i++) {
+            if (!(try taken[i]) || try waiting[s][i].removes >= 0) { continue; }
+            int place = try add(g, waiting[s][i].pack, waiting[s][i].start + 65, waiting[s][i].leaf);
+            try waiting[s][i].place = place;
+            try set_bit(fresh, place);
+        }
+        try check_members(g);
+        return goes;
+    }
+
+    // Of what is written since `start`, all but the first two bytes is what happened.
+    void transcribe(int g, const byte[] m, int from, int n) {
+        Hash h = try Sha::start(SHA256);
+        h = try Sha::add(h, group[g].interim, 0, group[g].ninterim);
+        h = try Sha::add(h, m, from, n);
+        try Sha::finish(h, group[g].confirmed, 0);
+        try group[g].nconfirmed = 32;
+    }
+
+    // Where in Wire the commit is, and after it the welcome, if anyone is new.
+    pub int commit_at; pub int commit_size; pub int welcome_size;
+
+    pub void commit(int s) {
+        int n = try nwaiting[s]; int h = s + SESSIONS;
+        if (!(try group[s].on) || n == 0) { fail BadGroup; }
+        try made[s] = false;
+        try group[h] = group[s];
+        int start = Wire::n;
+        write_commit(s, h, n) catch (e) { Wire::n = start; fail e; }
+    }
+
+    void write_commit(int s, int h, int n) {
+        int me = try group[s].me; int start = Wire::n;
+        byte secret[32]; byte low[32]; byte key[65]; byte info[32]; byte tag[32]; byte joiner[32]; byte welcome[32];
+        int news = 0;
+        for (int i = 0; i < n; i++) { try taken[i] = true; if (try waiting[s][i].removes < 0) { news++; } }
+        bool renew = try apply(s, h);
+        try Wire::u16(1); try Wire::u16(1);
+        try Wire::vec(group[s].id, 0, 8); try Wire::u64(group[s].epoch);
+        try Wire::u8(1); try Wire::u32(me);
+        try Wire::u8(0);
+        try Wire::u8(3);
+        int list = Wire::n;
+        for (int i = 0; i < n; i++) { try Wire::u8(2); try Wire::vec(waiting[s][i].ref, 0, 32); }
+        try Wire::close(list);
+        try group[h].epoch += 1;
+        npath = 0;
+        if (renew) {
+            byte first_step[32];
+            try find_path(h, me);
+            try blank_path(h, me);
+            try System::random(first_step, 0, 32);
+            try climb(h, 0, first_step, true);
+            try Bytes::move(secret, 0, last_step, 0, 32);
+            int nlow = try tie_path(h, me, low);
+            try Ec::secret(group[h].secret, 0);
+            try Ec::public(group[h].secret, 0, key, 0);
+            try Wire::u8(1);
+            int leaf = Wire::n;
+            try put_leaf(h, try id_at(s, me), key, true, low, nlow, me);
+            try seat(h, me, Wire::b, leaf, try read_leaf(Wire::b, leaf, Wire::n));
+            int about = Wire::n;
+            try put_context(h);                 // the hash of the messages so far is still the old one
+            try Hpke::about("UpdatePathNode", Wire::b, about, Wire::n - about, info);
+            Wire::n = about;
+            int nodes = Wire::n;
+            for (int i = 0; i < npath; i++) {
+                try Wire::vec(group[h].node[path[i]].key, 0, 65);
+                nres = 0;
+                try resolve(h, beside[i]);
+                int each = Wire::n;
+                for (int j = 0; j < nres; j++) {
+                    try Hpke::seal(group[h].node[res[j]].key, 0, info, steps[i], 0, 32);
+                }
+                try Wire::close(each);
+            }
+            try Wire::close(nodes);
+        } else { try Wire::u8(0); }
+        int body = Wire::n;
+        try put_context(s);
+        int all = Wire::n;
+        try sign("FramedContentTBS", start, all - start);
+        int nsig = Wire::n - all;
+        try Bytes::move(Wire::b, body, Wire::b, all, nsig);
+        Wire::n = body + nsig;
+        try transcribe(h, Wire::b, start + 2, Wire::n - start - 2);
+        try advance(h, secret, joiner, welcome);
+        try confirmation(h, tag);
+        try Wire::vec(tag, 0, 32);
+        int before = Wire::n;
+        try put_member_tag(s, Wire::b, start, body, before);
+        try Sha::of(SHA256, Wire::b, start, Wire::n - start, ours[s], 0);
+        commit_at = start; commit_size = Wire::n - start; welcome_size = 0;
+        if (news > 0) { try write_welcome(s, h, n, tag, joiner, welcome); welcome_size = Wire::n - start - commit_size; }
+        try group[h].on = true;
+        try made[s] = true;
+    }
+
+    // Shows the other members that a member wrote it: over the content m[start..body), the group as
+    // it was and the signature with what follows it, to `end`.
+    void put_member_tag(int s, const byte[] m, int start, int body, int end) {
+        byte tag[32];
+        int from = Wire::n;
+        try Wire::bytes(m, start, body - start);
+        try put_context(s);
+        try Wire::bytes(m, body, end - body);
+        try Hmac::of(group[s].membership, 32, Wire::b, from, Wire::n - from, tag, 0);
+        Wire::n = from;
+        try Wire::vec(tag, 0, 32);
+    }
+
+    void write_welcome(int s, int h, int n, const byte[] tag, const byte[] joiner, const byte[] welcome) {
+        byte key[16]; byte nonce[12]; byte none[1]; byte seal[16]; byte info[32]; byte secrets[80];
+        // the group, which only those who get its key can read
+        int start = Wire::n;
+        try put_context(h);
+        int exts = Wire::n;
+        try Wire::u16(2);
+        int tree = Wire::n;
+        int last_node = try group[h].leaves * 2 - 2;
+        while (try group[h].node[last_node].kind == 0) { last_node--; }
+        for (int x = 0; x <= last_node; x++) {
+            int kind = try group[h].node[x].kind;
+            if (kind == 0) { try Wire::u8(0); continue; }
+            try Wire::u8(1); try Wire::u8(kind);
+            if (kind == 1) { try Wire::bytes(group[h].node[x].raw, 0, group[h].node[x].size); }
+            else { try put_parent(h, x, group[h].node[x].later); }
+        }
+        try Wire::close(tree); try Wire::close(tree); try Wire::close(exts);
+        try Wire::vec(tag, 0, 32);
+        try Wire::u32(group[h].me);
+        try sign("GroupInfoTBS", start, Wire::n - start);
+        try expand(welcome, "key", none, 0, 0, key, 16);
+        try expand(welcome, "nonce", none, 0, 0, nonce, 12);
+        try Gcm::seal(try Gcm::key(key, 0), nonce, none, 0, Wire::b, start, Wire::n - start, seal);
+        try Wire::bytes(seal, 0, 16);
+        int size = Wire::n - start;
+        try Hpke::about("Welcome", Wire::b, start, size, info);
+        // for each who is new, the secret of this epoch and of the lowest parent it shares with us
+        int out = Wire::n;
+        try Wire::u16(2);
+        int list = Wire::n;
+        for (int i = 0; i < n; i++) {
+            if (try waiting[s][i].removes >= 0) { continue; }
+            byte ref[32];
+            try digest_with("KeyPackage Reference", waiting[s][i].pack, 0, waiting[s][i].size, ref);
+            try Wire::vec(ref, 0, 32);
+            secrets[0] = 32; try Bytes::move(secrets, 1, joiner, 0, 32);
+            int k = 34;
+            secrets[33] = 0;
+            for (int j = 0; j < npath; j++) {
+                if (try over(try path[j], waiting[s][i].place)) {
+                    secrets[33] = 1; secrets[34] = 32;
+                    try Bytes::move(secrets, 35, steps[j], 0, 32);
+                    k = 67;
+                    break;
+                }
+            }
+            try secrets[k] = 0;
+            try Hpke::seal(waiting[s][i].pack, waiting[s][i].start, info, secrets, 0, k + 1);
+        }
+        try Wire::close(list);
+        try Wire::vec(Wire::b, start, size);
+        int whole = Wire::n - out;
+        try Bytes::move(Wire::b, start, Wire::b, out, whole);
+        Wire::n = start + whole;
+    }
+
+    pub void take_commit(int s, const byte[] m, int at, int n) {
+        if (!(try group[s].on)) { fail BadGroup; }
+        if (try made[s]) {
+            byte digest[32];
+            try Sha::of(SHA256, m, at, n, digest, 0);
+            if (try Bytes::same(digest, 0, ours[s], 0, 32)) {
+                try group[s] = group[s + SESSIONS];
+                try made[s] = false; try nwaiting[s] = 0;
+                return;
+            }
+        }
+        if (try group[s].epoch == 0) { fail BadGroup; }             // there is no group yet but for our own commit
+        try group[SPARE] = group[s];
+        int start = Wire::n;
+        read_commit(s, m, at, at + n) catch (e) { Wire::n = start; fail e; }
+        try group[s] = group[SPARE];
+        try made[s] = false; try nwaiting[s] = 0;
+    }
+
+    void read_commit(int s, const byte[] m, int at, int end) {
+        int g = SPARE;
+        int p = try read_head(s, m, at, end, 3);
+        int from = from_leaf;
+        if (from < 0 || from >= try group[s].leaves || try group[s].node[from * 2].kind != 1) { fail BadGroup; }
+        Span list = try Wire::vector(m, p, end);
+        fill(taken, false);
+        p = list.at;
+        while (p < list.at + list.n) {
+            if (try m[p] != 2) { fail BadGroup; }
+            int ref = try Wire::fixed(m, p + 1, end, 32);
+            bool found = false;
+            for (int i = 0; i < try nwaiting[s] && !found; i++) {
+                if (!(try taken[i]) && try Bytes::same(waiting[s][i].ref, 0, m, ref, 32)) { try taken[i] = true; found = true; }
+            }
+            if (!found) { fail BadGroup; }
+            p = ref + 32;
+        }
+        if (p >= end) { fail BadWire; }
+        bool renew = try m[p] == 1;
+        int path_at = p + 1;
+        // to its end, for the signature comes after it
+        p = path_at;
+        MlsLeaf leaf; Span nodes;
+        if (renew) {
+            leaf = try read_leaf(m, path_at, end);
+            nodes = try Wire::vector(m, leaf.end, end);
+            p = nodes.at + nodes.n;
+        }
+        int body = p;
+        Span sig = try Wire::vector(m, p, end);
+        int tag_at = try Wire::fixed(m, sig.at + sig.n, end, 32);
+        int mac_at = try Wire::fixed(m, tag_at + 32, end, 32);
+        if (mac_at + 32 != end) { fail BadWire; }
+        int start = Wire::n;
+        try Wire::bytes(m, at, body - at);
+        try put_context(s);
+        try check("FramedContentTBS", Wire::b, start, Wire::n - start, group[s].node[from * 2].raw, group[s].node[from * 2].leaf.sign, m, sig.at, sig.n);
+        Wire::n = start;
+        try put_member_tag(s, m, at, body, tag_at + 32);
+        if (!(try Bytes::same(Wire::b, start + 1, m, mac_at, 32))) { fail BadGroup; }
+        Wire::n = start;
+
+        if (try apply(s, g) && !renew) { fail BadGroup; }
+        for (int i = 0; i < try nwaiting[s]; i++) { if (try taken[i] && try waiting[s][i].removes == from) { fail BadGroup; } }
+        try group[g].epoch += 1;
+        byte secret[32]; byte joiner[32]; byte welcome[32]; byte tag[32];
+        if (renew) { try read_path(g, from, m, path_at, leaf, nodes, secret); }
+        try transcribe(g, m, at + 2, sig.at + sig.n - at - 2);
+        try advance(g, secret, joiner, welcome);
+        try confirmation(g, tag);
+        if (!(try Bytes::same(tag, 0, m, tag_at, 32))) { fail BadGroup; }
+    }
+
+    // The new keys above `from`, and the secret that was encrypted to one of ours.
+    void read_path(int g, int from, const byte[] m, int at, MlsLeaf leaf, Span nodes, byte[] secret) {
+        byte low[32]; byte info[32]; byte step[600];
+        int me = try group[g].me; int end = nodes.at + nodes.n;
+        if (leaf.source != 3 || try Wire::get64(m, leaf.id) != try id_at(g, from)) { fail BadGroup; }
+        if (!(try Bytes::same(m, leaf.sign, group[g].node[from * 2].raw, group[g].node[from * 2].leaf.sign, 65))) { fail BadGroup; }
+        try check_leaf(g, from, m, at, leaf);
+        try find_path(g, from);
+        try blank_path(g, from);
+        int mine = -1;                          // the lowest of the path that is above us too
+        int sealed[10]; int nsealed[10];
+        int p = nodes.at;
+        for (int i = 0; i < npath; i++) {
+            int x = try path[i];
+            int key = try Wire::fixed(m, p, end, 65);
+            Span each = try Wire::vector(m, key + 65, end);
+            try sealed[i] = each.at; try nsealed[i] = each.n;
+            p = each.at + each.n;
+            try group[g].node[x].kind = 2;
+            try Bytes::move(group[g].node[x].key, 0, m, key, 65);
+            if (mine < 0 && try over(x, me)) { mine = i; }
+        }
+        if (p != end || mine < 0) { fail BadGroup; }
+        int nlow = try tie_path(g, from, low);
+        if (nlow != leaf.nup || !(try Bytes::same(low, 0, m, leaf.up, nlow))) { fail BadGroup; }
+        try seat(g, from, m, at, leaf);
+        int about = Wire::n;
+        try put_context(g);
+        try Hpke::about("UpdatePathNode", Wire::b, about, Wire::n - about, info);
+        Wire::n = about;
+        nres = 0;
+        try resolve(g, beside[mine]);
+        p = try sealed[mine];
+        end = p + try nsealed[mine];
+        for (int j = 0; j < nres; j++) {
+            int x = try res[j];
+            int enc = try Wire::fixed(m, p, end, 65);
+            Span text = try Wire::vector(m, enc + 65, end);
+            if (x == me * 2 || ((x & 1) == 1 && try over(x, me) && try group[g].knows[try level(x) - 1])) {
+                if (text.n > 600) { fail BadGroup; }
+                int n = x == me * 2 ? try Hpke::open(group[g].secret, info, m, p, end, step)
+                                    : try Hpke::open(group[g].above[try level(x) - 1], info, m, p, end, step);
+                if (n != 32) { fail BadGroup; }
+                try climb(g, mine, step, false);
+                try Bytes::move(secret, 0, last_step, 0, 32);
+                return;
+            }
+            p = text.at + text.n;
+        }
+        fail BadGroup;
+    }
+
+    byte opened[400000];
+
+    pub void welcome(int s, const byte[] m, int at, int n) {
+        if (!(try packed[s]) || !(try group[s].on) || try group[s].epoch != 0) { fail BadGroup; }
+        int start = Wire::n;
+        read_welcome(s, m, at, at + n) catch (e) { Wire::n = start; fail e; }
+        try group[s] = group[SPARE];
+        try packed[s] = false; try made[s] = false; try nwaiting[s] = 0;
+    }
+
+    void read_welcome(int s, const byte[] m, int at, int end) {
+        int g = SPARE;
+        byte info[32]; byte secrets[600]; byte none[1]; byte key[16]; byte nonce[12]; byte joiner[32]; byte welcome_secret[32]; byte tag[32];
+        if (at + 2 > end || try Bytes::get16(m, at) != 2) { fail BadGroup; }
+        Span list = try Wire::vector(m, at + 2, end);
+        Span sealed = try Wire::vector(m, list.at + list.n, end);
+        if (sealed.n < 16) { fail BadWire; }
+        int p = list.at; int got = -1;
+        while (p < list.at + list.n && got < 0) {
+            int ref = try Wire::fixed(m, p, end, 32);
+            int enc = try Wire::fixed(m, ref + 32, end, 65);
+            Span text = try Wire::vector(m, enc + 65, end);
+            if (try Bytes::same(m, ref, pack_ref[s], 0, 32)) {
+                if (text.n > 600) { fail BadGroup; }
+                try Hpke::about("Welcome", m, sealed.at, sealed.n, info);
+                got = try Hpke::open(pack_start[s], info, m, ref + 32, end, secrets);
+            }
+            p = text.at + text.n;
+        }
+        if (got < 35 || secrets[0] != 32) { fail BadGroup; }
+        for (int i = 0; i < 32; i++) { try joiner[i] = secrets[i + 1]; }
+        bool stepped = secrets[33] == 1;
+        if (stepped && (got < 68 || secrets[34] != 32)) { fail BadGroup; }
+        if (try secrets[stepped ? 67 : 34] != 0) { fail BadGroup; }                 // no other secrets are used here
+
+        byte zero[32]; byte member_secret[32];
+        try Hmac::extract(joiner, 32, zero, 32, member_secret);
+        try derive(member_secret, "welcome", welcome_secret);
+        try expand(welcome_secret, "key", none, 0, 0, key, 16);
+        try expand(welcome_secret, "nonce", none, 0, 0, nonce, 12);
+        int size = sealed.n - 16;
+        try Bytes::move(opened, 0, m, sealed.at, size);
+        try Gcm::open(try Gcm::key(key, 0), nonce, none, 0, opened, 0, size, m, sealed.at + size, 16);
+
+        // the group as it is said to be
+        if (size < 4 || try Bytes::get16(opened, 0) != 1 || try Bytes::get16(opened, 2) != 2) { fail BadGroup; }
+        int id = try Wire::fixed(opened, 4, size, 8);
+        if (id + 16 > size || !(try Bytes::same(opened, id, group[s].id, 0, 8))) { fail BadGroup; }
+        try Bytes::move(group[g].id, 0, opened, id, 8);
+        try group[g].epoch = try Wire::get64(opened, id + 8);
+        int tree_hash = try Wire::fixed(opened, id + 16, size, 32);
+        int confirmed = try Wire::fixed(opened, tree_hash + 32, size, 32);
+        try Bytes::move(group[g].confirmed, 0, opened, confirmed, 32);
+        try group[g].nconfirmed = 32;
+        Span ext = try Wire::vector(opened, confirmed + 32, size);
+        // with the server's key in it, and nothing else, just as in the group that we began
+        if (ext.n != try group[s].next || !(try Bytes::same(opened, ext.at, group[s].ext, 0, ext.n))) { fail BadGroup; }
+        try Bytes::move(group[g].ext, 0, opened, ext.at, ext.n); try group[g].next = ext.n;
+        Span more = try Wire::vector(opened, ext.at + ext.n, size);
+        int tag_at = try Wire::fixed(opened, more.at + more.n, size, 32);
+        if (tag_at + 36 > size) { fail BadWire; }
+        int from = try Wire::get32(opened, tag_at + 32);
+        int body = tag_at + 36;
+        Span sig = try Wire::vector(opened, body, size);
+        Span tree;
+        p = more.at;
+        while (p + 2 <= more.at + more.n) {
+            Span data = try Wire::vector(opened, p + 2, more.at + more.n);
+            if (try Bytes::get16(opened, p) == 2) { tree = try Wire::vector(opened, data.at, data.at + data.n); }
+            p = data.at + data.n;
+        }
+        try read_tree(g, tree);
+        if (from < 0 || from >= try group[g].leaves || try group[g].node[from * 2].kind != 1) { fail BadGroup; }
+        try check("GroupInfoTBS", opened, 0, body, group[g].node[from * 2].raw, group[g].node[from * 2].leaf.sign, opened, sig.at, sig.n);
+        try hashes(g);
+        if (!(try Bytes::same(group[g].node[try root(g)].hash, 0, opened, tree_hash, 32))) { fail BadGroup; }
+        try check_ties(g);
+        try check_members(g);
+
+        // where we are, and what we know of what is above us
+        byte mine[65];
+        try Ec::public(pack_leaf[s], 0, mine, 0);
+        int me = -1;
+        for (int i = 0; i < try group[g].leaves; i++) {
+            if (try group[g].node[i * 2].kind == 1 && try Bytes::same(group[g].node[i * 2].key, 0, mine, 0, 65)) { me = i; }
+        }
+        if (me < 0 || !(try Bytes::same(group[g].node[me * 2].raw, group[g].node[me * 2].leaf.sign, sign_public, 0, 65))) { fail BadGroup; }
+        try group[g].me = me;
+        try fill(group[g].knows, false);
+        for (int i = 0; i < 32; i++) { try group[g].secret[i] = pack_leaf[s][i]; }
+        if (stepped) {
+            byte step[32];
+            for (int i = 0; i < 32; i++) { try step[i] = secrets[i + 35]; }
+            npath = 0;
+            int x = me * 2; int top = try root(g);
+            while (x != top) {
+                x = try parent(x);
+                if (try over(x, from) && try group[g].node[x].kind == 2) { try path[npath] = x; npath++; }
+            }
+            try climb(g, 0, step, false);
+        }
+        byte unused[32];
+        try enter(g, joiner, unused);
+        try confirmation(g, tag);
+        if (!(try Bytes::same(tag, 0, opened, tag_at, 32))) { fail BadGroup; }
+        try group[g].on = true;
+    }
+
+    void read_tree(int g, Span tree) {
+        int p = tree.at; int end = tree.at + tree.n;
+        int x = 0;
+        try group[g].leaves = LEAVES;
+        while (p < end) {
+            if (x >= LEAVES * 2 - 1) { fail TooBig; }
+            try clear(g, x);
+            int there = try opened[p];
+            p++;
+            if (there == 1) {
+                if (p >= end || try opened[p] != 1 + (x & 1)) { fail BadGroup; }
+                p++;
+                if ((x & 1) == 0) {
+                    MlsLeaf l = try read_leaf(opened, p, end);
+                    try check_leaf(g, x / 2, opened, p, l);
+                    try seat(g, x / 2, opened, p, l);
+                    p = l.end;
+                } else {
+                    int key = try Wire::fixed(opened, p, end, 65);
+                    Span up = try Wire::vector(opened, key + 65, end);
+                    Span later = try Wire::vector(opened, up.at + up.n, end);
+                    if ((up.n != 0 && up.n != 32) || later.n % 4 != 0) { fail BadGroup; }
+                    try group[g].node[x].kind = 2;
+                    try Bytes::move(group[g].node[x].key, 0, opened, key, 65);
+                    try group[g].node[x].nup = up.n;
+                    try Bytes::move(group[g].node[x].up, 0, opened, up.at, up.n);
+                    int before = -1;
+                    for (int i = 0; i < later.n; i += 4) {
+                        int place = try Wire::get32(opened, later.at + i);
+                        if (place <= before || place >= LEAVES || !(try over(x, place))) { fail BadGroup; }
+                        try set_bit(group[g].node[x].later, place);
+                        before = place;
+                    }
+                    p = later.at + later.n;
+                }
+            } else if (there != 0) { fail BadWire; }
+            x++;
+        }
+        if (x == 0 || try group[g].node[x - 1].kind == 0) { fail BadGroup; }
+        int leaves = 1;
+        while (leaves * 2 - 1 < x) { leaves = leaves * 2; }
+        for (; x < leaves * 2 - 1; x++) { try clear(g, x); }
+        try group[g].leaves = leaves;
+        // whoever joined below a parent after it got its key must be there
+        for (int q = 1; q < leaves * 2 - 1; q += 2) {
+            for (int i = 0; i < leaves; i++) {
+                if (try has_bit(group[g].node[q].later, i) && try group[g].node[i * 2].kind == 0) { fail BadGroup; }
+            }
+        }
+        for (int q = 0; q < leaves * 2 - 1; q++) { try group[g].node[q].hashed = false; }
+    }
+}
