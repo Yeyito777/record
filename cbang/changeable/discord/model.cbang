@@ -56,7 +56,7 @@ struct Voice {
     bool held_muted; bool held_deaf;    // not by themselves, but by who runs the server
 }
 
-enum MessageState { MESSAGE_SENT, MESSAGE_SENDING, MESSAGE_FAILED }
+enum MessageState { MESSAGE_SENT, MESSAGE_SENDING, MESSAGE_FAILED, MESSAGE_NOTE }       // NOTE: a line that only we see
 
 // A message keeps the JSON it came as, and what a line of chat needs is read from
 // it when it is drawn. So code that wants something new from it finds it there,
@@ -73,11 +73,12 @@ struct Message {
     Message@ older; Message@ newer;
     bool gap;                       // there may be more between the older one and this, not loaded. If not, and there is no older one, it is the first there is
     int why;                        // it could not be sent, in Discord's words: a text
-    int laid; int tall;             // what Chat made of it
+    int laid; int tall; int facts;  // what Chat made of it
 }
 
 module Model {
     pub int changed;
+    pub int people;                     // goes up when somebody is called otherwise, or in another colour
     pub User@ me; pub int premium;      // premium: which Nitro we have, 0 if none
     byte old[262144]; byte mixed[524288]; Json1 parts[20000];
     JsonReader@ reader;
@@ -143,10 +144,12 @@ module Model {
         User@ u = try someone(id);
         int name = try Json::get(list, src, v, "username");
         if (name != 0) {                                    // some events carry only the id
+            int was = try u.name; int was_shown = try u.shown;
             try u.name = try keep(u.name, list, src, name);
             try u.shown = try keep(u.shown, list, src, try Json::get(list, src, v, "global_name"));
             try u.avatar = try keep(u.avatar, list, src, try Json::get(list, src, v, "avatar"));
             try u.bot = try Json::yes(list, try Json::get(list, src, v, "bot"));
+            if (try u.name != was || try u.shown != was_shown) { people++; }
         }
         return u;
     }
@@ -173,7 +176,7 @@ module Model {
             try n.member.guild = g; try n.member.user = u;
             try Ids::set(n);
         }
-        Member@ m = n.member;
+        Member@ m = n.member; int was = try m.nick; Role@ paint = try m.paint;
         try m.nick = try keep(m.nick, list, src, try Json::get(list, src, v, "nick"));
         Role@ best = null;
         try m.height = 0;
@@ -185,6 +188,7 @@ module Model {
             each = try Json::next(list, each);
         }
         try m.paint = best;
+        if (try m.nick != was || best != paint) { people++; }
         changed++;
     }
 
@@ -265,7 +269,8 @@ module Model {
         Role@ r = n.role;
         try r.guild = g;
         try r.name = try keep(r.name, list, src, try Json::get(list, src, v, "name"));
-        try r.color = try Json::number(list, src, try Json::get(list, src, v, "color"));
+        int color = try Json::number(list, src, try Json::get(list, src, v, "color"));
+        if (try r.color != color) { try r.color = color; people++; }
         try r.position = try Json::number(list, src, try Json::get(list, src, v, "position"));
         try r.allows = try Json::id(list, src, try Json::get(list, src, v, "permissions"));
     }

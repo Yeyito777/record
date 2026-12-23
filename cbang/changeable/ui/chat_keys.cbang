@@ -1,0 +1,271 @@
+// Vim's keys among the messages, and copying.
+module ChatKeys {
+    pub long doomed;                                // the message that d was pressed on once
+    int count; int prefix; int object; int find;    // a command that is half typed: g or y; i or a; f or F
+    int found; bool found_forth;                    // what f looked for last
+    byte out[262144]; int nout;
+
+    pub void drop() { count = 0; prefix = 0; object = 0; find = 0; }
+    bool half() { return prefix != 0 || object != 0 || find != 0; }
+    bool visual() { return Prompt::mode == MODE_VISUAL || Prompt::mode == MODE_LINES; }
+    pub bool busy() { return count != 0 || try half() || try visual(); }
+    // The message is not to be deleted after all. Whether one was about to be.
+    pub bool spare() { bool was = doomed != 0; doomed = 0; return was; }
+
+    pub void key(Input e) {
+        int t = e.text; bool normal = !(try visual()) && !(try half());
+        Message@ m = try Chat::chosen();
+        try App::redraw();
+        if (normal && t == ':') { try drop(); try Prompt::react(m); return; }
+        if (e.key == Keys::ESCAPE && Chat::pins && !(try visual())) { try drop(); try Chat::pinned(); return; }
+        if (normal && t == 'd') { try drop(); try remove(m); return; }
+        try spare();
+        if (t == ' ') { if (normal) { try Prompt::space(e, m); } try drop(); return; }
+        if (try visual() && !(try half()) && t == ';') {
+            try take(try ChatCursor::selected(Prompt::mode == MODE_LINES), Prompt::mode == MODE_LINES);
+            Prompt::mode = MODE_NORMAL; try drop();
+            try Prompt::quote(out, 0, nout);
+            return;
+        }
+        if (normal && (t == 'r' || t == 'R')) { try drop(); try Prompt::reply(m, t == 'r'); return; }
+        if (normal && t == 'e' && count == 0 && alive(m) && try m.state == MESSAGE_SENT && try m.author == Model::me) { try Prompt::edit(m); return; }
+        if (len(Chat::flow) == 0 || !alive(ChatCursor::at.m)) {
+            if (e.key == Keys::ESCAPE) { Prompt::mode = MODE_NORMAL; }
+            if (t == 'i' || t == 'a') { try Prompt::focus(t == 'a'); }
+            return;
+        }
+        ChatCursor::at = try ChatCursor::settled(try Chat::again(ChatCursor::at)); ChatCursor::fixed = try ChatCursor::settled(try Chat::again(ChatCursor::fixed));
+        try vim(e, t);
+    }
+
+    void vim(Input e, int t) {
+        Place s = ChatCursor::at;
+        if (find != 0) {
+            bool forth = find == 'f';
+            find = 0;
+            if (t != 0) { found = t; found_forth = forth; for (int k = 0; k < try many(); k++) { s = try ChatCursor::find(s, t, forth); } try go(s); }
+            count = 0;
+            return;
+        }
+        if (object != 0) {
+            Range r; bool some = false; bool yank = prefix == 'y'; bool inner = object == 'i';
+            if (t != 0) { some = try ChatObjects::look(t, inner); r = ChatObjects::found; }
+            try drop();
+            if (!some) { return; }
+            if (yank) { try take(r, false); try copy_out(false); return; }
+            ChatCursor::fixed = r.a; Prompt::mode = Prompt::mode == MODE_LINES ? MODE_LINES : MODE_VISUAL;
+            try go(r.b);
+            return;
+        }
+        if (e.key == Keys::ESCAPE) { Prompt::mode = MODE_NORMAL; try drop(); return; }
+        if (e.key == Keys::ENTER) { try drop(); if (!(try visual())) { try ChatMarks::open(s, false); } return; }
+        if ((t >= '1' && t <= '9') || (t == '0' && count > 0)) { count = count * 10 + t - '0'; if (count > 9999) { count = 9999; } return; }
+        if (try visual()) {
+            if (t == 'i' || t == 'a') { object = t; return; }
+            if (t == 'v' || t == 'V') { Mode to = t == 'v' ? MODE_VISUAL : MODE_LINES; Prompt::mode = Prompt::mode == to ? MODE_NORMAL : to; try drop(); return; }
+            if (t == 'y') { bool lines = Prompt::mode == MODE_LINES; try take(try ChatCursor::selected(lines), lines); try copy_out(lines); Prompt::mode = MODE_NORMAL; try drop(); return; }
+        } else if (prefix == 'y') {
+            if (t == 'i' || t == 'a') { object = t; return; }
+            if (t == 'y') { try take_row(s); try copy_out(false); }
+            try drop();
+            return;
+        } else {
+            if (t == 'v' || t == 'V') { ChatCursor::fixed = s; Prompt::mode = t == 'v' ? MODE_VISUAL : MODE_LINES; try drop(); return; }
+            if (t == 'y') { prefix = 'y'; return; }
+            if ((t == 'i' || t == 'a') && prefix == 0) { try drop(); try Prompt::focus(t == 'a'); return; }
+        }
+        if (prefix == 'g' && t == 'g') { try drop(); try Chat::to_top(); try go(try Chat::spot(0, 0, 0)); return; }
+        prefix = 0;
+        if (t == 'g') { prefix = 'g'; return; }
+        if (t == 'f' || t == 'F') { find = t; return; }
+        try motion(e.key, t, s);
+        count = 0;
+    }
+
+    int many() { return count > 0 ? count : 1; }
+
+    void motion(int key, int t, Place s) {
+        int n = try many();
+        if (t == 'j' || key == Keys::DOWN) { try ChatCursor::rows(n); try ChatCursor::seen(); return; }
+        if (t == 'k' || key == Keys::UP) { try ChatCursor::rows(-n); try ChatCursor::seen(); return; }
+        if (t == 'J' || t == 'K') { try ChatCursor::rows((t == 'J' ? n : -n) * try Chat::eighth()); try ChatCursor::seen(); return; }
+        if (t == 'G') {
+            try Chat::to_bottom();
+            try ChatCursor::at_end();
+            return;
+        }
+        if (t == '0' || key == Keys::HOME) { try go(try ChatCursor::line_start(s)); return; }
+        if (t == '$' || key == Keys::END) { try go(try ChatCursor::line_end(s)); return; }
+        for (int k = 0; k < n; k++) {
+            Place to = s;
+            if (t == 'h' || key == Keys::LEFT) { to = try ChatCursor::left(s); }
+            else if (t == 'l' || key == Keys::RIGHT) { to = try ChatCursor::right(s); }
+            else if (t == 'w' || t == 'W') { to = try ChatCursor::word(s, t == 'W'); }
+            else if (t == 'b' || t == 'B') { to = try ChatCursor::back(s, t == 'B'); }
+            else if (t == 'e' || t == 'E') { to = try ChatCursor::word_end(s, t == 'E'); }
+            else if (t == '{' || t == '}') { to = try ChatCursor::message(s, t == '{' ? -1 : 1); }
+            else if ((t == ';' || t == ',') && found != 0) { to = try ChatCursor::find(s, found, found_forth == (t == ';')); }
+            else { return; }
+            if (try ChatCursor::order(to, s) == 0) { break; }
+            s = to;
+        }
+        try go(s);
+    }
+
+    void go(Place s) { ChatCursor::at = try ChatCursor::settled(s); ChatCursor::want = -1; try ChatCursor::seen(); }
+
+    // Once marks it, twice deletes it.
+    void remove(Message@ m) {
+        if (!alive(m)) { doomed = 0; return; }
+        if (doomed != try m.id) { doomed = try m.id; return; }
+        doomed = 0;
+        try Discord::delete(m);
+    }
+
+    // ---- copying ----
+
+    void copy_out(bool lines) { if (nout > 0) { try Clipboard::copy(out, 0, nout, false); } }
+
+    // The cells from..to of a row, both included, added to what is taken.
+    void cells(Sight g, int from, int to) { for (int x = from; x <= to && x < g.n && nout < len(out) - 64; x++) { nout = try Screen::spell(try Lay::cells[g.at + x].ch, out, nout); } }
+    void blanks_off(int from) { while (nout > from && try out[nout - 1] == ' ') { nout--; } }
+
+    void take_row(Place s) { nout = 0; Sight g = try ChatCursor::see(s); try cells(g, 0, g.last); try blanks_off(0); }
+
+    // A stretch as text: rows of one line are put together, and a picture is its name.
+    pub void take(Range r, bool lines) {
+        nout = 0; bool some = false;
+        for (Place s = r.a; s.m != null; s = try ChatCursor::beside(s, 1)) {
+            Sight g = try ChatCursor::see(s);
+            bool first = s.id == r.a.id && s.line == r.a.line; bool last = s.id == r.b.id && s.line == r.b.line;
+            int n = g.mark > 0 && (g.part == PART_PICTURE || g.first == g.last) ? try picture_name(s, g.mark, some) : 0;
+            if (n == 0) {
+                if (some) { try out[nout] = (byte)(first || !g.on ? '\n' : ' '); nout++; }
+                int from = nout;
+                try cells(g, !lines && first ? r.a.col : lines && !g.on ? 0 : g.first, !lines && last ? r.b.col + 1 - (r.b.col + 1 < g.n && try Lay::cells[g.at + r.b.col + 1].ch == Screen::REST ? 0 : 1) : g.last);
+                if (lines) { try blanks_off(from); }
+                if (g.on && nout == from && from > 0) { nout--; }
+            }
+            some = some || n >= 0;
+            if (last || nout > len(out) - 4096) { break; }
+        }
+    }
+    // 0 if the row is to be taken as it is, 1 if the name was added, -1 if there is nothing to add
+    int picture_name(Place s, int which, bool more) {
+        Mark m = try ChatMarks::of(s, which);
+        if (m.kind != MARK_PICTURE) { return 0; }
+        if (Lay::details || m.id == 0 || s.line != m.line) { return -1; }
+        if (more) { try out[nout] = '\n'; nout++; }
+        nout = try Bytes::put(out, nout, m.image ? "📎 " : "[sticker] ");
+        nout = try Store::get(m.name, out, nout, len(out) - 64);
+        if (m.size > 0) { nout = try Bytes::put(out, nout, " • "); nout = try Lay::size(out, nout, m.size); }
+        return 1;
+    }
+}
+
+// Text objects, looked for in the rows of the message the cursor is on.
+struct FlatCell { int ch; int line; int col; }
+
+module ChatObjects {
+    FlatCell flat[*]; int p; int a; int b;                  // the cursor, and what was found: a up to b, not included
+    pub Range found;
+
+    int kind(int i, bool big) { return try ChatCursor::kind(try flat[i].ch, big); }
+
+    pub bool look(int t, bool inner) {
+        Place s = ChatCursor::at; int i = try Chat::find(s.id);
+        Laid l = try Lay::laids[try Chat::lay(i)];
+        if (t == 'm' || t == 'M') { return try whole(i, l, t == 'M'); }
+        try resize(flat, 0); p = 0;
+        for (int y = 0; y < l.nlines; y++) {
+            ChatRow r = try Lay::lines[l.line + y]; FlatCell f; f.line = y;
+            for (int x = 0; x < r.n; x++) {
+                f.ch = try Lay::cells[r.at + x].ch; f.col = x;
+                if (f.ch == Screen::REST) { continue; }
+                if (y == s.line && x <= s.col) { p = len(flat); }
+                try push(flat, f);
+            }
+            f.ch = '\n'; f.col = r.n > 0 ? r.n - 1 : 0;
+            if (y == s.line && r.n == 0) { p = len(flat); }
+            try push(flat, f);
+        }
+        bool some = false;
+        if (t == 'w' || t == 'W') { some = try word(inner, t == 'W'); }
+        else if (t == '"' || t == '\'' || t == '`') { some = try quotes(inner, t); }
+        else if (t == '(' || t == ')' || t == 'b') { some = try pair(inner, '(', ')'); }
+        else if (t == '{' || t == '}' || t == 'B') { some = try pair(inner, '{', '}'); }
+        else if (t == '[' || t == ']') { some = try pair(inner, '[', ']'); }
+        else if (t == '<' || t == '>') { some = try pair(inner, '<', '>'); }
+        if (!some || a >= b) { return false; }
+        FlatCell from = try flat[a]; FlatCell to = try flat[b - 1];
+        found.a = try Chat::spot(i, from.line, from.col); found.b = try Chat::spot(i, to.line, to.col);
+        return true;
+    }
+
+    // What a message says, or all its rows.
+    bool whole(int i, Laid l, bool all) {
+        int first = -1; int last = -1;
+        for (int y = 0; y < l.nlines; y++) {
+            PartKind part = try Lay::lines[l.line + y].part;
+            if (part == PART_GAP || !(all || part == PART_BODY || part == PART_PICTURE || part == PART_SYSTEM)) { continue; }
+            if (first < 0) { first = y; }
+            last = y;
+        }
+        if (first < 0) { return false; }
+        found.a = try Chat::spot(i, first, 0); found.b = try Chat::spot(i, last, 0);
+        found.a.col = (try ChatCursor::see(found.a)).first; found.b.col = (try ChatCursor::see(found.b)).last;
+        return true;
+    }
+
+    bool word(bool inner, bool big) {
+        int k = try kind(p, big);
+        a = p; b = p + 1;
+        while (a > 0 && try kind(a - 1, big) == k) { a--; }
+        while (b < len(flat) && try kind(b, big) == k) { b++; }
+        if (inner) { return true; }
+        if (b < len(flat) && try kind(b, big) == 0) { while (b < len(flat) && try kind(b, big) == 0) { b++; } }
+        else { while (a > 0 && try kind(a - 1, big) == 0) { a--; } }
+        return true;
+    }
+
+    bool quotes(bool inner, int q) {
+        int from = p; int end = p;
+        while (from > 0 && try flat[from - 1].ch != '\n') { from--; }
+        while (end < len(flat) && try flat[end].ch != '\n') { end++; }
+        int open = -1;
+        for (int i = from; i < end; i++) {
+            if (try flat[i].ch != q || (i > from && try flat[i - 1].ch == '\\')) { continue; }
+            if (open < 0) { open = i; continue; }
+            if (p <= i) { a = inner ? open + 1 : open; b = inner ? i : i + 1; return true; }
+            open = -1;
+        }
+        return false;
+    }
+
+    // Where the bracket at i is closed, or opened if by is -1; or -1.
+    int other(int i, int here, int there, int by) {
+        int deep = 0;
+        for (i += by; i >= 0 && i < len(flat); i += by) {
+            int c = try flat[i].ch;
+            if (c == here) { deep++; }
+            if (c == there) { if (deep == 0) { return i; } deep--; }
+        }
+        return -1;
+    }
+    bool pair(bool inner, int open, int close) {
+        int from = -1; int to = -1; int c = try flat[p].ch;
+        if (c == open) { from = p; to = try other(p, open, close, 1); }
+        else if (c == close) { to = p; from = try other(p, close, open, -1); }
+        else {
+            from = try other(p, close, open, -1);
+            if (from >= 0) { to = try other(from, open, close, 1); }
+            if (from < 0 || to < p) {                       // none is around it: the next one in the row
+                for (from = p; from < len(flat) && try flat[from].ch != open; from++) { if (try flat[from].ch == '\n') { return false; } }
+                to = from < len(flat) ? try other(from, open, close, 1) : -1;
+            }
+        }
+        if (from < 0 || to < 0) { return false; }
+        a = inner ? from + 1 : from; b = inner ? to : to + 1;
+        return true;
+    }
+}

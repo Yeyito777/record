@@ -1,0 +1,198 @@
+// The cursor among the messages: where it is, and where the motions of vim lead from there.
+
+// A row of a message, looked at: its cells are Lay::cells[at..at + n), and the first and last that are no blanks.
+struct Sight { int i; int at; int n; int first; int last; bool on; PartKind part; int mark; }
+
+module ChatCursor {
+    pub Place at;                                    // m is null when it has no place yet
+    pub Place fixed;                                 // the other end of what is selected
+    pub int want = -1;                              // the column j and k try to keep, or -1
+
+    pub void forget() { Place none; at = none; fixed = none; want = -1; }
+    pub void set(Place s) { at = try settled(s); fixed = at; want = -1; }
+
+    // Once a frame: it stays on its row, whatever happened to the messages.
+    pub void follow(bool active) {
+        if (len(Chat::flow) == 0) { if (Prompt::mode == MODE_VISUAL || Prompt::mode == MODE_LINES) { if (active) { Prompt::mode = MODE_NORMAL; } } return; }
+        if (at.id == 0) { if (active) { try at_bottom(); } return; }
+        at = try settled(try Chat::again(at)); fixed = try settled(try Chat::again(fixed));
+    }
+
+    // On the lowest row in view.
+    pub void at_bottom() {
+        if (len(Chat::flow) == 0) { try forget(); return; }
+        Place s = try Chat::spot(len(Chat::flow) - 1, -1, 0);
+        while (try Chat::below(s) < Chat::up) { Place t = try beside(s, -1); if (t.m == null) { break; } s = t; }
+        try set(s);
+    }
+
+    pub void at_end() { if (len(Chat::flow) > 0) { try set(try Chat::spot(len(Chat::flow) - 1, -1, 0)); } }
+
+    // ---- rows ----
+
+    pub Sight see(Place s) {
+        Sight g;
+        g.i = try Chat::find(s.id);
+        Laid l = try Lay::laids[try Chat::lay(g.i)];
+        ChatRow r = try Lay::lines[l.line + s.line];
+        g.at = r.at; g.n = r.n; g.on = r.on; g.part = r.part; g.mark = r.mark;
+        int a = 0; int b = r.n;
+        while (a < b && try Lay::cells[r.at + a].ch == ' ') { a++; }
+        while (b > a && try Lay::cells[r.at + b - 1].ch == ' ') { b--; }
+        if (a == b) { return g; }
+        g.first = a; g.last = b - 1;
+        if (try Lay::cells[r.at + g.last].ch == Screen::REST) { g.last--; }
+        return g;
+    }
+
+    // The row below or above, in the same column; m is null if there is none.
+    pub Place beside(Place s, int by) {
+        int i = try Chat::find(s.id); Place none;
+        Laid l = try Lay::laids[try Chat::lay(i)];
+        if (s.line + by >= 0 && s.line + by < l.nlines) { return try Chat::spot(i, s.line + by, s.col); }
+        if (i + by < 0 || i + by >= len(Chat::flow)) { return none; }
+        return try Chat::spot(i + by, by > 0 ? 0 : -1, s.col);
+    }
+
+    // With the column where the cursor may stand.
+    pub Place settled(Place s) {
+        Sight g = try see(s);
+        if (s.col >= g.first && s.col <= g.last && s.col < g.n && try Lay::cells[g.at + s.col].ch == Screen::REST) { s.col--; }
+        // a picture beside text has columns of its own
+        if (s.col > g.last && try ChatMarks::picture(s) > 0) { return s; }
+        s.col = s.col < g.first ? g.first : s.col > g.last ? g.last : s.col;
+        return s;
+    }
+
+    // Moves by so many rows, down if positive.
+    pub void rows(int by) {
+        int col = want >= 0 ? want : at.col; Place s = at;
+        for (int k = by < 0 ? -by : by; k > 0; k--) { Place t = try beside(s, by < 0 ? -1 : 1); if (t.m == null) { break; } s = t; }
+        s.col = col;
+        at = try settled(s); want = col;
+    }
+    pub void seen() { try Chat::show(at); }
+    // Brings the cursor to the view.
+    pub void into_view() {
+        int y = Chat::h - 1 - (try Chat::below(at) - Chat::up);
+        int by = y < 0 ? -y : y >= Chat::h ? Chat::h - 1 - y : 0;
+        if (by != 0) { int col = want; try rows(by); want = col; }
+    }
+
+    // The rows of what is one line, wrapped: its first and its last.
+    pub Place line_start(Place s) { while (try see(s).on) { Place t = try beside(s, -1); if (t.m == null) { break; } s = t; } s.col = (try see(s)).first; return s; }
+    pub Place line_end(Place s) {
+        while (true) { Place t = try beside(s, 1); if (t.m == null || !(try see(t)).on) { break; } s = t; }
+        s.col = (try see(s)).last;
+        return s;
+    }
+
+    pub int order(Place a, Place b) {
+        if (a.id != b.id) { return a.id < b.id ? -1 : 1; }
+        if (a.line != b.line) { return a.line < b.line ? -1 : 1; }
+        return a.col < b.col ? -1 : a.col > b.col ? 1 : 0;
+    }
+    // What is selected; with whole lines, all of their rows.
+    pub Range selected(bool lines) {
+        Range r; bool forth = try order(fixed, at) <= 0;
+        r.a = forth ? fixed : at; r.b = forth ? at : fixed;
+        if (lines) { r.a = try line_start(r.a); r.b = try line_end(r.b); }
+        return r;
+    }
+
+    // ---- cells ----
+
+    int ch(Sight g, int x) { return x < g.n ? try Lay::cells[g.at + x].ch : ' '; }
+    int after(Sight g, int x) { return try ch(g, x + 1) == Screen::REST ? x + 2 : x + 1; }
+    int before(Sight g, int x) { return x > 1 && try ch(g, x - 1) == Screen::REST ? x - 2 : x - 1; }
+    // 0 a blank, 1 a sign, 2 part of a word; big words are made of all that is no blank
+    pub int kind(int c, bool big) {
+        if (c == ' ' || c == '\n') { return 0; }
+        if (big) { return 2; }
+        if (c < 0) { byte text[40]; int n = try Screen::spell(c, text, 0); c = try Width::read(text, 0, n) & 0xffffff; }
+        return try Letters::is(c) ? 2 : 1;
+    }
+
+    // ---- motions: each returns where it leads ----
+
+    pub Place left(Place s) {
+        Sight g = try see(s);
+        if (s.col > g.first) { s.col = try before(g, s.col); return s; }
+        if (!g.on) { return s; }
+        Place t = try beside(s, -1);
+        if (t.m == null) { return s; }
+        t.col = (try see(t)).last;
+        return t;
+    }
+    pub Place right(Place s) {
+        Sight g = try see(s);
+        if (s.col < g.last) { s.col = try after(g, s.col); return s; }
+        Place t = try beside(s, 1);
+        if (t.m == null) { return s; }
+        g = try see(t);
+        if (!g.on) { return s; }
+        t.col = g.first;
+        return t;
+    }
+
+    pub Place word(Place s, bool big) {
+        Sight g = try see(s); int p = s.col;
+        int k = try kind(try ch(g, p), big);
+        while (k != 0 && p <= g.last && try kind(try ch(g, p), big) == k) { p = try after(g, p); }
+        while (p <= g.last && try kind(try ch(g, p), big) == 0 && g.n > 0) { p = try after(g, p); }
+        if (p <= g.last && g.n > 0) { s.col = p; return s; }
+        Place t = try beside(s, 1);
+        if (t.m == null) { s.col = g.last; return s; }
+        t.col = (try see(t)).first;
+        return t;
+    }
+    pub Place back(Place s, bool big) {
+        Sight g = try see(s); int p = s.col;
+        if (p > g.first) {
+            p = try before(g, p);
+            while (p > g.first && try kind(try ch(g, p), big) == 0) { p = try before(g, p); }
+            int k = try kind(try ch(g, p), big);
+            while (p > g.first && k != 0) { int q = try before(g, p); if (try kind(try ch(g, q), big) != k) { break; } p = q; }
+            s.col = p;
+            return s;
+        }
+        Place t = try beside(s, -1);
+        if (t.m == null) { return s; }
+        t.col = (try see(t)).last;
+        return t;
+    }
+    pub Place word_end(Place s, bool big) {
+        Sight g = try see(s); int p = s.col;
+        if (p >= g.last) {
+            Place t = try beside(s, 1);
+            if (t.m == null) { s.col = g.last; return s; }
+            s = t; g = try see(s); p = g.first;
+        } else {
+            p = try after(g, p);
+            while (p < g.last && try kind(try ch(g, p), big) == 0) { p = try after(g, p); }
+        }
+        int k = try kind(try ch(g, p), big);
+        while (p < g.last && k != 0) { int q = try after(g, p); if (try kind(try ch(g, q), big) != k) { break; } p = q; }
+        s.col = p;
+        return s;
+    }
+
+    pub Place find(Place s, int c, bool forth) {
+        Sight g = try see(s);
+        for (int p = forth ? s.col + 1 : s.col - 1; p >= g.first && p <= g.last; p += forth ? 1 : -1) { if (try ch(g, p) == c) { s.col = p; break; } }
+        return s;
+    }
+
+    // The first row of what one person wrote in one go, above or below this one; below the last, the end of all.
+    pub Place message(Place s, int by) {
+        int i = try Chat::find(s.id);
+        if (by < 0) {
+            for (int k = i; k >= 0; k--) { Place top = try head(k); if (top.m != null && (k < i || top.line < s.line)) { return top; } }
+            return s;
+        }
+        for (int k = i; k < len(Chat::flow); k++) { Place top = try head(k); if (top.m != null && (k > i || top.line > s.line)) { return top; } }
+        return try Chat::spot(len(Chat::flow) - 1, -1, 0);
+    }
+    // m is null if it goes on where the one above ended.
+    Place head(int i) { Laid l = try Lay::laids[try Chat::lay(i)]; Place none; return l.joined ? none : try Chat::spot(i, l.gap ? 1 : 0, 0); }
+}

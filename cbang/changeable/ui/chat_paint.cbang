@@ -1,0 +1,121 @@
+// Draws the messages: copies the rows Lay made, with what the cursor, a selection and the mouse add.
+module ChatPaint {
+    bool active; bool visual; bool lines; Range lit;        // lit: the line the cursor is on, or what is selected
+    byte url[4096]; byte name[2100];
+
+    pub void begin(bool on) {
+        active = on && alive(ChatCursor::at.m);
+        visual = active && (Prompt::mode == MODE_VISUAL || Prompt::mode == MODE_LINES);
+        lines = !visual || Prompt::mode == MODE_LINES;
+        if (!active) { return; }
+        if (visual) { lit = try ChatCursor::selected(lines); }
+        else { lit.a = try ChatCursor::line_start(ChatCursor::at); lit.b = try ChatCursor::line_end(ChatCursor::at); }
+    }
+
+    // Whether a row is among the lit ones.
+    bool among(long id, int line) {
+        if (!active || id < lit.a.id || id > lit.b.id) { return false; }
+        return !(id == lit.a.id && line < lit.a.line) && !(id == lit.b.id && line > lit.b.line);
+    }
+
+    // The message whose first row is `top`, as much of it as the pane shows.
+    pub void message(int i, int top, Rect pane, int h, int back) {
+        Laid l = try Lay::laids[try Chat::lay(i)]; Message@ m = l.message; long id = try m.id;
+        if (l.until != 0) { try App::again(l.until - time_ms()); }
+        int bg = l.ping ? Theme::ping : Theme::page;
+        bool doomed = ChatKeys::doomed != 0 && ChatKeys::doomed == id;
+        int tags = 0;
+        for (int k = 0; k < l.nmarks; k++) {
+            Hit hit; hit.kind = HIT_CHAT; hit.id = id; hit.n = k + 1; hit.hand = try Lay::marks[l.mark + k].kind != MARK_SPIN;
+            int t = try Hits::tag(hit);
+            if (k == 0) { tags = t - 1; }
+        }
+        for (int y = 0; y < l.nlines; y++) {
+            int row = top + y;
+            if (row < pane.row) { continue; }
+            if (row >= pane.row + h) { break; }
+            ChatRow r = try Lay::lines[l.line + y];
+            bool gap = r.part == PART_GAP;
+            try Screen::ids[row] = (id * 8 + (long)(int)r.part) * 4096 + (long)r.nth + 1;
+            bool among_lit = try among(id, y);
+            int ground = among_lit && !visual ? Theme::line : gap ? Theme::page : bg;
+            Cell c; c.ch = ' '; c.fg = Screen::PLAIN; c.tag = back; c.bg = ground;
+            if (ground != Theme::page) { for (int x = 0; x < pane.w; x++) { try Screen::set(row, pane.col + x, c); } }
+            for (int x = 0; x < r.n && x < pane.w - 1; x++) {
+                c = try Lay::cells[r.at + x];
+                if (c.ch == Screen::REST && x > 0 && try Lay::cells[r.at + x - 1].ch >= Screen::STAND_IN) { continue; }
+                if (c.bg == Screen::SEE) { c.bg = ground; }
+                c.tag = c.tag > 0 ? tags + c.tag : back;
+                if (doomed && !gap) { c.fg = Theme::wrong; c.attr = 0; }
+                if (c.ch < Screen::STAND_IN) { try Screen::set(row, pane.col + 1 + x, c); continue; }
+                Pen p; p.fg = c.fg; p.bg = c.bg; p.attr = c.attr; p.tag = c.tag;
+                try Screen::cell(row, pane.col + 1 + x, c.ch, 2, p);
+            }
+            if (visual && among_lit && r.part != PART_PICTURE) { try select(i, id, y, row, pane.col + 1); }
+        }
+        for (int k = 0; k < l.nmarks; k++) {
+            Mark x = try Lay::marks[l.mark + k];
+            if (x.kind == MARK_PICTURE) { try picture(i, x, top + x.line, pane, h, tags + k + 1, visual && try among(id, x.line) && try among(id, x.line + (x.h > 0 ? x.h - 1 : 0)), bg); }
+            else if (x.kind == MARK_SPIN) { int row = top + x.line; if (row >= pane.row && row < pane.row + h) { Pen p = try Theme::ink(Theme::text); p.tag = back; try App::spinner(row, pane.col + 1, p); } }
+        }
+    }
+
+    void select(int i, long id, int line, int row, int col) {
+        Place s; s.id = id; s.line = line;
+        Sight g = try ChatCursor::see(s);
+        int from = !lines && id == lit.a.id && line == lit.a.line ? lit.a.col : g.first;
+        int to = !lines && id == lit.b.id && line == lit.b.line ? lit.b.col : g.last;
+        if (to + 1 < g.n && try Lay::cells[g.at + to + 1].ch == Screen::REST) { to++; }
+        try Screen::tint(row, col + from, to - from + 1, Theme::selected, 0);
+    }
+
+    // `row`: that of its first row, which may be out of view.
+    void picture(int i, Mark m, int row, Rect pane, int h, int tag, bool selected, int bg) {
+        int tall = m.h > 0 ? m.h : 1;
+        if (row >= pane.row + h || row + tall <= pane.row) { return; }
+        if (m.h == 0 && Lay::hidden) { return; }
+        Picture@ p = try wanted(m);
+        if (!alive(p)) { return; }
+        if (m.h == 0 && try p.state == PICTURE_READY) { try Lay::laids[try Chat::lay(i)].version = 0; try App::redraw(); return; }      // now its size is known
+        int left = pane.col + 1 + m.col;
+        Pen back; back.tag = tag; back.bg = bg;
+        for (int y = 0; y < m.h; y++) { if (row + y >= pane.row && row + y < pane.row + h) { try Screen::repeat(row + y, left, ' ', m.w, back); } }
+        if (!(try p.there) && row >= pane.row) { try waiting(p, m, row, left, pane.col + pane.w - left - 1, tag); }
+        if (m.h > 0) { try Pictures::place(p, row, left, m.h, m.w, selected); }
+    }
+
+    Picture@ wanted(Mark m) {
+        int n = try Store::get(m.url, url, 0, len(url));
+        Rect r; r.h = m.h; r.w = m.w;
+        return m.h > 0 ? try Pictures::fitting(url, 0, n, m.wide, m.tall, r) : try Pictures::of(url, 0, n);
+    }
+    // The pictures of a message that is so many rows out of view.
+    pub void far(int i, int rows) {
+        Laid l = try Lay::laids[try Chat::lay(i)];
+        for (int k = 0; k < l.nmarks; k++) { Mark m = try Lay::marks[l.mark + k]; if (m.kind == MARK_PICTURE && (m.h > 0 || !Lay::hidden)) { try Pictures::far(try wanted(m), rows); } }
+    }
+
+    // What stands there until it can be seen.
+    void waiting(Picture@ p, Mark m, int row, int col, int room, int tag) {
+        bool failed = try p.state == PICTURE_FAILED;
+        Pen pen = try Theme::ink(failed ? Theme::wrong : Theme::muted); pen.tag = tag;
+        int n = try Bytes::put(name, 0, failed ? "✗ Could not display " : "Loading ");
+        n = try Store::get(m.name, name, n, len(name) - 8);
+        if (!failed) { n = try Bytes::put(name, n, "…"); try App::spinner(row, col, pen); col += 2; room -= 2; }
+        try Screen::short_text(row, col, name, 0, n, room, pen);
+    }
+
+    // The terminal's own cursor.
+    pub void cursor(Rect pane, int h) {
+        if (!active) { return; }
+        int row = Chat::bottom - (try Chat::below(ChatCursor::at) - Chat::at);
+        int col = pane.col + 1 + ChatCursor::at.col;
+        if (row < pane.row || row >= pane.row + h || col >= pane.col + pane.w) { return; }
+        if (visual && ChatCursor::at.part != PART_PICTURE) {
+            Cell c = try Screen::look(row, col);
+            c.fg = 0; c.bg = Theme::cursor;
+            try Screen::set(row, col, c);
+        }
+        try Screen::cursor(row, col, visual ? Screen::LINE : Screen::BLOCK);
+    }
+}

@@ -1,0 +1,122 @@
+// What can be opened in a message: links, files and pictures, and the message it answers.
+module ChatMarks {
+    byte url[4096]; byte name[1024];
+
+    // One of a message's marks, by its number from 1 on, as Lay's cells have it.
+    pub Mark of(Place s, int n) { Laid l = try Lay::laids[try Chat::lay(try Chat::find(s.id))]; return try Lay::marks[l.mark + n - 1]; }
+
+    // The picture whose cells these are, or 0.
+    pub int picture(Place s) {
+        Laid l = try Lay::laids[try Chat::lay(try Chat::find(s.id))];
+        for (int k = 0; k < l.nmarks; k++) {
+            Mark m = try Lay::marks[l.mark + k];
+            if (m.kind == MARK_PICTURE && s.line >= m.line && s.line < m.line + m.h && s.col >= m.col && s.col < m.col + m.w) { return k + 1; }
+        }
+        return 0;
+    }
+    pub int at(Place s) {
+        int n = try picture(s);
+        if (n > 0) { return n; }
+        Sight g = try ChatCursor::see(s);
+        if (g.part == PART_PICTURE) { return g.mark; }
+        return s.col < g.n ? try Lay::cells[g.at + s.col].tag : 0;
+    }
+
+    // Enter, or a click, on a row: opens what is there. Whether there was something.
+    pub bool open(Place s, bool click) {
+        int n = try at(s); Mark m;
+        if (n > 0) { m = try of(s, n); }
+        if (n > 0 && m.kind == MARK_PICTURE) { if (m.open != 0) { try link(m.open, click); } else { try view(s, n); } return true; }
+        if (n > 0 && m.kind == MARK_LINK && m.plays) { try link(m.open, click); return true; }
+        if (n > 0 && m.kind == MARK_FILE && m.image) { try Lay::turn(m.id); try Glide::jump(); try App::redraw(); return true; }
+        if (!click) {
+            if (Chat::pins) { try Chat::jump(App::chat, s.id); return true; }
+            if (try thread(s.m) || try answered(s) || try forwarded(s)) { return true; }
+        }
+        if (n > 0 && (m.kind == MARK_FILE || m.kind == MARK_LINK)) { try link(m.url, click); return true; }
+        return false;
+    }
+
+    // A click on an invitation does not join: only the keyboard does.
+    void link(int text, bool click) {
+        int n = try Store::get(text, url, 0, len(url));
+        int code = try invite(n);
+        if (click && code > 0) {
+            int k = try Bytes::put(name, 0, "Press Enter on the invite to join ");
+            try Bytes::move(name, k, url, code, n - code);
+            k += n - code;
+            k = try Bytes::put(name, k, ".");
+            try name[k] = 0;
+            try App::tell(name, TONE_MUTED);
+            return;
+        }
+        try Open::link(url, 0, n);
+    }
+    // Where the code of an invitation begins in url[0..n), or 0.
+    int invite(int n) {
+        int at_ = try Bytes::has(url, n, "://discord.gg/") ? 0 : -1;
+        for (int i = 0; i < n; i++) {
+            if (at_ == 0 && i >= 11 && try Bytes::is(url, i - 11, 11, "discord.gg/")) { return i; }
+            if (i >= 19 && try Bytes::is(url, i - 19, 19, "discord.com/invite/")) { return i; }
+        }
+        return 0;
+    }
+
+    // All pictures of the message, large, beginning with this one.
+    void view(Place s, int which) {
+        Laid l = try Lay::laids[try Chat::lay(try Chat::find(s.id))]; int nth = 0; int shown = 0;
+        try Viewer::begin();
+        for (int k = 0; k < l.nmarks; k++) {
+            Mark m = try Lay::marks[l.mark + k];
+            if (m.kind != MARK_PICTURE || m.open != 0) { continue; }
+            if (k + 1 == which) { shown = nth; }
+            int n = try Store::get(m.url, url, 0, len(url)); int t = try Store::get(m.name, name, 0, len(name));
+            Rect r; r.h = m.h; r.w = m.w;
+            try Viewer::add(try Pictures::fitting(url, 0, n, m.wide, m.tall, r), url, 0, n, name, 0, t, m.wide, m.tall);
+            nth++;
+        }
+        try Viewer::show(shown);
+    }
+
+    // The thread that hangs on a message, or whose beginning it tells.
+    bool thread(Message@ m) {
+        if (!(try Lay::parse(m))) { return false; }
+        long id = try Lay::id(try Lay::get(1, "thread"), "id");
+        if (id == 0 && try m.kind == 18) { id = try Lay::id(try Lay::get(1, "message_reference"), "channel_id"); }
+        if (id == 0) { return false; }
+        try go(id, 0);
+        return true;
+    }
+    bool answered(Place s) {
+        if (s.part != PART_REPLY) { return false; }
+        Laid l = try Lay::laids[try Chat::lay(try Chat::find(s.id))];
+        if (l.origin != 0 && l.origin_channel == try s.m.channel.id) { try Chat::jump(App::chat, l.origin); }
+        return true;
+    }
+    bool forwarded(Place s) {
+        Laid l = try Lay::laids[try Chat::lay(try Chat::find(s.id))];
+        if (!l.forward || l.origin == 0) { return false; }
+        try go(l.origin_channel, l.origin);
+        return true;
+    }
+    void go(long channel, long message) {
+        Channel@ c = try Model::channel(channel);
+        if (!alive(c)) { try App::tell("That channel is not one of yours.", TONE_WARNING); return; }
+        if (message != 0) { try Chat::jump(c, message); } else { try App::go(c); }
+    }
+}
+
+// Where a link goes whose address is not to be seen, while the mouse or the cursor is on it.
+module LinkBlock : Blocks(50) {
+    byte words[4096]; int n;
+    int width() {
+        n = 0;
+        if (ChatMouse::hint > 0 && try Chat::has(ChatMouse::over.m)) { try tell(try ChatMarks::of(ChatMouse::over, ChatMouse::hint)); }
+        else if (App::focus == FOCUS_HISTORY && alive(ChatCursor::at.m) && try Chat::has(ChatCursor::at.m)) { int k = try ChatMarks::at(ChatCursor::at); if (k > 0) { try tell(try ChatMarks::of(ChatCursor::at, k)); } }
+        int wide = try Width::of(words, 0, n);
+        return n == 0 ? 0 : 4 + (wide > 80 ? 80 : wide);
+    }
+    void tell(Mark m) { if (m.hint) { n = try Store::get(m.url, words, 0, len(words)); } }
+    int weight() { return 9; }
+    void draw(int row, int col, int w) { try Screen::short_text(row, try Screen::say(row, col, "  ↗ ", try Theme::ink(Theme::muted)), words, 0, n, w - 4, try Theme::ink(Theme::muted)); }
+}

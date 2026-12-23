@@ -1,0 +1,206 @@
+// The colours of code: enough to find one's way in it, not a full reading of any language.
+//
+//     Tongue t = try Code::language(name, n);                  // TONGUE_NONE if it is none we know
+//     try Code::paint(from, to, t);                       // colours Rich::cells[from..to), a row of it
+enum Tongue { TONGUE_NONE, TONGUE_TS, TONGUE_PYTHON, TONGUE_RUST, TONGUE_GO, TONGUE_SHELL, TONGUE_JSON, TONGUE_YAML, TONGUE_HTML, TONGUE_CSS, TONGUE_SQL, TONGUE_C, TONGUE_TOML, TONGUE_DIFF, TONGUE_MARKDOWN }
+
+module Code {
+    const int KEYWORD = 0xc792ea; const int TEXT = 0xc3e88d; const int COMMENT = 0x5f6978; const int NUMBER = 0xf78c6c;
+    const int TYPE = 0x89ddff; const int CALL = 0x82aaff; const int SIGN = 0x89ddff; const int POINT = 0xb4b4b4;
+    int from; int to;
+    byte word[64]; int nword;
+
+    // Whether word[0..nword) is one of a list, written with a space around each. `any`: capitals do not matter.
+    bool among(const byte[] list, bool any) {
+        int n = nword;
+        if (n == 0 || n >= len(word)) { return false; }
+        for (int i = 0; i + n + 1 < len(list); i++) {
+            if (try list[i] != ' ' || try list[i + n + 1] != ' ') { continue; }
+            if (any ? try Bytes::is(list, i + 1, n, word) : try Bytes::same(list, i + 1, word, 0, n)) { return true; }
+        }
+        return false;
+    }
+
+    pub Tongue language(const byte[] name, int n) {
+        fill(word, 0);
+        for (int i = 0; i < n && i < 40; i++) { try word[i] = try name[i]; }
+        nword = n;
+        if (try among(" typescript ts javascript js jsx tsx mjs cjs ", false)) { return TONGUE_TS; }
+        if (try among(" python py ", false)) { return TONGUE_PYTHON; }
+        if (try among(" rust rs ", false)) { return TONGUE_RUST; }
+        if (try among(" go golang ", false)) { return TONGUE_GO; }
+        if (try among(" bash sh shell zsh fish console ", false)) { return TONGUE_SHELL; }
+        if (try among(" json jsonc json5 ", false)) { return TONGUE_JSON; }
+        if (try among(" yaml yml ", false)) { return TONGUE_YAML; }
+        if (try among(" html htm xml svg vue svelte ", false)) { return TONGUE_HTML; }
+        if (try among(" css scss sass less ", false)) { return TONGUE_CSS; }
+        if (try among(" sql psql mysql sqlite pgsql plpgsql ", false)) { return TONGUE_SQL; }
+        if (try among(" c cpp cc cxx h hpp hh hxx java kotlin kt csharp cs swift ", false)) { return TONGUE_C; }
+        if (try among(" toml ", false)) { return TONGUE_TOML; }
+        if (try among(" diff patch ", false)) { return TONGUE_DIFF; }
+        return try among(" markdown md ", false) ? TONGUE_MARKDOWN : TONGUE_NONE;
+    }
+
+    int type_or_keyword(Tongue t) {
+        bool type = false; bool keyword = false;
+        switch (t) {
+            case TONGUE_TS:
+                type = try among(" string number boolean void any never unknown null undefined object symbol bigint Array Map Set Record Promise Partial Required Readonly Pick Omit ", false);
+                keyword = try among(" function const let var if else return while for do switch case break continue throw try catch finally new delete typeof instanceof in of class extends implements interface type enum namespace module import export from default as async await yield static get set public private protected readonly abstract declare override satisfies this super true false ", false);
+            case TONGUE_PYTHON:
+                type = try among(" int float str bool list dict tuple set frozenset bytes bytearray memoryview complex NoneType type object ", false);
+                keyword = try among(" def class if elif else return while for in not and or is with as try except finally raise import from yield lambda pass break continue del global nonlocal assert async await True False None self cls ", false);
+            case TONGUE_RUST:
+                type = try among(" i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str String Vec Box Rc Arc Option Result HashMap HashSet BTreeMap BTreeSet Cow Pin Cell RefCell Mutex RwLock ", false);
+                keyword = try among(" fn let mut const static if else match loop while for in break continue return struct enum impl trait type use mod pub crate super self Self where as ref move async await dyn unsafe extern true false macro_rules ", false);
+            case TONGUE_GO:
+                type = try among(" int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr float32 float64 complex64 complex128 bool byte rune string error any ", false);
+                keyword = try among(" func var const type struct interface map chan if else switch case default for range break continue return go defer select package import fallthrough goto nil true false iota make new append len cap copy delete close panic recover print println ", false);
+            case TONGUE_SHELL:
+                keyword = try among(" if then else elif fi case esac for while until do done in function return exit local export readonly declare typeset unset source eval exec set shift trap wait true false select ", false);
+                if (!keyword && try among(" echo printf cd ls cat grep sed awk find xargs sort uniq wc head tail cut tr tee mkdir rmdir rm cp mv ln chmod chown chgrp touch test read curl wget git docker make sudo pip npm bun yarn cargo go python node ", false)) { return CALL; }
+            case TONGUE_JSON: keyword = try among(" true false null ", false);
+            case TONGUE_YAML: keyword = try among(" true false null yes no on off ", false);
+            case TONGUE_CSS: keyword = try among(" important inherit initial unset none auto normal bold italic ", false);
+            case TONGUE_TOML: keyword = try among(" true false inf nan ", false);
+            case TONGUE_SQL:
+                keyword = try among(" SELECT FROM WHERE AND OR NOT IN IS NULL AS ON JOIN LEFT RIGHT INNER OUTER FULL CROSS UNION ALL INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE INDEX VIEW DROP ALTER ADD COLUMN PRIMARY KEY FOREIGN REFERENCES UNIQUE CHECK DEFAULT CONSTRAINT ORDER BY GROUP HAVING LIMIT OFFSET ASC DESC DISTINCT BETWEEN LIKE EXISTS CASE WHEN THEN ELSE END CAST COALESCE NULLIF COUNT SUM AVG MIN MAX BEGIN COMMIT ROLLBACK TRANSACTION GRANT REVOKE WITH RECURSIVE RETURNING CONFLICT DO NOTHING EXCEPT INTERSECT FETCH NEXT ROWS ONLY IF REPLACE TEMPORARY TEMP CASCADE RESTRICT TRUNCATE EXPLAIN ANALYZE VACUUM REINDEX TRIGGER PROCEDURE FUNCTION SCHEMA DATABASE USE SHOW DESCRIBE ", true);
+                type = !keyword && try among(" INT INTEGER BIGINT SMALLINT TINYINT FLOAT DOUBLE DECIMAL NUMERIC REAL BOOLEAN BOOL CHAR VARCHAR TEXT BLOB DATE TIME DATETIME TIMESTAMP SERIAL UUID JSON JSONB ARRAY BYTEA MONEY INTERVAL POINT LINE CIRCLE POLYGON ", true);
+            case TONGUE_C:
+                type = try among(" int long short char float double void unsigned signed bool size_t ssize_t ptrdiff_t intptr_t uintptr_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t FILE wchar_t auto string vector map set unique_ptr shared_ptr optional variant tuple array pair nullptr_t ", false);
+                keyword = try among(" if else while for do switch case default break continue return goto typedef struct union enum class template typename namespace using public private protected virtual override final static extern inline const constexpr consteval volatile register mutable explicit friend operator new delete throw try catch noexcept sizeof alignof decltype static_cast dynamic_cast reinterpret_cast const_cast static_assert concept requires co_await co_yield co_return true false nullptr NULL this ", false);
+            default: return 0;
+        }
+        return type ? TYPE : keyword ? KEYWORD : 0;
+    }
+
+    int at(int i) { return i >= from && i < to ? try Rich::cells[i].ch : 0; }
+    bool letter(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+    bool digit(int c) { return c >= '0' && c <= '9'; }
+    bool wordly(int c) { return try letter(c) || try digit(c); }
+    void ink(int a, int b, int color) { for (int i = a; i < b; i++) { try Rich::cells[i].fg = color; } }
+    int past_blanks(int i) { while (try at(i) == ' ') { i++; } return i; }
+    bool two(int i, int a, int b) { return try at(i) == a && try at(i + 1) == b; }
+
+    // Where the quotation that begins at i ends, or i if it does not in this row.
+    int quoted(int i, bool escapes) {
+        int q = try at(i);
+        for (int k = i + 1; k < to; k++) {
+            if (escapes && try at(k) == '\\') { k++; continue; }
+            if (try at(k) == q) { return k + 1; }
+        }
+        return i;
+    }
+    // Where a word ends, which in some places may have - and . in it.
+    int word_end(int i, bool dashes, bool dots) { while (try wordly(try at(i)) || (dashes && try at(i) == '-') || (dots && try at(i) == '.')) { i++; } return i; }
+
+    pub void paint(int first, int end, Tongue t) {
+        from = first; to = end;
+        int i = from; int start = try past_blanks(from); int c = try at(start);
+        if (t == TONGUE_DIFF) {
+            bool file = (try two(from, '-', '-') && try two(from + 2, '-', ' ')) || (try two(from, '+', '+') && try two(from + 2, '+', ' ')) || (try two(from, 'd', 'i') && try two(from + 2, 'f', 'f'));
+            c = try at(from);
+            if (file || c == '+' || c == '-' || try two(from, '@', '@')) { try ink(from, to, file ? KEYWORD : c == '+' ? TEXT : c == '-' ? NUMBER : TYPE); }
+            return;
+        }
+        if (t == TONGUE_MARKDOWN) { try markdown(start); return; }
+        if (t == TONGUE_C && c == '#') { try ink(from, to, CALL); return; }
+        if (t == TONGUE_TOML && c == '[') { try ink(from, to, KEYWORD); return; }
+        if (t == TONGUE_TOML || t == TONGUE_YAML) {                  // the name a line begins with
+            int stop = try word_end(start, true, true);
+            if (stop > start && try at(try past_blanks(stop)) == (t == TONGUE_TOML ? '=' : ':')) { try ink(from, stop, TYPE); i = stop; }
+        }
+        bool tag = false;
+        while (i < to) {
+            c = try at(i);
+            int d = try at(i + 1); int stop = i; int color = 0;
+            bool hash = t == TONGUE_PYTHON || t == TONGUE_SHELL || t == TONGUE_YAML || t == TONGUE_TOML;
+            bool slashes = t == TONGUE_TS || t == TONGUE_RUST || t == TONGUE_GO || t == TONGUE_C;
+            if ((hash && c == '#') || (slashes && c == '/' && d == '/') || (t == TONGUE_SQL && c == '-' && d == '-')) { stop = to; color = COMMENT; }
+            else if ((slashes || t == TONGUE_CSS || t == TONGUE_SQL) && c == '/' && d == '*') {
+                int k = i + 2;
+                while (k < to && !(try two(k, '*', '/'))) { k++; }
+                if (k < to) { stop = k + 2; color = COMMENT; }
+            } else if (t == TONGUE_HTML && c == '<' && d == '!') {
+                int k = i;
+                while (k < to && try at(k) != '>') { k++; }
+                stop = k < to ? k + 1 : i; color = try at(i + 2) == '-' ? COMMENT : KEYWORD;
+            }
+            if (stop == i && (c == '"' || c == '\'' || (c == '`' && (t == TONGUE_TS || t == TONGUE_GO)))) {
+                stop = try quoted(i, !((t == TONGUE_SHELL || t == TONGUE_TOML) && c == '\'') && !(t == TONGUE_GO && c == '`')); color = TEXT;
+                if (t == TONGUE_RUST && c == '\'' && stop > i + (d == '\\' ? 4 : 3)) { stop = i; }              // 'a is a lifetime
+                if (t == TONGUE_RUST && c == '\'' && stop == i && try letter(d)) { stop = try word_end(i + 1, false, false); color = TYPE; }
+                if (t == TONGUE_JSON && stop > i && try at(try past_blanks(stop)) == ':') { color = TYPE; }
+            }
+            if (stop == i && t == TONGUE_SHELL && c == '$') {
+                if (d == '{') { int k = i; while (k < to && try at(k) != '}') { k++; } stop = k < to ? k + 1 : i; }
+                else { stop = try letter(d) ? try word_end(i + 1, false, false) : d > ' ' && d != '(' && d != '\'' && d != '"' ? i + 2 : i; }
+                color = TYPE;
+            }
+            if (stop == i && t == TONGUE_HTML) {
+                if (c == '<' && (try letter(d) || d == '/')) { stop = try word_end(i + (d == '/' ? 2 : 1), true, false); color = KEYWORD; }
+                else if (c == '>' || (c == '/' && d == '>')) { stop = i + (c == '>' ? 1 : 2); color = KEYWORD; }
+                else if (c == '&') { int k = i + 1; while (try wordly(try at(k)) || try at(k) == '#') { k++; } if (try at(k) == ';') { stop = k + 1; color = NUMBER; } }
+            }
+            if (stop == i && t == TONGUE_CSS) {
+                if (c == '#' && try digit(d)) { stop = try word_end(i + 1, false, false); color = NUMBER; }
+                else if (c == '@' && try letter(d)) { stop = try word_end(i + 1, true, false); color = KEYWORD; }
+                else if ((c == '.' || c == '#' || c == ':') && try letter(d)) { stop = try word_end(i + 1, true, false); color = CALL; }
+            }
+            if (stop == i && t == TONGUE_PYTHON && c == '@' && try letter(d)) { stop = try word_end(i + 1, false, false); color = CALL; }
+            if (stop == i && t == TONGUE_YAML && (c == '&' || c == '*') && try letter(d)) { stop = try word_end(i + 1, false, false); color = CALL; }
+            if (stop == i && try digit(c)) {
+                stop = try word_end(i, false, true); color = NUMBER;
+                if (t == TONGUE_CSS && try at(stop) == '%') { stop++; }
+                if (t == TONGUE_TOML) { stop = try word_end(i, true, true); }
+            }
+            if (stop == i && (try letter(c) || (c == '$' && t == TONGUE_TS) || (c == '-' && t == TONGUE_CSS && try letter(d)))) {
+                bool dashes = t == TONGUE_CSS || t == TONGUE_HTML;
+                stop = try word_end(i + 1, dashes, false);
+                nword = 0;
+                for (int k = i; k < stop && nword < len(word) - 1; k++) { try word[nword] = (byte)(try at(k)); nword++; }
+                try word[nword] = 0;
+                color = try type_or_keyword(t);
+                int next = try at(try past_blanks(stop));
+                if (t == TONGUE_CSS && next == ':') { color = TYPE; }
+                if (t == TONGUE_HTML) { color = try at(stop) == '=' ? TYPE : 0; }
+                if (color == 0 && (next == '(' || (next == '<' && (t == TONGUE_RUST || t == TONGUE_C))) && t != TONGUE_SHELL && t != TONGUE_HTML && t != TONGUE_YAML && t != TONGUE_TOML) { color = CALL; }
+                if (t == TONGUE_RUST && try at(stop) == '!') { stop++; color = CALL; }
+                if (color == 0) { i = stop; continue; }
+            }
+            if (stop == i) {
+                stop = i + 1;
+                bool signs = t != TONGUE_JSON && t != TONGUE_YAML && t != TONGUE_HTML && t != TONGUE_CSS && t != TONGUE_TOML;
+                bool sign = c == '=' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '<' || c == '>' || c == '!' || c == '&' || c == '|' || c == '^' || c == '~' || c == '?';
+                bool point = c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' || c == ';' || c == ',' || c == '.' || c == ':' || c == '@' || c == '#' || sign;
+                if (signs && t == TONGUE_SHELL) { sign = c == '|' || c == '&' || c == ';' || c == '<' || c == '>' || c == '!' || c == '='; point = c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' || c == ','; }
+                color = signs && sign ? SIGN : point ? POINT : 0;
+            }
+            if (color != 0) { try ink(i, stop, color); }
+            i = stop;
+        }
+    }
+
+    void markdown(int start) {
+        int c = try at(start); int i = start;
+        if (c == '#') { try ink(from, to, KEYWORD); return; }
+        if (c == '>') { try ink(start, start + 1, COMMENT); i++; }
+        else if ((c == '-' || c == '*' || c == '+') && try at(start + 1) == ' ') { try ink(start, start + 1, SIGN); i++; }
+        else if (try digit(c)) { int k = try word_end(start, false, false); if (try two(k, '.', ' ')) { try ink(start, k + 1, SIGN); i = k + 1; } }
+        while (i < to) {
+            c = try at(i);
+            int stop = i; int color = 0;
+            if (c == '`') { stop = try quoted(i, false); color = TEXT; }
+            else if (c == '*') {
+                bool both = try at(i + 1) == '*'; int k = i + (both ? 2 : 1);
+                while (k < to && try at(k) != '*') { k++; }
+                if (k < to && (!both || try at(k + 1) == '*')) { stop = k + (both ? 2 : 1); color = both ? KEYWORD : TYPE; }
+            } else if (c == '[') {
+                int k = i;
+                while (k < to && try at(k) != ']') { k++; }
+                if (try at(k + 1) == '(') { while (k < to && try at(k) != ')') { k++; } if (k < to) { stop = k + 1; color = CALL; } }
+            } else if (try two(i, 'h', 't') && try two(i + 2, 't', 'p')) { while (stop < to && try at(stop) > ' ') { stop++; } color = CALL; }
+            if (stop > i) { try ink(i, stop, color); i = stop; } else { i++; }
+        }
+    }
+}

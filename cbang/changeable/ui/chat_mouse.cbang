@@ -1,0 +1,75 @@
+// The mouse among the messages: it selects, opens what is clicked, and scrolls.
+module ChatMouse {
+    pub bool held; int row; int col; bool exact;            // the button is down since it was pressed there; exact: on something
+    pub Place over; pub int hint;                            // the link under the mouse whose address is to be told, by its number, or 0
+    bool on;                                                // whether at() was on a cell that is something
+
+    // The spot drawn at a place of the screen, which may be above or below the pane; m is null if there is none.
+    Place at(int y, int x) {
+        Place none;
+        if (len(Chat::flow) == 0) { return none; }
+        int below = Chat::at + Chat::bottom - y;
+        Place s = try Chat::spot(len(Chat::flow) - 1, -1, 0);
+        int b = try Chat::below(s);
+        if (below < b) { return none; }
+        while (b < below) {                                 // message by message, then its row
+            Laid l = try Lay::laids[try Chat::lay(try Chat::find(s.id))];
+            int step = below - b < s.line ? below - b : s.line;
+            if (step > 0) { s = try Chat::spot(try Chat::find(s.id), s.line - step, 0); b += step; continue; }
+            s = try ChatCursor::beside(s, -1); b++;
+            if (s.m == null) { return none; }
+        }
+        x -= App::chat_rect.col + 1;
+        Sight g = try ChatCursor::see(s);
+        s.col = x < 0 ? 0 : x;
+        int found = try ChatMarks::picture(s);
+        on = x >= 0 && (x < g.n || g.part == PART_PICTURE || found > 0);
+        if (found == 0) { s = try ChatCursor::settled(s); }
+        return s;
+    }
+
+    pub void event(Input e, Hit h) {
+        if (App::focus == FOCUS_SIDE) { try Shortcuts::back(); try App::redraw(); }
+        if (!held && e.act != MOUSE_WHEEL) { try hover(h); }
+        if (e.act == MOUSE_WHEEL) { if (e.button == -1 || e.button == 1) { try Chat::settle(); try Chat::move(-3 * e.button); } return; }
+        if (e.act == MOUSE_MOVE) {
+            if (!held) { return; }
+            Place s = try at(e.row, e.col);
+            if (s.m == null || Prompt::mode != MODE_VISUAL) { return; }
+            ChatCursor::at = s; ChatCursor::want = -1;
+            try ChatCursor::seen();
+            try App::redraw();
+            return;
+        }
+        if (e.act == MOUSE_RELEASE) {
+            if (!held) { return; }
+            held = false;
+            Place s = try at(e.row, e.col);
+            bool click = s.m != null && exact && e.row == row && e.col == col;
+            if (s.m != null) { ChatCursor::at = s; }
+            if (Prompt::mode == MODE_VISUAL && (click || try ChatCursor::order(ChatCursor::at, ChatCursor::fixed) == 0)) { Prompt::mode = MODE_NORMAL; }
+            if (click) { try ChatMarks::open(s, true); }
+            try App::redraw();
+            return;
+        }
+        if (e.button != 0 || h.kind != HIT_CHAT) { return; }
+        Place s = try at(e.row, e.col);
+        if (s.m == null) { return; }
+        if (App::focus != FOCUS_HISTORY) { try Shortcuts::to(FOCUS_HISTORY); }
+        try ChatKeys::drop(); try ChatKeys::spare();
+        held = true; row = e.row; col = e.col; exact = on;
+        ChatCursor::at = s; ChatCursor::fixed = s; ChatCursor::want = -1;
+        Prompt::mode = MODE_VISUAL;
+        try App::redraw();
+    }
+
+    void hover(Hit h) {
+        int was = hint;
+        hint = 0;
+        if (h.kind == HIT_CHAT && h.id != 0) {
+            Message@ m = try Model::message(h.id);
+            if (alive(m) && try Chat::has(m)) { over.m = m; over.id = h.id; if (try ChatMarks::of(over, h.n).hint) { hint = h.n; } }
+        }
+        if (hint != was) { try App::redraw(); }
+    }
+}

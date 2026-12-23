@@ -1,60 +1,418 @@
-// The messages of the open channel.
+// The messages of the open channel: which of them are shown, from where, and drawing them.
+//
+// `flow` holds a stretch of messages without a gap, oldest first: the channel's newest ones, those
+// around one that was jumped to, or the pinned ones. Its rows are counted from the bottom. `up` is how
+// many are below the pane; only settle() sets it, from one of three intents:
+//
+//     following       the newest row stays at the bottom of the pane
+//     held, held_y    a row of a message that stays that far below the pane's top. Whatever changes
+//                     above or below it, a message, a picture that loads, the width, does not move it
+//     move(rows)      the user scrolls: everything the user does to the place goes through it, or show()
+//
+// How tall a message is, is known once it was laid out, and guessed before; settle() lays out what
+// comes into view, and takes the difference out where it cannot be seen.
+
+// A cell of a message, as its laid out lines are now. part and nth find the line again when they change.
+struct Place { Message@ m; long id; int line; int col; PartKind part; int nth; }
+struct Range { Place a; Place b; }                    // from a to b, both included
+
 module Chat {
-    byte raw[262144]; Json1 parts[20000]; JsonReader@ reader; byte words[65536];
-    int up;                             // rows scrolled up from the newest
+    const int GUESS = 2;
+    pub Message@ flow[*]; int built = -1; Channel@ built_of;
+    Message@ around;                                // the stretch it is in is shown; null: the newest
+    pub bool pins;                                  // the pinned ones are shown
+    long wanted;                                    // the message to go to once it is loaded
+    pub int up; pub int h; int w; int most;         // most: the farthest it can be scrolled up
+    Rect pane;
+    bool following = true; Place held; int held_y;
+    Place mark; int mark_under; int kept;            // the top row, and how many were below it; what changed of that since the last frame
+    bool head; bool foot;                           // a row above or below all tells that more is being loaded
+    pub int at; pub int bottom;                     // as last drawn: the content row at the bottom of the pane, and that row of the screen
+    bool reached; long tried;                       // the user scrolled; the message before which more were asked for without that
+    bool someone_types;
+    long last_note;
+    byte words[65536];
 
-    pub void opened(Channel@ c) { up = 0; }
+    // ---- which messages ----
 
-    pub void draw(Rect r, bool active) {
-        Channel@ c = App::chat;
-        if (!alive(c)) { return; }
-        if (reader == null) { reader = try new JsonReader; }
-        int row = r.row + r.h - 1 + try Glide::layout(up, 1000000, 0, r.h, try c.id);
-        for (Message@ m = try c.newest; m != null && row >= r.row; m = try m.older) {
-            int n = try Store::get(try m.raw, raw, 0, len(raw));
-            try Json::begin(reader, 0, n);
-            if (!(try Json::parse(reader, raw, parts, len(parts)))) { continue; }
-            n = try Json::text(parts, raw, try Json::get(parts, raw, 1, "content"), words, 0, len(words));
-            try Screen::ids[row >= 0 && row < Screen::ROWS ? row : 0] = row < r.row + r.h ? try m.id : 0;
-            byte name[256]; int k = alive(try m.author) ? try Model::user_name(try m.author, name, 0, 200) : 0;
-            Pen p = try Theme::ink(try Theme::person(alive(try m.author) ? try m.author.id : 0)); p.attr = Screen::BOLD;
-            int col = try Screen::text(row, r.col + 1, name, 0, k, p);
-            try Screen::text(row, col + 1, words, 0, n, try Theme::ink(Theme::text));
-            row--;
-        }
-        Screen::band.top = r.row; Screen::band.bottom = r.row + r.h; Screen::band.left = r.col; Screen::band.right = r.col + r.w; Screen::pane = Screen::band;
-        if (row > r.row) { if (try c.oldest != null) { try Discord::older(try c.oldest); } }
+    pub void opened(Channel@ c) { try restart(); pins = false; }
+    void restart() {
+        Place none;
+        around = null; wanted = 0; following = true; held = none; mark = none; built = -1; tried = 0; kept = 0;
+        try ChatCursor::forget();
+        try App::redraw();
     }
 
-    pub void key(Input e) {
-        if (e.phase == KEY_UP) { return; }
-        if (e.text == 'k') { up++; try Glide::intend(); }
-        if (e.text == 'j' && up > 0) { up--; try Glide::intend(); }
+    void gather() {
+        Channel@ c = App::chat;
+        if (built == Model::changed && built_of == c) { return; }
+        built = Model::changed; built_of = c;
+        try resize(flow, 0);
+        head = false; foot = false;
+        if (!alive(c)) { return; }
+        if (pins) {
+            for (int i = 0; i < len(Discord::pins); i++) { Message@ m = try Model::message(try Discord::pins[i]); if (alive(m)) { try push(flow, m); } }
+            return;
+        }
+        if (!alive(around)) { around = null; }
+        try stretch(c);
+        if (!following && around == null && alive(held.m) && try held.m.channel == c && !(try has(held.m))) { around = held.m; try stretch(c); }
+        if (try c.asking) { foot = try c.asked == CALL_NEWER && around != null; head = !foot && try c.asked != CALL_NEWER; }
+    }
+    void stretch(Channel@ c) {
+        Message@ last = try c.newest;
+        if (around != null) {
+            last = around;
+            while (try last.newer != null && !(try last.newer.gap)) { last = try last.newer; }
+            if (try last.newer == null && try c.held) { around = null; }
+        }
+        try resize(flow, 0);
+        for (Message@ m = last; m != null; m = try m.gap ? null : try m.older) { try push(flow, m); }
+        for (int i = 0; i < len(flow) / 2; i++) { int k = len(flow) - 1 - i; Message@ m = try flow[i]; try flow[i] = try flow[k]; try flow[k] = m; }
+    }
+
+    // The first message with this id or a later one, or how many there are.
+    pub int find(long id) {
+        int a = 0; int b = len(flow);
+        while (a < b) { int k = (a + b) / 2; if (try flow[k].id < id) { a = k + 1; } else { b = k; } }
+        return a;
+    }
+    pub bool has(Message@ m) { int i = try find(try m.id); return i < len(flow) && try flow[i] == m; }
+
+    // ---- laid out ----
+
+    // The message's place in Lay::laids.
+    pub int lay(int i) {
+        Message@ m = try flow[i]; bool joined = false; bool gap = false;
+        if (i > 0) {
+            Message@ before = try flow[i - 1];
+            joined = try Lay::joins(before, m);
+            gap = !joined && try before.state != MESSAGE_NOTE && try m.state != MESSAGE_NOTE;
+        }
+        return try Lay::of(m, w, joined, gap);
+    }
+    int tall(int i) { int t = try flow[i].tall; return t > 0 ? t : GUESS; }
+
+    pub Place spot(int i, int line, int col) {
+        Place s; Laid l = try Lay::laids[try lay(i)];
+        s.m = l.message; s.id = try s.m.id;
+        s.line = line < 0 || line >= l.nlines ? l.nlines - 1 : line; s.col = col;
+        ChatRow r = try Lay::lines[l.line + s.line];
+        s.part = r.part; s.nth = r.nth;
+        return s;
+    }
+
+    // The same spot in the messages as they are now; of a message that is gone, the start of the next.
+    pub Place again(Place s) {
+        if (len(flow) == 0) { Place none; return none; }
+        int i = try find(s.id);
+        if (i == len(flow)) { return try spot(i - 1, -1, s.col); }
+        if (try flow[i] != s.m) { return try spot(i, 0, s.col); }
+        Laid l = try Lay::laids[try lay(i)]; int best = -1;
+        for (int k = 0; k < l.nlines; k++) {
+            ChatRow r = try Lay::lines[l.line + k];
+            if (r.part == s.part && r.nth <= s.nth) { best = k; }
+        }
+        return try spot(i, best < 0 && s.line < l.nlines ? s.line : best, s.col);
+    }
+
+    // How many rows are below this one.
+    int under(int i, int line) {
+        int n = foot ? 1 : 0;
+        for (int k = len(flow) - 1; k > i; k--) { n += try tall(k); }
+        return n + try tall(i) - 1 - line;
+    }
+    pub int below(Place s) { return try under(try find(s.id), s.line); }
+    int total() { return try under(0, 0) + 1 + (head ? 1 : 0); }
+
+    // Lays out what the pane shows with its bottom that far up. Whether something turned out taller or less tall than thought.
+    bool lay_view(int from) {
+        bool other = false; int b = foot ? 1 : 0;
+        for (int i = len(flow) - 1; i >= 0 && b < from + h; i--) {
+            int t = try tall(i);
+            if (b + t > from) { try lay(i); if (try tall(i) != t) { other = true; } }
+            b += t;
+        }
+        return other;
+    }
+
+    // Makes `up` what is intended, with all that is then in view laid out.
+    pub void settle() {
+        try gather();
+        if (len(flow) == 0) { up = 0; most = 0; following = !pins && around == null; return; }
+        bool was = following;
+        for (int t = 0; t < 20; t++) {
+            if (!following) { held = try again(held); up = try below(held) - (h - 1 - held_y); }
+            else { up = 0; }
+            most = try total() - h;
+            if (most < 0) { most = 0; }
+            up = up > most ? most : up < 0 ? 0 : up;
+            if (!(try lay_view(up))) { break; }
+        }
+        if (up == 0) { following = true; }
+        if (alive(mark.m) && !(was && following) && try has(mark.m)) { mark = try again(mark); kept += try below(mark) - mark_under; }
+        // the top row is what stays, if nothing else is said
+        int b = foot ? 1 : 0; int top = up + h - 1; int i = len(flow) - 1;
+        while (i > 0 && b + try tall(i) <= top) { b += try tall(i); i--; }
+        int line = b + try tall(i) - 1 - top;
+        mark = try spot(i, line < 0 ? 0 : line, 0);
+        mark_under = try below(mark);
+        held = mark; held_y = up + h - 1 - mark_under;
+        if (following && around != null) { following = false; }                 // newer ones are to be loaded
+    }
+
+    // ---- scrolling ----
+
+    // The user moves the view, up if rows is positive.
+    pub void move(int rows) {
+        if (rows == 0 || len(flow) == 0) { return; }
+        int before = up;
+        following = false; held_y += rows; reached = true;
+        try settle();
+        if (up != before) { try Glide::intend(); }
+        try App::redraw();
+    }
+    // Scrolls no further than it takes to have this row in view.
+    pub void show(Place s) {
+        int y = h - 1 - (try below(s) - up);
+        if (y >= 0 && y < h) { return; }
+        following = false; held = s; held_y = y < 0 ? 0 : h - 1; reached = true;
+        try Glide::intend();
+        try settle();
+        try App::redraw();
+    }
+    pub void to_top() { if (len(flow) > 0) { try show(try spot(0, 0, 0)); } }
+    // The newest ones, which may have to be loaded.
+    pub void to_bottom() {
+        try Glide::intend();
+        around = null; wanted = 0; following = true; built = -1;
+        if (alive(App::chat)) { try Discord::load(App::chat); }
+        try settle();
+        try App::redraw();
+    }
+
+    // Goes to a message, and loads it if need be.
+    pub void jump(Channel@ c, long id) {
+        if (App::chat != c) { try App::go(c); }
+        if (App::focus != FOCUS_HISTORY) { try Shortcuts::to(FOCUS_HISTORY); }
+        pins = false; built = -1;
+        Message@ m = try Model::message(id);
+        if (alive(m)) { try arrive(m); return; }
+        wanted = id;
+        try Discord::around(c, id);
+        try App::redraw();
+    }
+    void arrive(Message@ m) {
+        wanted = 0;
+        try gather();
+        if (!(try has(m))) { around = m; built = -1; try gather(); }
+        if (!(try has(m))) { return; }
+        int i = try find(try m.id);
+        Laid l = try Lay::laids[try lay(i)];
+        Place s = try spot(i, l.gap ? 1 : 0, 0);
+        try ChatCursor::set(s);
+        try show(s);
+    }
+    void look_for_wanted() {
+        if (wanted == 0 || !alive(App::chat)) { return; }
+        Message@ m = try Model::message(wanted);
+        if (alive(m)) { try arrive(m); }
+        else if (!(try App::chat.asking)) { wanted = 0; try App::tell("That message is not there any more.", TONE_WARNING); }
+    }
+
+    // More messages, when the end of those we have comes near.
+    void load_more() {
+        Channel@ c = App::chat;
+        bool scrolled = reached;
+        reached = false;
+        if (pins || len(flow) == 0 || try c.asking) { return; }
+        Message@ first = try flow[0];
+        if (try first.gap && (scrolled ? most - up <= most / 2 : most == 0 && tried != try first.id)) { tried = try first.id; try Discord::older(first); return; }
+        if (scrolled && around != null && most - up >= (most + 1) / 2) { try Discord::newer(try flow[len(flow) - 1]); }
+    }
+
+    // ---- drawing ----
+
+    pub void draw(Rect r, bool active) {
+        try Lay::begin();
+        Channel@ c = App::chat;
+        Hit all; all.kind = HIT_CHAT;
+        Pen back; back.tag = try Hits::tag(all);
+        try Screen::block(r.row, r.col, r.h, r.w, back);
+        Pen muted = try Theme::ink(Theme::muted); muted.tag = back.tag;
+        if (!alive(c)) { try Screen::say(r.row, r.col + 1, "Select a channel to start reading.", muted); return; }
+        bool types = try typing(r, muted);
+        int rows = r.h - (types ? 1 : 0);
+        if (active && types != someone_types && h > 0) { held_y += rows - h; }          // the rows above the prompt stay beside it
+        someone_types = types; h = rows; pane = r; w = r.w - 2 < 1 ? 1 : r.w - 2;
+        if (h <= 0) { return; }
+        try look_for_wanted();
+        try settle();
+        try load_more();
+        try settle();
+        try ChatCursor::follow(active);
+        long key = ((try c.id * 4 + (pins ? 1 : 0)) * 1000 + r.h) * 1000 + r.w;
+        at = try Glide::layout(up, most, kept, h, key);
+        kept = 0;
+        for (int t = 0; t < 20 && len(flow) > 0 && at != up; t++) {
+            if (!(try lay_view(at))) { break; }
+            int before = up;
+            try settle();
+            at += up - before; at = at < 0 ? 0 : at > most ? most : at;
+        }
+        Screen::band.top = r.row; Screen::band.bottom = r.row + h; Screen::band.left = r.col; Screen::band.right = r.col + r.w; Screen::pane = Screen::band;
+        if (len(flow) == 0) { try nothing(c, muted); return; }
+
+        int all_rows = try total();
+        bottom = r.row + (all_rows < h ? all_rows : h) - 1;
+        if (foot && at == 0) { try busy_row(bottom, "Loading newer messages…", muted); }
+        try ChatPaint::begin(active);
+        int b = foot ? 1 : 0;
+        for (int i = len(flow) - 1; i >= 0 && b < at + h; i--) {
+            int t = try tall(i);
+            if (b + t > at) { try ChatPaint::message(i, bottom - (b + t - 1 - at), pane, h, back.tag); }
+            b += t;
+        }
+        if (head && b >= at && b < at + h) { try busy_row(bottom - (b - at), try c.asked == CALL_OLDER ? "Loading older messages…" : "Loading messages…", muted); }
+        if (active) { try ChatPaint::cursor(pane, h); }
+        try ahead();
+        if (!pins && around == null && up <= 2 && App::window_focused && try c.held) { try Discord::read(c); }
+    }
+
+    // Two screens above and below are laid out in advance, a few messages at a time, and their pictures loaded.
+    void ahead() {
+        int made = Lay::made; int b = foot ? 1 : 0;
+        for (int i = len(flow) - 1; i >= 0 && b < at + 3 * h; i--) {
+            int t = try tall(i);
+            int far = b + t <= at ? at - b - t + 1 : b >= at + h ? b - at - h + 1 : 0;
+            if (far > 0 && far <= 2 * h) {
+                if (Lay::made - made >= 4) { try App::redraw(); return; }
+                try ChatPaint::far(i, far);
+            }
+            b += t;
+        }
+        if (Lay::made != made) { try App::redraw(); }
+    }
+
+    void busy_row(int row, const byte[] what, Pen p) {
+        try App::spinner(row, pane.col + 1, p);
+        try Screen::short_text(row, pane.col + 3, what, 0, len(what), pane.w - 4, p);
+    }
+    void nothing(Channel@ c, Pen p) {
+        if (pins ? Discord::pinning : try c.asking) { try busy_row(pane.row, "Loading messages…", p); return; }
+        if (!pins && !(try c.held)) { return; }
+        try Screen::say(pane.row, pane.col + 1, pins ? "No pinned messages in this channel." : try c.sort == SORT_THREAD ? "No messages in this thread yet. Send the first message below." : "No messages yet.", p);
+    }
+
+    // Who is typing, in the pane's last row. Whether there is somebody.
+    bool typing(Rect r, Pen p) {
+        int n = 0; int end = 0;
+        for (Typing@ t in Typing) {
+            if (try t.channel != App::chat || try t.user == Model::me || time_ms() - try t.until >= 0) { continue; }
+            if (n < 2) {
+                if (n == 1) { end = try Bytes::put(words, end, " and "); }
+                int from = end;
+                end = try Model::user_name(try t.user, words, end, end + 200);
+                bool digits = end - from >= 15;
+                for (int i = from; i < end; i++) { if (try words[i] < '0' || try words[i] > '9') { digits = false; } }
+                if (digits) { end = try Bytes::put(words, from, "Someone"); }
+            }
+            n++;
+        }
+        if (n == 0 || r.h < 1) { return false; }
+        if (n > 2) { end = try Bytes::put(words, 0, "several people are typing…"); }
+        else { end = try Bytes::put(words, end, n == 1 ? " is typing…" : " are typing…"); }
+        try App::spinner(r.row + r.h - 1, r.col + 1, p);
+        try Screen::short_text(r.row + r.h - 1, r.col + 3, words, 0, end, r.w - 4, p);
+        return true;
     }
 
     // ---- for the prompt, its commands and its keys ----
 
-    pub Message@ chosen() { return null; }                      // the message the cursor is on
-    pub void enter(int how) { }                                 // the keyboard comes: 0 by Ctrl-N, 1 by Shift-K; App::focus is set already
-    pub void leave() { }                                        // it goes
-    pub void scroll(int how, int by) { if (how == 3) { up = by < 0 ? 1000000 : 0; } else { up -= by * (how == 0 ? 1 : 10); if (up < 0) { up = 0; } } try App::redraw(); }       // 0 lines, 1 half pages, 2 pages, 3 to an end; by: -1 up, 1 down
-    pub bool cancel() { return false; }                         // Ctrl-Q; whether there was anything to cancel
-    pub bool busy() { return false; }                           // a command is half typed, or something is selected
-    pub void say(const byte[] what, int n, Tone tone) { try App::tell(what, tone); }        // a line among the messages that only we see
-    pub void pinned() { }                                       // shows the pinned ones, or all again
-    pub void details() { }                                      // Ctrl-O
-    pub void pictures(bool show) { }                            // whether they are open from the start
+    // The message the cursor is on.
+    pub Message@ chosen() { return App::focus == FOCUS_HISTORY && alive(ChatCursor::at.m) && ChatCursor::at.part != PART_GAP ? ChatCursor::at.m : null; }
+
+    // The keyboard comes: 0 by Ctrl-N, 1 by Shift-K; App::focus is set already.
+    pub void enter(int how) {
+        try settle();
+        try ChatCursor::at_bottom();
+        if (how == 1) { try ChatCursor::rows(-(try eighth())); try ChatCursor::seen(); reached = true; }
+        try App::redraw();
+    }
+    pub void leave() { try ChatKeys::drop(); }
+    pub int eighth() { int n = h / 2 / 4; return n < 1 ? 1 : n; }
+
+    // 0 lines, 1 half pages, 2 pages, 3 to an end; by: -1 up, 1 down
+    pub void scroll(int how, int by) {
+        try settle();
+        if (how == 3) { if (by < 0) { try to_top(); } else { try to_bottom(); } return; }
+        int rows = -by * (how == 0 ? 1 : how == 1 ? (h / 2 < 1 ? 1 : h / 2) : h);
+        if (App::focus != FOCUS_HISTORY) { try move(rows); return; }
+        try ChatCursor::into_view();
+        try move(rows);
+        if (how == 1) { try ChatCursor::rows(-rows); try ChatCursor::seen(); } else { try ChatCursor::into_view(); }
+        ChatCursor::want = -1;
+    }
+
+    pub bool cancel() { return try ChatKeys::spare(); }         // Ctrl-Q; whether there was anything to cancel
+    pub bool busy() { return try ChatKeys::busy(); }            // a command is half typed, or something is selected
+
+    // A line among the messages that only we see.
+    pub void say(const byte[] what, int n, Tone tone) {
+        Channel@ c = App::chat;
+        if (!alive(c)) { fill(words, 0); try Bytes::move(words, 0, what, 0, n); try App::tell(words, tone); return; }
+        long id = (utc_ms() - 1420070400000L) << 22;
+        if (id <= last_note) { id = last_note + 1; }
+        last_note = id;
+        int k = try Bytes::put(Lay::raw, 0, "{\"id\":\"");
+        k = try Bytes::put_number(Lay::raw, k, id);
+        k = try Bytes::put(Lay::raw, k, "\",\"channel_id\":\"");
+        k = try Bytes::put_number(Lay::raw, k, try c.id);
+        k = try Bytes::put(Lay::raw, k, "\",\"content\":");
+        k = try Json::put(Lay::raw, k, what, 0, n);
+        k = try Bytes::put(Lay::raw, k, "}");
+        if (!(try Lay::read(k))) { return; }
+        long before = try c.last;
+        Message@ m = try Model::message_from(Lay::parts, Lay::raw, 1);
+        try c.last = before;                                    // it is none of Discord's
+        if (m != null) { try m.state = MESSAGE_NOTE; }
+    }
+
+    // Shows the pinned ones, or all again.
+    pub void pinned() {
+        if (!alive(App::chat)) { return; }
+        bool on = !pins;
+        try restart();
+        pins = on;
+        if (on) { try Discord::ask_pins(App::chat); }
+        try Shortcuts::to(FOCUS_HISTORY);
+    }
+
+    pub void details() {
+        Lay::details = !Lay::details; Lay::version++;
+        try Config::keep_yes("images.details", Lay::details);
+        try Glide::jump(); try App::redraw();
+    }
+    // Whether pictures are shown from the start.
+    pub void pictures(bool on) { Lay::hidden = !on; try resize(Lay::turned, 0); Lay::version++; try Glide::jump(); try App::redraw(); }
 
     // What was written in a message, as Discord has it. Returns the length.
     pub int content(Message@ m, byte[] dst) {
-        if (reader == null) { reader = try new JsonReader; }
-        int n = try Store::get(try m.raw, raw, 0, len(raw));
-        try Json::begin(reader, 0, n);
-        if (!(try Json::parse(reader, raw, parts, len(parts)))) { return 0; }
-        return try Json::text(parts, raw, try Json::get(parts, raw, 1, "content"), dst, 0, len(dst));
+        if (!(try Lay::parse(m))) { return 0; }
+        return try Json::text(Lay::parts, Lay::raw, try Lay::get(1, "content"), dst, 0, len(dst));
     }
     // The same in a line, with what is attached.
-    pub int brief(Message@ m, byte[] dst) { return try content(m, dst); }
+    pub int brief(Message@ m, byte[] dst) { return try Lay::brief(m, dst); }
 
-    pub void mouse(Input e, Hit h) { if (e.act == MOUSE_WHEEL) { try Glide::intend(); up -= 3 * e.button; if (up < 0) { up = 0; } try App::redraw(); } }
+    pub void key(Input e) { if (e.kind == IN_KEY && e.phase != KEY_UP) { try settle(); try ChatKeys::key(e); } }
+    pub void mouse(Input e, Hit hit) { try ChatMouse::event(e, hit); }
+}
+
+module ChatWork : Works(50) {
+    void begin() {
+        Lay::details = try Config::yes("images.details", false);
+        Lay::hidden = try Config::is("images.mode", "hide");
+    }
+    void step() { }
+    int due() { return -1; }
 }

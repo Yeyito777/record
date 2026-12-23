@@ -169,6 +169,7 @@ module App {
     pub void mouse(Input e) {
         if (e.act != MOUSE_MOVE) { try Prompt::no_space(); }
         Hit h = try Hits::at(e.row, e.col);
+        if (ChatMouse::held) { try Chat::mouse(e, h); return; }          // what began there goes on there
         int shape = h.hand ? 1 : h.kind == HIT_CHAT || h.kind == HIT_PROMPT ? 2 : 0;
         if (shape != hand) { hand = shape; try send(shape == 1 ? "\e]777;mouseshape;hand\e\\" : shape == 2 ? "\e]777;mouseshape;text\e\\" : "\e]777;mouseshape;pointer\e\\"); }
         if (side_rect.w > 0 && e.col < side_rect.w) { try Side::mouse(e, h); return; }

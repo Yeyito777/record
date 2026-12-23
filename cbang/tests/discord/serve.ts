@@ -65,6 +65,22 @@ const tricks: Record<string, () => Response | void> = {
   logout: () => line?.serverClose(4004, "Authentication failed."),
   acks: () => json({ message: `acks ${server.requests.filter((r) => r.endsWith("/ack")).length}, lines ${connections}` }, 400),
   nomute: () => { firm = true; },
+  shapes: () => {                              // one message of each kind the histories lack
+    const base = (content: string, more: object) => ({ ...message(dm, content), ...more });
+    const now = (s: number) => new Date(Date.now() + s * 1000).toISOString();
+    for (const each of [
+      base("", { type: 0, message_reference: { type: 1, message_id: history[0].id, channel_id: long.channel.id }, message_snapshots: [{ message: { content: "seen elsewhere", attachments: [], embeds: [] } }] }),
+      base("a thread about it", { type: 18, message_reference: { type: 0, channel_id: wide.channel.id } }),
+      base("", { type: 6, message_reference: { type: 0, message_id: history[0].id, channel_id: long.channel.id } }),
+      base("", { type: 3, call: { participants: [other.id, world.self.id], ended_timestamp: now(65) } }),
+      base("to one that is gone", { type: 19, message_reference: { type: 0, message_id: "1", channel_id: dm.id }, referenced_message: null }),
+      base("", {}),
+      base("| what | n |\n|:--|--:|\n| one | 1 |\n| twelve | 12 |\n\nand **words** with <@" + world.self.id + ">", { mentions: [{ id: world.self.id, username: world.self.username, global_name: world.self.globalName }] }),
+      base("```ts\nconst x = 1; // yes\n```", {}),
+      base("", { sticker_items: [{ id: "123456", name: "hop", format_type: 3 }], attachments: [{ id: "77", filename: "notes.txt", size: 2048, url: "https://cdn.discordapp.com/attachments/1/77/notes.txt", content_type: "text/plain" }] }),
+      base("the last of them", { reactions: [{ count: 2, me: false, emoji: { id: null, name: "🐋" } }, { count: 1, me: true, emoji: { id: null, name: "👍" } }] }),
+    ]) { server.dispatch("MESSAGE_CREATE", each); dm.last_message_id = each.id; }
+  },
   leave: () => { server.dispatch("GUILD_DELETE", { id: world.guilds[1].id }); },
 };
 

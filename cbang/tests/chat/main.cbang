@@ -1,0 +1,222 @@
+// The messages: what is shown of them, the cursor among them, scrolling, and loading more.
+module Test {
+    byte row[8192]; byte was[8192]; int nwas; int k; long top_id; int top_row; long cost; int frames;
+
+    // What the prompt holds, as p puts in what was copied.
+    bool prompt_has(const byte[] what) { return try Bytes::has(Editor::words, Editor::n, what); }
+    void open(const byte[] which) { try App::go(try Model::channel(try Look::known(which))); }
+    // The screen row of a message's first line, or -1.
+    int row_of(Message@ m) {
+        if (!alive(m) || !(try Chat::has(m))) { return -1; }
+        int y = Chat::bottom + Chat::at - try Chat::below(try Chat::spot(try Chat::find(try m.id), 0, 0));
+        return y < App::chat_rect.row || y >= App::chat_rect.row + Chat::h ? -1 : y;
+    }
+    int color_at(const byte[] what) { int at = try Look::find(what); return at < 0 ? -9 : try Screen::look(at / 1000, at % 1000).fg; }
+    // Remembers a message in view, and its row.
+    void remember() {
+        for (int i = 0; i < len(Chat::flow); i++) { top_id = try Chat::flow[i].id; top_row = try row_of(try Chat::flow[i]); if (top_row > App::chat_rect.row + 6) { return; } }
+    }
+    bool stays() { return try row_of(try Model::message(top_id)) == top_row; }
+
+    pub void step() {
+        int s = Look::stage;
+        if (s == 0) { try open("direct"); try Look::next(); }
+        else if (s == 1) { if (try App::chat.held) { try Look::trick("shapes"); try Look::next(); } }
+        else if (s == 2) { if (try Look::shows("the last of them")) { try shapes(); try Look::next(); } }
+        else if (s == 3) { try yanks(); }
+        else if (s == 4) { try selects(); }
+        else if (s == 5) { try deletes(); }
+        else if (s < 12) { try scrolls(s); }
+        else if (s < 18) { try jumps(s); }
+        else if (s < 24) { try clicks(s); }
+        else { try many(s); }
+    }
+
+    void shapes() {
+        try Look::check(try Look::shows("[Forwarded]: seen elsewhere"), "one passed on from elsewhere");
+        try Look::check(try Look::shows("🧵 Started a thread: a thread about it"), "a thread");
+        try Look::check(try Look::shows("📌 Pinned a message to this channel."), "a pin");
+        try Look::check(try Look::shows("✓ ☎ Call ended · 1:05 · 2 participants"), "a call");
+        try Look::check(try Look::shows("↪ Deleted message"), "an answer to one that is gone");
+        try Look::check(try Look::shows("(empty message)"), "an empty one");
+        try Look::check(try Look::shows("twelve") && try Look::shows("and words with @Demo User"), "a table and words after it");
+        int at = try Look::find("words with"); Cell c = try Screen::look(at / 1000, at % 1000);
+        try Look::check((c.attr & Screen::BOLD) != 0, "bold words");
+        try Look::check(c.bg == Theme::ping, "a message that names us has another ground");
+        try Look::check(try color_at("const") != try color_at("x = 1") && try color_at("// yes") != try color_at("const"), "code in colours");
+        try Look::check(try Look::shows("📎 notes.txt • 2.0 KB") && try Look::shows("[sticker] hop"), "a file and a sticker that cannot be drawn");
+        try Look::check(try Look::shows("╰─ 🐋 2 👍 1") || try Look::shows("╰─ 🐋 2  👍 1"), "reactions");
+    }
+
+    // Copies in the history and pastes in the prompt.
+    void yanks() {
+        if (try Look::first()) { try Look::press("n", Keys::CTRL); try Look::press("kyy", 0); return; }
+        if (App::focus == FOCUS_HISTORY) {
+            try Look::check(ChatCursor::at.m == try App::chat.newest, "the cursor is on the newest message");
+            try Look::press("i", 0); try Look::tap(Keys::ESCAPE, 0); try Look::press("p", 0);
+            return;
+        }
+        if (Editor::n == 0) { return; }
+        try Look::check(try prompt_has("the last of them"), "yy copies a row");
+        try Editor::clear();
+        try Look::next();
+    }
+
+    void selects() {
+        if (try Look::first()) { try Look::press("n", Keys::CTRL); try Look::press("k02wviwy", 0); k = 0; return; }
+        if (k == 0) {
+            if (App::focus != FOCUS_HISTORY || Prompt::mode != MODE_NORMAL) { return; }
+            try Look::same(ChatCursor::at.col, 11, "two words on, and to the end of that one");
+            k = 1;
+            try Look::press("2k{Vj;", 0);
+            return;
+        }
+        if (App::focus != FOCUS_PROMPT) { return; }
+        try Look::check(try prompt_has("\"\"\"\n") && try prompt_has("notes.txt"), "; quotes the rows that are selected");
+        try Editor::clear();
+        try Look::next();
+    }
+
+    void deletes() {
+        if (try Look::first()) { try Look::press("n", Keys::CTRL); try Look::press("kd", 0); k = 0; return; }
+        if (k == 0 && ChatKeys::doomed != 0) { k = 1; return; }
+        if (k == 1) { k = 2; try Look::same(try color_at("the last of them"), Theme::wrong, "one that is about to be deleted is red"); try Look::press("j", 0); return; }
+        if (k == 2 && ChatKeys::doomed == 0) { try Look::check(try Look::shows("the last of them"), "another key keeps it"); try Look::next(); }
+    }
+
+    // Up through all of a channel, which comes in pages.
+    void scrolls(int s) {
+        Channel@ c = App::chat;
+        if (s == 5 + 1) { try open("long"); try Look::next(); }
+        else if (s == 7) {
+            if (try c.asking) { return; }
+            try Look::check(try c.newest != null && try row_of(try c.newest) > 0 && Chat::up == 0, "it opens at the newest");
+            try Look::check(!(try Model::unread(c)), "which is read then");
+            try Look::press("u", Keys::CTRL);
+            try Look::next();
+        } else if (s == 8) {
+            if (Chat::up == 0) { return; }
+            if (!(try c.asking) && try c.nmessages <= 50) { try Look::press("b", Keys::CTRL); return; }
+            try remember(); try Look::next();
+        } else if (s == 9) {
+            if (try c.asking) { return; }
+            try Look::check(try c.nmessages > 50, "older ones came");
+            try Look::check(try stays(), "and moved nothing");
+            try remember();
+            Message@ m = try Discord::send(c, "from elsewhere", 14, null, false);
+            try Look::next();
+        } else if (s == 10) {
+            if (try c.newest.state != MESSAGE_SENT) { return; }
+            try Look::check(try stays() && Chat::up > 0, "a new one below moves nothing");
+            try Look::press("n", Keys::CTRL); try Look::press("gg", 0);
+            try Look::next();
+        } else {
+            if (try c.oldest.gap) { if (!(try c.asking)) { try Look::press("gg", 0); } return; }
+            if (try row_of(try c.oldest) < 0) { if (!(try c.asking)) { try Look::press("gg", 0); } return; }
+            try Look::check(try c.oldest.id == try Look::known("first"), "gg leads to the first there is");
+            try Look::press("G", 0);
+            try Look::next();
+        }
+    }
+
+    // To messages that are not loaded, and the pinned ones.
+    void jumps(int s) {
+        Channel@ c = App::chat;
+        if (s == 12) {
+            if (try row_of(try c.newest) < 0 || Chat::up != 0) { return; }
+            try open("wide"); try Look::next();
+        } else if (s == 13) {
+            if (try c.asking) { return; }
+            try Look::check(try Model::message(try Look::known("middle")) == null, "it is not loaded");
+            try Chat::jump(c, try Look::known("middle"));
+            try Look::next();
+        } else if (s == 14) {
+            Message@ m = try Model::message(try Look::known("middle"));
+            if (m == null || try row_of(m) < 0) { return; }
+            try Look::check(ChatCursor::at.m == m && App::focus == FOCUS_HISTORY, "the cursor is on the one jumped to");
+            try Look::check(try c.newest.id > try m.id && try row_of(try c.newest) < 0, "the newest are elsewhere");
+            k = try c.nmessages;
+            for (int i = 0; i < 3; i++) { try Look::press("f", Keys::CTRL); }
+            try Look::next();
+        } else if (s == 15) {
+            if (try c.nmessages <= k || try c.asking) { return; }
+            try Look::check(Chat::up > 0, "newer ones came below");
+            try Look::press("G", 0); try Look::next();
+        } else if (s == 16) {
+            if (try row_of(try c.newest) < 0) { return; }
+            try Look::check(true, "G goes to the newest");
+            try open("long"); try Chat::pinned();
+            try Look::next();
+        } else {
+            if (Discord::pinning || len(Discord::pins) != 2 || len(Chat::flow) != 2) { return; }
+            if (try row_of(try Model::message(try Look::known("first"))) < 0) { return; }
+            try Look::check(try row_of(try Model::message(try Look::known("last"))) > 0, "the pinned ones, together");
+            try Look::press("gg", 0); try Look::tap(Keys::ESCAPE, 0);
+            try Look::next();
+        }
+    }
+
+    void clicks(int s) {
+        Channel@ c = App::chat;
+        if (s == 18) {
+            if (Chat::pins) { return; }
+            try Look::check(true, "Escape leaves them");
+            try open("direct"); try Look::next();
+        } else if (s == 19) {
+            int at = try Look::find("the last of them");
+            if (at < 0) { return; }
+            try Look::mouse(at / 1000, at % 1000 + 4, 0, false); try Look::mouse(at / 1000, at % 1000 + 7, 32, false); try Look::mouse(at / 1000, at % 1000 + 7, 0, true);
+            k = at; try Look::next();
+        } else if (s == 20) {
+            if (Prompt::mode != MODE_VISUAL || ChatMouse::held) { return; }
+            try Look::same(try Screen::look(k / 1000, k % 1000 + 5).bg, Theme::selected, "what is selected with the mouse");
+            try Look::same(try Screen::look(k / 1000, k % 1000 + 9).bg, Theme::page, "and what is not");
+            try Look::press("y", 0);
+            for (int i = 0; i < 3; i++) { try Look::mouse(10, 60, 64, false); }
+            try Look::next();
+        } else if (s == 21) {
+            if (Chat::up == 0) { return; }
+            try Look::same(Chat::up, 9, "the wheel scrolls three rows each time");
+            for (int i = 0; i < 3; i++) { try Look::mouse(10, 60, 65, false); }
+            try Look::next();
+        } else if (s == 22) {
+            if (Chat::up != 0) { return; }
+            try Look::trick("typing"); try Look::next();
+        } else if (try Look::shows("is typing…")) {
+            try Look::check(try Look::shows("the last of them"), "the newest stays above who is typing");
+            try Look::next();
+        }
+    }
+
+    // Two thousand messages, and what a frame costs then.
+    void many(int s) {
+        Channel@ c = App::chat;
+        if (s == 24) {
+            byte text[400];
+            for (int i = 0; i < 2000; i++) {
+                int at = try Bytes::put(text, 0, "{\"id\":\""); at = try Bytes::put_number(text, at, try c.newest.id + 1000000L);
+                at = try Bytes::put(text, at, "\",\"channel_id\":\""); at = try Bytes::put_number(text, at, try c.id);
+                at = try Bytes::put(text, at, "\",\"type\":0,\"content\":\"number "); at = try Bytes::put_number(text, at, i);
+                at = try Bytes::put(text, at, " with **some** words and https://example.com/a in it\"}");
+                try Bytes::move(Lay::raw, 0, text, 0, at);
+                if (try Lay::read(at)) { try Model::message_from(Lay::parts, Lay::raw, 1); }
+            }
+            frames = App::frames; try Look::press("n", Keys::CTRL); try Look::next(); k = 0; cost = 0;
+        } else if (k < 100) {
+            if (App::focus != FOCUS_HISTORY) { return; }
+            k++;
+            try Look::press("k", 0);
+            long from = time_us();
+            try App::step();
+            cost += time_us() - from;
+        } else {
+            print("a step of the cursor through 2000 messages took", (int)(cost / 100), "us");
+            try Look::check(cost / 100 < 4000, "a frame is quick among 2000 messages");
+            try Look::check(Chat::up > 0, "the cursor takes the view along");
+            try Look::done();
+        }
+    }
+}
+
+void init() { try Look::begin("chat:", 120, 40); }
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

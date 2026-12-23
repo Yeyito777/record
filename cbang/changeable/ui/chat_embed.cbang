@@ -1,0 +1,383 @@
+// Embeds: link previews, what bots send, GIFs and films, laid out as rows of a message.
+module Embed {
+    const int WIDEST = 80; const int DESCRIPTION = 6; const int VALUE = 4; const int TITLE = 2;     // columns, and rows shown of each
+    Pen base; int each[24]; int neach; int lead[24];        // the message's, and the one each is shown with
+    byte text[16384];
+    int v;                                                  // the one being laid out
+    int bar; int indent; int room;
+
+    int get(int e, const byte[] name) { return try Json::get(Lay::parts, Lay::raw, e, name); }
+    bool there(int e, const byte[] name) { return try Json::there(Lay::parts, try get(e, name)); }
+    bool is(int e, const byte[] name, const byte[] what) { return try Json::is(Lay::parts, Lay::raw, try get(e, name), what); }
+
+    // A text of a list's value into dst[at..], blanks at its ends left out, and all blanks made single ones if it is to be one line.
+    int clean(const Json1[] list, const byte[] src, int value, byte[] dst, int at, bool one_line) {
+        int end = try Json::text(list, src, value, dst, at, len(dst) - 64);
+        int to = at; bool blank = true;
+        for (int i = at; i < end; i++) {
+            int c = try dst[i];
+            bool space = c <= ' ';
+            if (space && blank && (one_line || to == at)) { continue; }
+            if (one_line && space) { c = ' '; }
+            blank = space;
+            try dst[to] = (byte)c; to++;
+        }
+        while (to > at && try dst[to - 1] <= ' ') { to--; }
+        return to;
+    }
+    int words(int e, const byte[] name, bool one_line) { return try clean(Lay::parts, Lay::raw, try get(e, name), text, 0, one_line); }
+    int inner(int e, const byte[] name, const byte[] part, bool one_line) { return try words(try get(e, name), part, one_line); }
+
+    // The host of an address in a[from..end), without www., copied to dst[at..].
+    int host(const byte[] a, int from, int end, byte[] dst, int at) {
+        int i = from;
+        while (i + 3 <= end && !(try a[i] == ':' && try a[i + 1] == '/' && try a[i + 2] == '/')) { i++; }
+        if (i + 3 > end) { return at; }
+        i += 3;
+        if (i + 4 <= end && try Bytes::is(a, i, 4, "www.")) { i += 4; }
+        while (i < end && try a[i] != '/' && try a[i] != '?' && try a[i] != '#' && try a[i] != ':') { try dst[at] = try a[i]; at++; i++; }
+        return at;
+    }
+
+    // An embed in a line, as in a row about a message. Returns 0 if there is nothing to say of it.
+    pub int label(const Json1[] list, const byte[] src, int e, byte[] dst, int at) {
+        int start = at;
+        int source = try Json::get(list, src, try Json::get(list, src, e, "provider"), "name");
+        if (!(try Json::there(list, source))) { source = try Json::get(list, src, try Json::get(list, src, e, "author"), "name"); }
+        int title = try Json::get(list, src, e, "title"); int about = try Json::get(list, src, e, "description");
+        at = try clean(list, src, source, dst, at, true);
+        if (try Json::there(list, title)) {
+            if (at > start) { at = try Bytes::put(dst, at, ": "); }
+            at = try clean(list, src, title, dst, at, true);
+        } else if (at == start && try Json::there(list, about)) {
+            at = try clean(list, src, about, dst, at, true);
+            at = try Width::fit(dst, start, at, 120);
+        } else if (at - start == 5 && try Bytes::is(dst, start, 5, "tenor") && !(try Json::there(list, about))) { return 0; }       // only a GIF, whose link is there already
+        if (at > start) { return at; }
+        byte url[2048]; byte name[256];
+        int n = try Json::text(list, src, try Json::get(list, src, e, "url"), url, 0, len(url));
+        n = try host(url, 0, n, name, 0);
+        if (n == 0) { return 0; }
+        if (try Json::there(list, try Json::get(list, src, e, "video"))) { at = try Bytes::put(dst, at, "▶ "); }
+        else if (try Json::there(list, try Json::get(list, src, e, "image")) || try Json::there(list, try Json::get(list, src, e, "thumbnail"))) { at = try Bytes::put(dst, at, "🖼 "); }
+        try Bytes::move(dst, at, name, 0, n);
+        return at + n;
+    }
+
+    // ---- what kind it is ----
+
+    pub bool same(int a, int b) {
+        int from = try Lay::parts[a].at; int n = try Model::span(Lay::parts, Lay::raw, a) - from; int other = try Lay::parts[b].at;
+        return n == try Model::span(Lay::parts, Lay::raw, b) - other && try Bytes::same(Lay::raw, from, Lay::raw, other, n);
+    }
+    bool path_ends(int n, const byte[] what) {              // of the address in text[0..n)
+        int end = 0;
+        while (end < n && try text[end] != '?' && try text[end] != '#') { end++; }
+        return end >= len(what) && try Bytes::is(text, end - len(what), len(what), what);
+    }
+    pub bool gif(int e) {
+        if (try is(e, "type", "gifv")) { return true; }
+        return try is(e, "type", "image") && try path_ends(try words(e, "url", true), ".gif");
+    }
+    bool film(int e) { return !(try is(e, "type", "image")) && (try is(e, "type", "video") || try is(e, "type", "gifv") || try there(e, "video")); }
+    bool says(int e) {
+        return try there(e, "title") || try there(e, "description") || try there(try get(e, "author"), "name") || try there(try get(e, "footer"), "text")
+            || try Json::first(Lay::parts, try get(e, "fields")) != 0;
+    }
+
+    // Before the first of a message: more pictures for the same address belong to the one before them.
+    pub void begin(Pen p, const int[] list, int n) {
+        base = p; neach = n; int last = 0;
+        for (int i = 0; i < n; i++) {
+            int e = try list[i];
+            try each[i] = e; try lead[i] = i;
+            if (i > 0 && try there(e, "url") && try there(e, "image") && !(try says(e)) && !(try there(e, "thumbnail")) && !(try there(e, "video")) && !(try film(try each[last]))) {
+                Json1 a = try Lay::parts[try get(e, "url")]; Json1 b = try Lay::parts[try get(try each[last], "url")];
+                if (a.n == b.n && try Bytes::same(Lay::raw, a.at, Lay::raw, b.at, a.n)) { try lead[i] = last; continue; }
+            }
+            last = i;
+        }
+    }
+    pub bool leads(int i) { return try lead[i] == i; }
+
+    // ---- rows ----
+
+    void open(bool on) {
+        try Lay::open(PART_EMBED, on);
+        if (indent > 0) { try Lay::say("▎ ", try Theme::ink(bar)); }
+    }
+    // Rich's rows from `first` on.
+    int put(int first) {
+        for (int i = first; i < len(Rich::rows); i++) { try open(try Rich::rows[i].on); try Lay::strip(i); try Lay::close(); }
+        int n = len(Rich::rows) - first;
+        try Rich::clear();
+        return n;
+    }
+    Pen of(int color, int attr) { Pen p = base; if (color != 0) { p.fg = color; } p.attr |= attr; return p; }
+    int link(int e, const byte[] name) {
+        byte url[4096];
+        int n = try Json::text(Lay::parts, Lay::raw, try get(e, name), url, 0, len(url));
+        return n > 0 ? try Marks::link(url, 0, n, false) : 0;
+    }
+
+    // Text laid out in at most so many rows of w columns.
+    void most_rows(int n, Pen p, int w, int most) {
+        int first = len(Rich::rows);
+        Rich::masked = true;
+        try Rich::text(text, 0, n, p);
+        Rich::masked = false;
+        try Rich::flow(w);
+        if (!Lay::details || most == TITLE) { try Rich::cap(first, most, w); }
+    }
+
+    // The fields: up to three beside each other, as many as have room to be read.
+    int fields(int w) {
+        int f = try Json::first(Lay::parts, try get(v, "fields")); int made = 0;
+        while (f != 0) {
+            int group[3]; int n = 0; int beside = 3;
+            bool inline = try Json::yes(Lay::parts, try get(f, "inline"));
+            while (beside > 1 && (!inline || try ((w - 2 * (beside - 1)) / beside) < 16)) { beside--; }
+            while (f != 0 && n < beside && (n == 0 || try Json::yes(Lay::parts, try get(f, "inline")))) { try group[n] = f; n++; f = try Json::next(Lay::parts, f); }
+            int wide = try ((w - 2 * (beside - 1)) / beside);
+            int first[4]; int tall = 0;
+            for (int i = 0; i < n; i++) {
+                try first[i] = len(Rich::rows);
+                int k = try words(try group[i], "name", true);
+                if (k > 0) { try Rich::text(text, 0, k, try of(0, Screen::BOLD)); try Rich::one_row(wide); }
+                k = try words(try group[i], "value", false);
+                if (k > 0) { try most_rows(k, base, wide, VALUE); }
+                if (len(Rich::rows) - try first[i] > tall) { tall = len(Rich::rows) - try first[i]; }
+            }
+            try first[n] = len(Rich::rows);
+            for (int y = 0; y < tall; y++) {
+                try open(false);
+                for (int i = 0; i < n; i++) {
+                    int start = try Lay::width();
+                    int row = try first[i] + y;
+                    if (row < try first[i + 1]) { try Lay::strip(row); }
+                    if (i + 1 < n) { try Lay::blank(wide + 2 - (try Lay::width() - start)); }
+                }
+                try Lay::close();
+            }
+            made += tall;
+            try Rich::clear();
+        }
+        return made;
+    }
+
+    // ---- pictures ----
+
+    // One of an embed's pictures: `e` holds url, proxy_url, width and height.
+    Mark media(int e, const byte[] what, bool still) {
+        Mark m; m.kind = MARK_PICTURE;
+        byte url[4096];
+        int from = try get(e, try there(e, "proxy_url") ? "proxy_url" : "url");
+        int n = try Json::text(Lay::parts, Lay::raw, from, url, 0, len(url) - 16);
+        if (still) {                                        // Discord's proxy makes a picture of a film
+            bool more = false;
+            for (int i = 0; i < n; i++) { if (try url[i] == '?') { more = true; } }
+            n = try Bytes::put(url, n, more ? "&format=jpeg" : "?format=jpeg");
+        }
+        m.url = try Store::put(url, 0, n);
+        m.name = try Store::put(what, 0, len(what));
+        m.wide = try Json::number(Lay::parts, Lay::raw, try get(e, "width")); m.tall = try Json::number(Lay::parts, Lay::raw, try get(e, "height"));
+        return m;
+    }
+
+    // "🖼 image · host · 3:21": in place of a picture that is not shown.
+    void instead(const byte[] what, int e, int tag) {
+        byte line[1024]; byte url[2048];
+        int at = try Bytes::put(line, 0, what);
+        int n = try Json::text(Lay::parts, Lay::raw, try get(v, try there(v, "url") ? "url" : "title"), url, 0, len(url));
+        if (!(try there(v, "url"))) { n = try Json::text(Lay::parts, Lay::raw, try get(e, "url"), url, 0, len(url)); }
+        int before = at;
+        at = try host(url, 0, n, line, try Bytes::put(line, at, " · "));
+        if (at == before + len(" · ")) { at = before; }
+        at = try length(line, at);
+        Pen p = try Theme::ink(Theme::muted); p.tag = tag;
+        try open(false); try Lay::short(line, 0, at, room, p); try Lay::close();
+    }
+    // " · 3:21", how long the film is
+    int length(byte[] line, int at) {
+        int film = try get(v, "video"); int d = try get(film, "duration_secs");
+        if (!(try Json::there(Lay::parts, d))) { d = try get(film, "duration"); }
+        if (!(try Json::there(Lay::parts, d))) { return at; }
+        long s = (long)floor(try Json::real(Lay::parts, Lay::raw, d) + 0.5d);
+        if (s <= 0) { return at; }
+        at = try Bytes::put(line, at, " · ");
+        if (s >= 3600) { at = try Bytes::put_number(line, at, s / 3600); at = try Bytes::put(line, at, s % 3600 < 600 ? ":0" : ":"); }
+        at = try Bytes::put_number(line, at, s % 3600 / 60);
+        at = try Bytes::put(line, at, s % 60 < 10 ? ":0" : ":");
+        return try Bytes::put_number(line, at, s % 60);
+    }
+
+    // Rows for a picture, or what stands in its place.
+    void picture(Mark m, const byte[] what, int e, int most_w, int most_h) {
+        Rect r;
+        if (!Lay::hidden) { r = try Lay::measure(m, room < most_w ? room : most_w, most_h); }
+        m.line = len(Lay::lines) - Lay::first_line; m.col = indent; m.h = r.h; m.w = r.w; m.most_h = most_h;
+        int tag = try Marks::add(m);
+        if (r.h == 0) { try instead(what, e, tag); try Lay::lines[len(Lay::lines) - 1].mark = tag; return; }
+        for (int y = 0; y < r.h; y++) { try open(false); try Lay::lines[len(Lay::lines) - 1].mark = tag; try Lay::close(); }
+    }
+
+    // Two pictures beside each other.
+    void pair(int a, int b) {
+        int wide = try (((room < 60 ? room : 60) - (b != 0 ? 1 : 0)) / (b != 0 ? 2 : 1));
+        int at = len(Lay::lines) - Lay::first_line; int col = indent; int tall = 0; int tag = 0;
+        for (int i = 0; i < 2; i++) {
+            int e = i == 0 ? a : b;
+            if (e == 0) { continue; }
+            Mark m = try media(e, "image", false);
+            Rect r = try Lay::measure(m, wide, 5);
+            m.line = at; m.col = col; m.h = r.h; m.w = r.w; m.most_h = 5;
+            int t = try Marks::add(m);
+            if (tag == 0) { tag = t; }
+            col += r.w + 1;
+            if (r.h > tall) { tall = r.h; }
+        }
+        for (int y = 0; y < tall; y++) { try open(false); try Lay::lines[len(Lay::lines) - 1].mark = tag; try Lay::close(); }
+    }
+
+    // ---- one embed ----
+
+    // `linked`: its address is in the row above.
+    pub void draw(int i, int most, bool linked) {
+        v = try each[i];
+        bool film_too = try film(v); bool said = try says(v);
+        int provider = try get(v, "provider"); int author = try get(v, "author");
+        int image = try get(v, "image"); int thumb = try get(v, "thumbnail"); int video = try get(v, "video");
+        if (!(try Json::there(Lay::parts, image))) { image = 0; }
+        if (!(try Json::there(Lay::parts, thumb))) { thumb = 0; }
+        if (!(try Json::there(Lay::parts, video))) { video = 0; }
+        bool media_only = try is(v, "type", "image") || try is(v, "type", "gifv") || (!said && !(try there(provider, "name")) && image + thumb + video != 0);
+        indent = media_only ? 0 : 2;
+        int color = try get(v, "color");
+        bar = try Json::there(Lay::parts, color) ? try Json::number(Lay::parts, Lay::raw, color) & 0xffffff : Theme::muted;
+        room = (most < WIDEST ? most : WIDEST) - indent;
+        if (room < 1) { room = 1; }
+
+        int poster = 0; bool still = false;
+        if (film_too) {
+            poster = thumb != 0 ? thumb : image;
+            if (poster == 0 && video != 0 && try there(video, "proxy_url")) { poster = video; still = true; }
+            thumb = 0; image = 0;
+        } else if (try is(v, "type", "image")) { if (image == 0) { image = thumb; } thumb = 0; }
+
+        int w = room; Mark small; Rect r; bool beside = false;
+        if (thumb != 0 && !Lay::hidden) {
+            small = try media(thumb, "thumbnail", false);
+            r = try Lay::measure(small, 16, 5);
+            beside = r.w > 0 && room - r.w - 2 >= 28;
+            if (beside) { w = room - r.w - 2; }
+        }
+        int first = len(Lay::lines); int rows = 0;
+
+        int n = 0;
+        if (try there(provider, "name") && (Lay::details || (!(try there(author, "name")) && !(try there(v, "title")) && !media_only))) {
+            n = try words(provider, "name", true);
+            Pen p = try of(Theme::muted, 0); p.tag = try link(provider, "url");
+            try Rich::raw(text, 0, n, p); try Rich::one_row(w); rows += try put(0);
+        }
+        n = try words(author, "name", true);
+        if (n > 0) {
+            Pen p = try of(0, Screen::BOLD); p.tag = try link(author, "url");
+            try Rich::text(text, 0, n, p); try Rich::one_row(w); rows += try put(0);
+        }
+        n = try words(v, "title", true);
+        if (n > 0) {
+            Pen p = try of(try there(v, "url") ? Theme::accent : Theme::text, Screen::BOLD); p.tag = try link(v, "url");
+            try most_rows(n, p, w, TITLE); rows += try put(0);
+        }
+        n = try words(v, "description", false);
+        if (n > 0) { try most_rows(n, base, w, DESCRIPTION); rows += try put(0); }
+        rows += try fields(w);
+        byte foot[2200];
+        int nfoot = try clean(Lay::parts, Lay::raw, try get(try get(v, "footer"), "text"), foot, 0, true);
+        long when = Lay::details ? try Lay::moment(try get(v, "timestamp")) : 0L;
+        if (when != 0) { if (nfoot > 0) { nfoot = try Bytes::put(foot, nfoot, " • "); } nfoot = try date(foot, nfoot, when); }
+
+        if (rows == 0 && nfoot == 0 && image + thumb + poster == 0 && !film_too) {
+            byte url[2048];
+            n = try Json::text(Lay::parts, Lay::raw, try get(v, "url"), url, 0, len(url));
+            n = try host(url, 0, n, text, 0);
+            if (n == 0 || linked) { return; }
+            Pen p = try Theme::ink(Theme::muted); p.tag = try link(v, "url");
+            try open(false); try Lay::short(text, 0, n, w, p); try Lay::close();
+        }
+        if (beside) {
+            small.line = first - Lay::first_line; small.col = indent + w + 2; small.h = r.h; small.w = r.w; small.most_h = 5;
+            int tag = try Marks::add(small);
+            while (rows < r.h) { try open(false); try Lay::lines[len(Lay::lines) - 1].mark = tag; try Lay::close(); rows++; }
+        }
+
+        int more[24]; int nmore = 0;
+        if (image != 0) { try more[0] = image; nmore = 1; }
+        for (int k = i + 1; k < neach; k++) { if (try lead[k] == i) { try more[nmore] = try get(try each[k], "image"); nmore++; } }
+        if (nmore > 1 && !Lay::hidden) { for (int k = 0; k < nmore; k += 2) { try pair(try more[k], k + 1 < nmore ? try more[k + 1] : 0); } }
+        else {
+            for (int k = 0; k < nmore; k++) {
+                Mark m = try media(try more[k], "image", false);
+                if (try gif(v)) { m.moves = try Store::put(text, 0, try words(try more[k], try there(try more[k], "proxy_url") ? "proxy_url" : "url", true)); }
+                try picture(m, "🖼 image", try more[k], 60, 10);
+            }
+        }
+        if (thumb != 0 && !beside && !Lay::hidden && r.w > 0) { try picture(small, "🖼 thumbnail", thumb, 32, 10); }
+        if (film_too) { try film_rows(poster, still, video); }
+        if (nfoot > 0) { try open(false); try Lay::short(foot, 0, nfoot, room, try Theme::ink(Theme::muted)); try Lay::close(); }
+    }
+
+    void film_rows(int poster, bool still, int video) {
+        bool gifv = try is(v, "type", "gifv");
+        // what it opens: a film's file can be played here, anything else is a page
+        byte url[4096]; int n = 0; bool plays = false;
+        byte page[2048]; int npage = try Json::text(Lay::parts, Lay::raw, try get(v, "url"), page, 0, len(page));
+        byte where[512]; int nwhere = try host(page, 0, npage, where, 0);
+        bool tenor = nwhere >= 9 && try Bytes::is(where, nwhere - 9, 9, "tenor.com");
+        if (video != 0 && !(tenor && npage > 0)) {
+            int k = try words(video, "url", true);
+            plays = try path_ends(k, ".mp4") || try path_ends(k, ".m4v") || try path_ends(k, ".mov") || try path_ends(k, ".webm") || try path_ends(k, ".mkv") || try path_ends(k, ".gif");
+            if (plays) { n = try Json::text(Lay::parts, Lay::raw, try get(video, try there(video, "proxy_url") ? "proxy_url" : "url"), url, 0, len(url)); }
+        }
+        if (!plays) { n = npage; try Bytes::move(url, 0, page, 0, npage); if (n == 0 && video != 0) { n = try Json::text(Lay::parts, Lay::raw, try get(video, "url"), url, 0, len(url)); } }
+        Mark o; o.kind = MARK_LINK; o.plays = plays; o.url = try Store::put(url, 0, n); o.open = try Store::put(url, 0, n);
+        int tag = try Marks::add(o);
+        Pen p = try Theme::ink(Theme::accent); p.tag = tag;
+        byte line[600];
+        if (poster != 0) {
+            Mark m = try media(poster, gifv ? "GIF" : "video", still);
+            m.open = try Store::put(url, 0, n); m.plays = plays;
+            if (gifv && video != 0) { n = try Json::text(Lay::parts, Lay::raw, try get(video, try there(video, "proxy_url") ? "proxy_url" : "url"), url, 0, len(url)); m.moves = try Store::put(url, 0, n); }
+            int before = len(Lay::lines);
+            try picture(m, gifv ? "▶ GIF" : "▶ video", poster, 60, 10);
+            if (gifv || (len(Lay::lines) == before + 1 && Lay::hidden)) { return; }
+            try open(false); try Lay::say("▶ Play", p);
+            n = try length(line, 0);
+        } else {
+            try open(false); try Lay::say("▶ Play video", p);
+            n = 0;
+            if (nwhere > 0) { n = try Bytes::put(line, 0, " · "); try Bytes::move(line, n, where, 0, nwhere); n += nwhere; }
+            n = try length(line, n);
+        }
+        try Lay::text_in(line, 0, n, try Theme::ink(Theme::muted));
+        try Lay::close();
+    }
+
+    // "Today at 18:42", "Oct 24, 18:42"
+    int date(byte[] dst, int at, long when) {
+        long there_ms = try Zone::local(when); long now = try Zone::local(utc_ms());
+        long day = there_ms / 86400000;
+        if (day == now / 86400000) { at = try Bytes::put(dst, at, "Today at "); return try Lay::clock_in(dst, at, when); }
+        int y = 1970;
+        while (try Zone::days(y + 1, 1, 1) <= day) { y++; }
+        int m = 1;
+        while (m < 12 && try Zone::days(y, m + 1, 1) <= day) { m++; }
+        byte names[] = { 'J','a','n','F','e','b','M','a','r','A','p','r','M','a','y','J','u','n','J','u','l','A','u','g','S','e','p','O','c','t','N','o','v','D','e','c' };
+        for (int i = 0; i < 3; i++) { try dst[at + i] = try names[(m - 1) * 3 + i]; }
+        at = try Bytes::put(dst, at + 3, " ");
+        at = try Bytes::put_number(dst, at, day - try Zone::days(y, m, 1) + 1);
+        if (now / 86400000 < try Zone::days(y, 1, 1) || now / 86400000 >= try Zone::days(y + 1, 1, 1)) { at = try Bytes::put(dst, at, " "); at = try Bytes::put_number(dst, at, y); }
+        at = try Bytes::put(dst, at, ", ");
+        return try Lay::clock_in(dst, at, when);
+    }
+}

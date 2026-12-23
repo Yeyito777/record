@@ -1,0 +1,645 @@
+// Messages laid out: each becomes rows of cells once, and is only copied to the screen
+// after that. It is done anew when the message, the width, the theme or what somebody
+// is called changed, and only for messages that are looked at.
+//
+//     int i = try Lay::of(m, width, joined, gap);     // the message's place in Lay::laids
+//     Laid l = try Lay::laids[i];                     // its rows are Lay::lines[l.line..l.line + l.nlines)
+//
+// A cell's tag is 0 or 1 + the number of one of the message's marks: a link, a file, a picture.
+
+enum PartKind { PART_GAP, PART_REPLY, PART_HEAD, PART_BODY, PART_EMBED, PART_PICTURE, PART_REACTIONS, PART_FAILED, PART_SYSTEM }
+
+struct ChatRow {
+    int at; int n;                  // its cells
+    PartKind part; int nth;         // which row of the message it is, so that it is found again in another layout
+    bool on;                        // it goes on from the row above: a long line, wrapped
+    int mark;                       // the picture or file this row stands for, as a tag, or 0
+}
+
+enum MarkKind { MARK_LINK, MARK_FILE, MARK_PICTURE, MARK_SPIN }
+
+struct Mark {
+    MarkKind kind;
+    int url; int name;              // texts
+    long id; long size; bool image; // the attachment's; image: it is a picture, which can be shown among the messages
+    bool hint;                      // the address is not what is shown, so it is told
+    int open;                       // a picture's: what it stands for, a video or its page; a text, or 0
+    bool plays;                     // that is a film, to be played
+    int moves;                      // the address of the animation this is a still of, or 0
+    int line; int col; int h; int w;    // where a picture goes; h 0: not until its size is known
+    int most_h; int wide; int tall; // its pixels, as Discord says
+}
+
+struct Laid {
+    Message@ message; int edits; MessageState state; int version; int width; bool joined; bool gap;
+    int line; int nlines; int mark; int nmarks;
+    long origin; long origin_channel;   // the message it answers, or forwards, or 0
+    bool forward; bool ping; bool system;
+    int until;                      // time_ms() from which it says something else, or 0
+}
+
+// Links and the like: things in a message that can be opened.
+module Marks {
+    pub int link(const byte[] url, int at, int n, bool hint) {
+        Mark m;
+        m.kind = MARK_LINK; m.hint = hint; m.url = try Store::put(url, at, n);
+        return try add(m);
+    }
+    pub int add(Mark m) { try push(Lay::marks, m); return len(Lay::marks) - Lay::mark_first; }
+}
+
+module Lay {
+    pub Cell cells[*]; pub ChatRow lines[*]; pub Mark marks[*]; pub Laid laids[*];
+    pub int mark_first; pub int first_line;     // where those of the message being laid out begin
+    pub int version = 1;                        // goes up when everything is to be laid out anew
+    pub bool details; pub bool hidden;          // the names of pictures are shown too; pictures are not shown by themselves
+    pub long turned[*];                         // attachments that are to be the other way round, by their id
+    pub byte raw[262144]; pub Json1 parts[20000]; JsonReader@ reader;
+    byte other[131072]; Json1 other_parts[8000];        // a message another one answers
+    byte words[65536];
+    int most; PartKind part; int nth;
+    int theme; int cw; int ch; int named;     // what all of it was laid out with
+    pub int made;                               // how many were laid out in all
+
+    // ---- keeping ----
+
+    // Forgets every layout. How tall messages were is still known, by Message.tall.
+    pub void drop_all() {
+        for (int i = 0; i < len(marks); i++) { Mark m = try marks[i]; try Store::drop(m.url); try Store::drop(m.name); try Store::drop(m.open); try Store::drop(m.moves); }
+        try resize(cells, 0); try resize(lines, 0); try resize(marks, 0); try resize(laids, 1);
+        version++;
+    }
+
+    // Once a frame, before anything is laid out.
+    pub void begin() {
+        if (theme != Theme::page || cw != App::cell_w || ch != App::cell_h || named != Model::people) { theme = Theme::page; cw = App::cell_w; ch = App::cell_h; named = Model::people; version++; }
+        if (len(laids) == 0 || len(cells) > 1500000) { try drop_all(); }
+    }
+
+    pub bool fresh(Message@ m, int width, bool joined, bool gap) {
+        int i = try m.laid;
+        if (i <= 0 || i >= len(laids)) { return false; }
+        Laid l = try laids[i];
+        return l.message == m && l.edits == try m.edits && l.state == try m.state && l.version == version && l.width == width && l.joined == joined && l.gap == gap
+            && (l.until == 0 || time_ms() - l.until < 0);
+    }
+
+    pub int of(Message@ m, int width, bool joined, bool gap) {
+        if (try fresh(m, width, joined, gap)) { return try m.laid; }
+        made++;
+        int i = try m.laid;
+        if (i <= 0 || i >= len(laids) || try laids[i].message != m) { i = len(laids); Laid none; try push(laids, none); }
+        else {                                  // its cells stay behind until everything is dropped
+            Laid old = try laids[i];
+            for (int k = 0; k < old.nmarks; k++) { Mark x = try marks[old.mark + k]; try Store::drop(x.url); try Store::drop(x.name); try Store::drop(x.open); try Store::drop(x.moves); Mark none; try marks[old.mark + k] = none; }
+        }
+        Laid l;
+        l.message = m; l.edits = try m.edits; l.state = try m.state; l.version = version; l.width = width; l.joined = joined; l.gap = gap;
+        l.line = len(lines); l.mark = len(marks);
+        mark_first = l.mark; first_line = l.line; most = width;
+        l = message(m, l) catch (e) {
+            print("a message could not be laid out:", e);
+            try resize(lines, l.line);
+            try open(PART_BODY, false);
+            try say("(this message cannot be shown)", try Theme::ink(Theme::muted));
+            try close();
+        }
+        l.nlines = len(lines) - l.line; l.nmarks = len(marks) - l.mark;
+        try laids[i] = l;
+        try m.laid = i; try m.tall = l.nlines;
+        return i;
+    }
+
+    // ---- writing rows ----
+
+    pub void open(PartKind p, bool on) {
+        if (p != part || nth < 0) { part = p; nth = 0; }
+        ChatRow l; l.at = len(cells); l.part = p; l.nth = nth; l.on = on;
+        nth++;
+        try push(lines, l);
+    }
+    pub void close() { int i = len(lines) - 1; try lines[i].n = len(cells) - try lines[i].at; }
+    pub void blank(int n) { Cell c; c.ch = ' '; c.fg = Screen::PLAIN; c.bg = Screen::SEE; for (int i = 0; i < n; i++) { try push(cells, c); } }
+    pub int width() { return len(cells) - try lines[len(lines) - 1].at; }           // of the row being written
+
+    pub void say(const byte[] text, Pen p) { try text_in(text, 0, try Bytes::length(text), p); }
+    pub void text_in(const byte[] text, int at, int end, Pen p) {
+        Cell c; c.fg = p.fg; c.bg = p.bg; c.attr = p.attr; c.tag = p.tag;
+        while (at < end) {
+            Glyph g = try Width::next(text, at, end);
+            if (g.w > 0) { c.ch = try Screen::glyph(text, at, g); try push(cells, c); if (g.w == 2) { c.ch = Screen::REST; try push(cells, c); } }
+            at += g.n;
+        }
+    }
+    // The cells of one of Rich's rows.
+    pub void strip(int row) { Strip s = try Rich::rows[row]; for (int i = 0; i < s.n; i++) { try push(cells, try Rich::cells[s.at + i]); } }
+
+    // All rows Rich has.
+    void rows(PartKind p, int attr) {
+        for (int i = 0; i < len(Rich::rows); i++) {
+            try open(p, try Rich::rows[i].on);
+            int from = len(cells);
+            try strip(i);
+            for (int k = from; k < len(cells) && attr != 0; k++) { try cells[k].attr |= attr; }
+            try close();
+        }
+        try Rich::clear();
+    }
+
+    // ---- what a message says ----
+
+    pub int get(int v, const byte[] name) { return try Json::get(parts, raw, v, name); }
+    pub long id(int v, const byte[] name) { return try Json::id(parts, raw, try get(v, name)); }
+
+    // Those a message mentions, so that @ and their name is recognised.
+    void mentioned(const Json1[] list, const byte[] src, int v) {
+        Rich::ncalled = 0;
+        int end = 0;
+        for (int each = try Json::first(list, try Json::get(list, src, v, "mentions")); each != 0 && Rich::ncalled < 64; each = try Json::next(list, each)) {
+            User@ u = try Model::person(try Json::id(list, src, try Json::get(list, src, each, "id")));
+            if (!alive(u) || end + 256 > len(Rich::names)) { continue; }
+            Called c; c.user = u; c.at = end;
+            end = try Model::user_name(u, Rich::names, end, len(Rich::names));
+            c.n = end - c.at;
+            try Rich::called[Rich::ncalled] = c; Rich::ncalled++;
+        }
+    }
+
+    // A time as hours and minutes.
+    pub int clock_in(byte[] dst, int at, long when) {
+        long minute = try Zone::local(when) / 60000 % 1440;
+        int h = (int)(minute / 60); int m = (int)(minute % 60);
+        try dst[at] = (byte)('0' + h / 10); try dst[at + 1] = (byte)('0' + h % 10); try dst[at + 2] = ':';
+        try dst[at + 3] = (byte)('0' + m / 10); try dst[at + 4] = (byte)('0' + m % 10);
+        return at + 5;
+    }
+    pub long written(Message@ m) { return (try m.id >> 22) + 1420070400000L; }
+
+    // 0:05, or 1:00:05 from an hour on
+    int span(int at, long ms) {
+        long s = ms < 0 ? 0L : ms / 1000;
+        if (s >= 3600) { at = try Bytes::put_number(words, at, s / 3600); at = try Bytes::put(words, at, ":"); if (s % 3600 < 600) { at = try Bytes::put(words, at, "0"); } }
+        at = try Bytes::put_number(words, at, s % 3600 / 60);
+        at = try Bytes::put(words, at, s % 60 < 10 ? ":0" : ":");
+        return try Bytes::put_number(words, at, s % 60);
+    }
+
+    // 12 KB, 1.4 MB
+    pub int size(byte[] dst, int at, long bytes) {
+        int unit = 0; double x = (double)bytes;
+        while (x >= 1024.0d && unit < 3) { x = x / 1024.0d; unit++; }
+        if (unit == 0 || x >= 10.0d) { at = try Bytes::put_number(dst, at, (long)floor(x + 0.5d)); }
+        else { long tenths = (long)floor(x * 10.0d + 0.5d); at = try Bytes::put_number(dst, at, tenths / 10); at = try Bytes::put(dst, at, "."); at = try Bytes::put_number(dst, at, tenths % 10); }
+        return try Bytes::put(dst, at, unit == 0 ? " B" : unit == 1 ? " KB" : unit == 2 ? " MB" : " GB");
+    }
+
+    // "2026-…" as milliseconds since 1970; 0 if there is none.
+    pub long moment(int v) {
+        Json1 j = try parts[v];
+        if (j.kind != JSON_TEXT || j.n < 19) { return 0; }
+        int year = try pair(j.at) * 100 + try pair(j.at + 2); int month = try pair(j.at + 5); int day = try pair(j.at + 8);
+        return try Zone::days(year, month, day) * 86400000L + (long)(try pair(j.at + 11) * 3600 + try pair(j.at + 14) * 60 + try pair(j.at + 17)) * 1000L;
+    }
+    int pair(int at) { return (try raw[at] - '0') * 10 + try raw[at + 1] - '0'; }
+
+    // ---- one message ----
+
+    pub bool parse(Message@ m) {
+        return try read(try Store::get(try m.raw, raw, 0, len(raw)));
+    }
+    // Reads the JSON in raw[0..n) into parts.
+    pub bool read(int n) {
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        return try Json::parse(reader, raw, parts, len(parts));
+    }
+
+    const int REPLY = 1; const int FILES = 2; const int CALL = 4;
+    int facts(Message@ m) {
+        int f = try m.facts;
+        if (f >> 3 == try m.edits) { return f; }
+        f = try m.edits << 3;
+        if (try parse(m)) {
+            int about = try get(1, "message_reference");
+            if (try Json::there(parts, about) && try Json::number(parts, raw, try get(about, "type")) != 1) { f |= REPLY; }
+            if (try Json::first(parts, try get(1, "attachments")) != 0) { f |= FILES; }
+            if (try m.kind == 3 || try Json::there(parts, try get(1, "call"))) { f |= CALL; }
+        }
+        try m.facts = f;
+        return f;
+    }
+    // Whether a message goes on where the one above it, by the same person, ended.
+    pub bool joins(Message@ a, Message@ b) {
+        if (try a.author != try b.author || try a.channel != try b.channel) { return false; }
+        if (try a.state == MESSAGE_FAILED || try b.state == MESSAGE_FAILED || try a.state == MESSAGE_NOTE || try b.state == MESSAGE_NOTE) { return false; }
+        if (try a.kind == 6 || try b.kind == 6 || try a.kind == 18 || try b.kind == 18) { return false; }
+        long since = try written(b) - try written(a);
+        return since >= 0 && since <= 300000 && (try facts(b) & (REPLY | FILES | CALL)) == 0 && (try facts(a) & CALL) == 0;
+    }
+
+    Laid message(Message@ m, Laid l) {
+        if (!(try parse(m))) { fail TooBig; }
+        nth = -1;
+        int kind = try m.kind;
+        bool local = try m.state == MESSAGE_NOTE;
+        l.system = local || kind == 6 || kind == 18;
+        if (l.gap) { try open(PART_GAP, false); try close(); }
+        if (l.system) { try system(m, local); return l; }
+
+        int forward = 0;
+        int each = try Json::first(parts, try get(1, "message_snapshots"));
+        while (each != 0 && forward == 0) { forward = try get(each, "message"); each = try Json::next(parts, each); }
+        int about = try get(1, "message_reference");
+        if (try Json::there(parts, about)) {
+            l.origin = try id(about, "message_id"); l.origin_channel = try id(about, "channel_id"); l.forward = forward != 0;
+            if (l.origin_channel == 0) { l.origin_channel = try m.channel.id; }
+            if (!l.forward && try Json::number(parts, raw, try get(about, "type")) != 1) { l.ping = try reply(m, l.origin); }
+        }
+        l.ping = try pings(m, l.ping);
+        try Rich::begin(try m.channel.guild);
+        if (!l.joined) { try head(m); }
+        int color = try m.state == MESSAGE_SENT ? Theme::text : Theme::muted;
+        int before = len(lines);
+        int call = try get(1, "call");
+        if (kind == 3 || try Json::there(parts, call)) { l.until = try called(m, call, color); }
+        else { try mentioned(parts, raw, forward != 0 ? forward : 1); try body(m, forward != 0 ? forward : 1, forward != 0, color); }
+        bool any = len(lines) > before;
+        try pictures(forward != 0 ? forward : 1);
+        if (len(lines) == before) { try open(PART_BODY, false); try say("(empty message)", try Theme::with(try Theme::ink(Screen::PLAIN), Screen::DIM)); try close(); }
+        try reactions();
+        if (any && try m.state == MESSAGE_FAILED) {
+            int at = try Bytes::put(words, 0, "✗ ");
+            at = try m.why != 0 ? try Store::get(try m.why, words, at, len(words)) : try Bytes::put(words, at, "Message failed to send.");
+            try Rich::raw(words, 0, at, try Theme::ink(Theme::wrong));
+            try Rich::wrapped(most);
+            try rows(PART_FAILED, 0);
+        }
+        return l;
+    }
+
+    void system(Message@ m, bool local) {
+        try Rich::begin(try m.channel.guild);
+        Pen p = try Theme::ink(local ? Screen::PLAIN : Theme::text);
+        int n = try Json::text(parts, raw, try get(1, "content"), words, 0, len(words));
+        if (local) { try Rich::raw(words, 0, n, p); try Rich::wrapped(most); }
+        else {
+            try Rich::say(try m.kind == 6 ? "📌 Pinned a message to this channel." : n > 0 ? "🧵 Started a thread: " : "🧵 Started a thread.", p);
+            if (try m.kind == 18) { try Rich::raw(words, 0, n, p); }
+            try Rich::flow(most);
+        }
+        try rows(PART_SYSTEM, Screen::DIM);
+    }
+
+    void head(Message@ m) {
+        int author = try get(1, "author");
+        int name = try get(author, "global_name");
+        if (!(try Json::there(parts, name))) { name = try get(author, "username"); }
+        int n = name != 0 ? try Json::text(parts, raw, name, words, 0, 400) : alive(try m.author) ? try Model::user_name(try m.author, words, 0, 400) : try Bytes::put(words, 0, "Unknown");
+        if (try Json::yes(parts, try get(author, "bot")) || (alive(try m.author) && try m.author.bot)) { n = try Bytes::put(words, n, " [bot]"); }
+        try open(PART_HEAD, false);
+        Pen p = try Theme::ink(try Rich::color(try m.channel.guild, try m.author)); p.attr = Screen::BOLD;
+        try short(words, 0, n, most > 8 ? most - 7 : 1, p);
+        try words[0] = ' ';
+        n = try clock_in(words, 1, try written(m));
+        try text_in(words, 0, n, try Theme::ink(Theme::muted));
+        if (try m.state == MESSAGE_FAILED) { try say(" failed", try Theme::ink(Theme::wrong)); }
+        try close();
+    }
+
+    // Text in at most so many columns, ending in … if it does not fit.
+    pub void short(const byte[] text, int at, int end, int columns, Pen p) {
+        int stop = try Width::fit(text, at, end, columns);
+        if (stop < end) { stop = try Width::fit(text, at, end, columns - 1); }
+        try text_in(text, at, stop, p);
+        if (stop < end) { try say("…", p); }
+    }
+
+    // The row about the message this one answers. True if that is one of ours.
+    bool reply(Message@ m, long to) {
+        int v = try get(1, "referenced_message");
+        bool ours = false;
+        try Rich::begin(try m.channel.guild);
+        Rich::quiet = true;
+        Pen p = try Theme::ink(Theme::muted);
+        Message@ known = try Model::message(to);
+        if (try Json::there(parts, v)) { ours = try told(parts, raw, v, null, p); }
+        else if (alive(known)) {
+            int n = try Store::get(try known.raw, other, 0, len(other));
+            try Json::begin(reader, 0, n);
+            if (try Json::parse(reader, other, other_parts, len(other_parts))) { ours = try told(other_parts, other, 1, try known.author, p); }
+        } else { try Rich::say("Deleted message", p); }
+        Rich::quiet = false;
+        try open(PART_REPLY, false);
+        try say("↪ ", p);
+        try Rich::one_row(most - 2);
+        try strip(0);
+        try close();
+        try Rich::clear();
+        return ours;
+    }
+
+    // Who wrote it and what it says, in short.
+    bool told(const Json1[] list, const byte[] src, int v, User@ by, Pen p) {
+        int author = try Json::get(list, src, v, "author");
+        int name = try Json::get(list, src, author, "global_name");
+        if (!(try Json::there(list, name))) { name = try Json::get(list, src, author, "username"); }
+        int n = try Json::there(list, name) ? try Json::text(list, src, name, words, 0, 400) : alive(by) ? try Model::user_name(by, words, 0, 400) : 0;
+        try Rich::raw(words, 0, n, p);
+        try mentioned(list, src, v);
+        try Rich::say(" · ", p);
+        try Rich::text(words, 0, try summary(list, src, v, words), p);
+        return alive(Model::me) && (author != 0 ? try Json::id(list, src, try Json::get(list, src, author, "id")) : alive(by) ? try by.id : 0L) == try Model::me.id;
+    }
+
+    // What a message says in one line, with what is attached. Returns its length.
+    int summary(const Json1[] list, const byte[] src, int v, byte[] dst) {
+        int inside = try Json::get(list, src, try Json::first(list, try Json::get(list, src, v, "message_snapshots")), "message");
+        int at = inside != 0 ? try Bytes::put(dst, 0, "[Forwarded]") : 0; int start = at;
+        if (inside != 0) { v = inside; }
+        int text = try Json::get(list, src, v, "content");
+        if (try Json::there(list, text) && try list[text].n > 0) { at = try Json::text(list, src, text, dst, start > 0 ? try Bytes::put(dst, at, ": ") : 0, len(dst) - 4096); }
+        for (int a = try Json::first(list, try Json::get(list, src, v, "attachments")); a != 0; a = try Json::next(list, a)) {
+            at = try Bytes::put(dst, at, at > 0 ? " · 📎 " : "📎 ");
+            at = try Json::text(list, src, try Json::get(list, src, a, "filename"), dst, at, len(dst) - 2048);
+            long bytes = try Json::id(list, src, try Json::get(list, src, a, "size"));
+            if (bytes > 0) { at = try size(dst, try Bytes::put(dst, at, " • "), bytes); }
+        }
+        int stickers = try Json::get(list, src, v, "sticker_items");
+        for (int a = try Json::first(list, stickers); a != 0; a = try Json::next(list, a)) {
+            if (a != try Json::first(list, stickers)) { at = try Bytes::put(dst, at, ", "); }
+            else { at = try Bytes::put(dst, at > 0 ? try Bytes::put(dst, at, " · ") : 0, try Json::count(list, stickers) > 1 ? "[stickers] " : "[sticker] "); }
+            at = try Json::text(list, src, try Json::get(list, src, a, "name"), dst, at, len(dst) - 2048);
+        }
+        for (int e = try Json::first(list, try Json::get(list, src, v, "embeds")); e != 0; e = try Json::next(list, e)) {
+            if (at > len(dst) - 4096) { break; }
+            int from = try Bytes::put(dst, at, at > 0 ? " · ↳ " : "↳ ");
+            int end = try Embed::label(list, src, e, dst, from);
+            if (end > from) { at = end; }
+        }
+        return at > 0 ? at : try Bytes::put(dst, 0, "(empty message)");
+    }
+    pub int brief(Message@ m, byte[] dst) { return try parse(m) ? try summary(parts, raw, 1, dst) : 0; }
+
+    // Whether it is meant for us.
+    bool pings(Message@ m, bool answers_us) {
+        if (!alive(Model::me) || try m.author == Model::me) { return false; }
+        if (answers_us || try Json::yes(parts, try get(1, "mention_everyone"))) { return true; }
+        for (int v = try Json::first(parts, try get(1, "mentions")); v != 0; v = try Json::next(parts, v)) { if (try id(v, "id") == try Model::me.id) { return true; } }
+        for (int v = try Json::first(parts, try get(1, "mention_roles")); v != 0; v = try Json::next(parts, v)) {
+            Named n = try Ids::get(try Json::id(parts, raw, v));
+            if (alive(n.role) && try n.role.mine) { return true; }
+        }
+        return false;
+    }
+
+    // A call. Returns when it says something else.
+    int called(Message@ m, int call, int color) {
+        long from = try written(m);
+        long ended = try moment(try get(call, "ended_timestamp"));
+        int people = try get(call, "participants"); int n = 0; bool joined = false;
+        for (int v = try Json::first(parts, people); v != 0; v = try Json::next(parts, v)) { n++; if (alive(Model::me) && try Json::id(parts, raw, v) == try Model::me.id) { joined = true; } }
+        bool ours = try m.author == Model::me;
+        bool live = call != 0 && ended == 0;
+        int at = 0;
+        if (call == 0) { at = try Bytes::put(words, 0, "☎ Call"); }
+        else {
+            bool count_them = joined || ours;
+            if (live) {
+                bool alone = ours && n - (joined ? 1 : 0) == 0;
+                at = try Bytes::put(words, 0, !count_them ? "☎ Incoming call · " : alone ? "☎ Calling… · " : "☎ Call in progress · ");
+                if (alone) { count_them = false; }
+            } else { at = try Bytes::put(words, 0, count_them ? "✓ ☎ Call ended · " : "✕ ☎ Missed call · "); }
+            at = try span(at, (live ? utc_ms() : ended) - from);
+            if (count_them) { at = try Bytes::put(words, at, " · "); at = try Bytes::put_number(words, at, n); at = try Bytes::put(words, at, n == 1 ? " participant" : " participants"); }
+        }
+        try open(PART_BODY, false);
+        if (live) {
+            Mark s; s.kind = MARK_SPIN; s.line = len(lines) - 1 - first_line; s.h = 1; s.w = 1;
+            try Marks::add(s);
+            try blank(2);
+        }
+        try short(words, 0, at, most - (live ? 2 : 0), try Theme::ink(color));
+        try close();
+        return live ? time_ms() + 1000 - (int)((utc_ms() - from) % 1000) : 0;
+    }
+
+    // ---- text, embeds and files ----
+
+    int embeds[24]; bool placed[24]; int nembeds;
+
+    // Whether an address in words[at..end) is the one this embed was made of.
+    bool made_of(int embed, int at, int end) {
+        byte url[2048];
+        int n = try Json::text(parts, raw, try get(embed, "url"), url, 0, len(url));
+        int i = at;
+        while (i < end) {
+            int stop = (try words[i] == 'h' || try words[i] == 'H') && !(i > at && try Rich::word(try words[i - 1])) ? try Rich::link_end(words, i, end) : i;
+            if (stop == i) { i++; continue; }
+            int m = stop - i < n ? stop - i : n;
+            if (try Bytes::same(words, i, url, 0, m)) { return true; }
+            i = stop;
+        }
+        return false;
+    }
+
+    void body(Message@ m, int v, bool forwarded, int color) {
+        Pen p = try Theme::ink(color);
+        int n = try Json::text(parts, raw, try get(v, "content"), words, 0, len(words));
+        if (try m.kind == 21) { n = try Bytes::put(words, 0, "🧵 Started this thread."); }
+        nembeds = 0;
+        if ((try Json::number(parts, raw, try get(v, "flags")) & 4) == 0) {
+            for (int e = try Json::first(parts, try get(v, "embeds")); e != 0 && nembeds < 24; e = try Json::next(parts, e)) {
+                bool again = false;             // the same one twice is shown once
+                for (int i = 0; i < nembeds; i++) { if (try Embed::same(try embeds[i], e)) { again = true; } }
+                if (!again) { try embeds[nembeds] = e; try placed[nembeds] = false; nembeds++; }
+            }
+        }
+        try Embed::begin(p, embeds, nembeds);
+        int from = 0; int end = n;
+        while (from < end && try words[from] <= ' ') { from++; }
+        while (end > from && try words[end - 1] <= ' ') { end--; }
+        bool only_gif = end > from;             // nothing but the address of a GIF: the GIF is shown
+        for (int i = from; i < end && only_gif; i++) { if (try words[i] <= ' ') { only_gif = false; } }
+        if (only_gif) {
+            only_gif = false;
+            for (int i = 0; i < nembeds; i++) { if (try Embed::gif(try embeds[i]) && try made_of(try embeds[i], from, end)) { only_gif = true; } }
+        }
+        bool text = end > from && !only_gif;
+        if (forwarded) { try Rich::say("[Forwarded]", try Theme::ink(Theme::muted)); if (text) { try Rich::say(": ", p); } }
+        if (text) {
+            int at = 0; int begun = 0; bool code = false;
+            while (at <= n) {                   // line by line, as an embed goes under the line with its address
+                int stop = at;
+                while (stop < n && try words[stop] != '\n') { stop++; }
+                int i = at;
+                while (i < stop && try words[i] == ' ') { i++; }
+                if (i + 3 <= stop && try Bytes::same(words, i, "```", 0, 3)) { code = !code; }
+                bool some = false;
+                for (int k = 0; k < nembeds && !code; k++) { if (!(try placed[k]) && try Embed::leads(k) && try made_of(try embeds[k], begun, stop)) { some = true; } }
+                if (some || stop >= n) {
+                    // said first, as laying an embed out needs `words` for itself
+                    int hit[24]; int nhit = 0;
+                    for (int k = 0; k < nembeds && some; k++) { if (!(try placed[k]) && try Embed::leads(k) && try made_of(try embeds[k], begun, stop)) { try hit[nhit] = k; nhit++; } }
+                    try Rich::text(words, begun, stop, p);
+                    try Rich::flow(most);
+                    try rows(PART_BODY, 0);
+                    for (int k = 0; k < nhit; k++) { try placed[try hit[k]] = true; try Embed::draw(try hit[k], most, true); }
+                    if (nhit > 0) { n = try Json::text(parts, raw, try get(v, "content"), words, 0, len(words)); }
+                    begun = stop + 1;
+                }
+                at = stop + 1;
+            }
+        } else if (forwarded) { try Rich::flow(most); try rows(PART_BODY, 0); }
+        try files(v, p);
+        for (int k = 0; k < nembeds; k++) { if (!(try placed[k]) && try Embed::leads(k)) { try Embed::draw(k, most, false); } }
+    }
+
+    bool ends(const byte[] text, int n, const byte[] what) { return n >= len(what) && try Bytes::is(text, n - len(what), len(what), what); }
+
+    // Whether an attachment is a picture we show.
+    bool picture(int a) {
+        byte kind[64];
+        int n = try Json::text(parts, raw, try get(a, "content_type"), kind, 0, len(kind));
+        if (n >= 6 && try Bytes::is(kind, 0, 6, "image/")) { return true; }
+        byte name[512];
+        n = try Json::text(parts, raw, try get(a, "filename"), name, 0, len(name));
+        return try ends(name, n, ".png") || try ends(name, n, ".jpg") || try ends(name, n, ".jpeg") || try ends(name, n, ".gif") || try ends(name, n, ".webp") || try ends(name, n, ".avif") || try ends(name, n, ".bmp");
+    }
+    bool shown(long which) { for (int i = 0; i < len(turned); i++) { if (try turned[i] == which) { return hidden; } } return !hidden; }
+    // Shows a picture that is not shown, or the other way round.
+    pub void turn(long which) {
+        version++;
+        for (int i = 0; i < len(turned); i++) { if (try turned[i] == which) { try turned[i] = try turned[len(turned) - 1]; try resize(turned, len(turned) - 1); return; } }
+        try push(turned, which);
+    }
+
+    // The names of files, and of pictures that are not shown.
+    void files(int v, Pen p) {
+        for (int a = try Json::first(parts, try get(v, "attachments")); a != 0; a = try Json::next(parts, a)) {
+            bool image = try picture(a);
+            if (image && !details && try shown(try id(a, "id"))) { continue; }
+            Mark f; f.kind = MARK_FILE; f.id = try id(a, "id"); f.image = image;
+            f.url = try kept(a, "url"); f.name = try kept(a, "filename");
+            int tag = try Marks::add(f);
+            Pen muted = try Theme::ink(Theme::muted); Pen name = try Theme::ink(Theme::accent);
+            muted.tag = tag; name.tag = tag;
+            int n = try Json::text(parts, raw, try get(a, "filename"), words, 0, 2000);
+            try Rich::say("📎 ", muted); try Rich::raw(words, 0, n, name);
+            long bytes = try id(a, "size");
+            if (bytes > 0) { n = try size(words, try Bytes::put(words, 0, " • "), bytes); try Rich::raw(words, 0, n, try Theme::ink(Theme::muted)); }
+            try Rich::flow(most);
+            try rows(PART_BODY, 0);
+        }
+        int stickers = try get(v, "sticker_items"); int n = 0;
+        for (int s = try Json::first(parts, stickers); s != 0; s = try Json::next(parts, s)) {
+            int format = try Json::number(parts, raw, try get(s, "format_type"));
+            if ((format == 1 || format == 2 || format == 4) && !details && try shown(try id(s, "id"))) { continue; }
+            if (n == 0) { try Rich::say(try Json::count(parts, stickers) == 1 ? "[sticker]" : "[stickers]", try Theme::ink(Theme::muted)); }
+            try Rich::say(n == 0 ? " " : ", ", p);
+            int k = try Json::text(parts, raw, try get(s, "name"), words, 0, 2000);
+            try Rich::raw(words, 0, k, p);
+            n++;
+        }
+        if (n > 0) { try Rich::flow(most); try rows(PART_BODY, 0); }
+    }
+
+    // A text of the message, kept.
+    pub int kept(int v, const byte[] name) {
+        byte text[4096];
+        int n = try Json::text(parts, raw, try get(v, name), text, 0, len(text));
+        return try Store::put(text, 0, n);
+    }
+
+    // The pictures of a message, under its text.
+    void pictures(int v) {
+        for (int a = try Json::first(parts, try get(v, "attachments")); a != 0; a = try Json::next(parts, a)) {
+            if (!(try picture(a)) || !(try shown(try id(a, "id")))) { continue; }
+            Mark m; m.kind = MARK_PICTURE; m.id = try id(a, "id"); m.size = try id(a, "size"); m.image = true;
+            m.url = try kept(a, "url"); m.name = try kept(a, "filename");
+            m.wide = try Json::number(parts, raw, try get(a, "width")); m.tall = try Json::number(parts, raw, try get(a, "height"));
+            byte name[512];
+            int n = try Store::get(m.name, name, 0, len(name));
+            if (try ends(name, n, ".gif")) { m.moves = try kept(a, "url"); }
+            try boxed(m, 0, 72, 16);
+        }
+        for (int s = try Json::first(parts, try get(v, "sticker_items")); s != 0; s = try Json::next(parts, s)) {
+            int format = try Json::number(parts, raw, try get(s, "format_type"));
+            if ((format != 1 && format != 2 && format != 4) || !(try shown(try id(s, "id")))) { continue; }
+            Mark m; m.kind = MARK_PICTURE; m.id = try id(s, "id"); m.wide = 320; m.tall = 320;
+            byte url[128];
+            int n = try Bytes::put(url, 0, format == 4 ? "https://media.discordapp.net/stickers/" : "https://cdn.discordapp.com/stickers/");
+            n = try Bytes::put_number(url, n, m.id);
+            n = try Bytes::put(url, n, format == 4 ? ".gif" : ".png");
+            m.url = try Store::put(url, 0, n); m.name = try kept(s, "name");
+            if (format != 1) { m.moves = try Store::put(url, 0, n); }
+            try boxed(m, 0, 72, 16);
+        }
+    }
+
+    // Rows of its own for a picture, `indent` columns in.
+    pub void boxed(Mark m, int indent, int most_w, int most_h) {
+        int room = most - indent < most_w ? most - indent : most_w;
+        Rect r = try measure(m, room, most_h);
+        m.line = len(lines) - first_line; m.col = indent; m.h = r.h; m.w = r.w; m.most_h = most_h;
+        int tag = try Marks::add(m);
+        for (int y = 0; y < (r.h > 0 ? r.h : 1); y++) { try open(PART_PICTURE, false); try lines[len(lines) - 1].mark = tag; try close(); }
+    }
+
+    // The cells it takes: from the size Discord says it has, or what it turned out to be; none if that is not known.
+    pub Rect measure(Mark m, int most_w, int most_h) {
+        int w = m.wide; int h = m.tall;
+        if (w <= 0 || h <= 0) {
+            byte url[4096];
+            int n = try Store::get(m.url, url, 0, len(url));
+            Picture@ p = try Pictures::of(url, 0, n);
+            Rect none;
+            if (!alive(p) || try p.state != PICTURE_READY) { return none; }
+            w = try p.w; h = try p.h;
+        }
+        return try Pictures::box(w, h, most_w < 1 ? 1 : most_w, most_h);
+    }
+
+    void reactions() {
+        int all = try get(1, "reactions"); bool some = false;
+        Pen p = try Theme::ink(Theme::muted);
+        try Rich::clear();
+        for (int r = try Json::first(parts, all); r != 0; r = try Json::next(parts, r)) {
+            long n = try id(r, "count");
+            if (n <= 0) { continue; }
+            try Rich::say(some ? " " : "╰─ ", p);
+            some = true;
+            int e = try get(r, "emoji"); long which = try id(e, "id");
+            if (which != 0) { try Rich::glyph(try Pictures::emoji(which, try Json::yes(parts, try get(e, "animated"))), p); }
+            else { int k = try Json::text(parts, raw, try get(e, "name"), words, 0, 100); try Rich::raw(words, 0, k, p); }
+            int k = try Bytes::put_number(words, try Bytes::put(words, 0, " "), n);
+            try Rich::raw(words, 0, k, p);
+        }
+        if (!some) { return; }
+        try Rich::wrapped(most);
+        try rows(PART_REACTIONS, 0);
+    }
+}
+
+// Local time.
+module Zone {
+    long ahead; int known_at; bool known;       // ms local time is ahead of UTC
+
+    pub long days(int y, int m, int d) {        // since 1970
+        if (m <= 2) { y--; m += 12; }
+        long era = (long)y / 400; long yoe = (long)y - era * 400;
+        long doy = (long)((153 * (m - 3) + 2) / 5 + d - 1);
+        return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    }
+
+    pub long local(long utc) {
+        if (!known || time_ms() - known_at > 60000) {
+            int t[6];
+            try local_time(t);
+            long here = ((try days(t[0], t[1], t[2])) * 86400L + (long)(t[3] * 3600 + t[4] * 60 + t[5])) * 1000L;
+            long off = here - utc_ms();
+            ahead = (off + (off < 0 ? -450000 : 450000)) / 900000 * 900000;
+            known = true; known_at = time_ms();
+        }
+        return utc + ahead;
+    }
+}
