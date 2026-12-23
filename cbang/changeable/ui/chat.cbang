@@ -1,0 +1,36 @@
+// The messages of the open channel.
+module Chat {
+    byte raw[262144]; Json1 parts[20000]; JsonReader@ reader; byte words[65536];
+    int up;                             // rows scrolled up from the newest
+
+    pub void opened(Channel@ c) { up = 0; }
+
+    pub void draw(Rect r, bool active) {
+        Channel@ c = App::chat;
+        if (!alive(c)) { return; }
+        if (reader == null) { reader = try new JsonReader; }
+        int row = r.row + r.h - 1 + up;
+        for (Message@ m = try c.newest; m != null && row >= r.row; m = try m.older) {
+            int n = try Store::get(try m.raw, raw, 0, len(raw));
+            try Json::begin(reader, 0, n);
+            if (!(try Json::parse(reader, raw, parts, len(parts)))) { continue; }
+            n = try Json::text(parts, raw, try Json::get(parts, raw, 1, "content"), words, 0, len(words));
+            try Screen::ids[row >= 0 && row < Screen::ROWS ? row : 0] = row < r.row + r.h ? try m.id : 0;
+            byte name[256]; int k = alive(try m.author) ? try Model::user_name(try m.author, name, 0, 200) : 0;
+            Pen p = try Theme::ink(try Theme::person(alive(try m.author) ? try m.author.id : 0)); p.attr = Screen::BOLD;
+            int col = try Screen::text(row, r.col + 1, name, 0, k, p);
+            try Screen::text(row, col + 1, words, 0, n, try Theme::ink(Theme::text));
+            row--;
+        }
+        Screen::band.top = r.row; Screen::band.bottom = r.row + r.h; Screen::band.left = r.col; Screen::band.right = r.col + r.w;
+        if (row > r.row) { try Discord::older(c); }
+    }
+
+    pub void key(Input e) {
+        if (e.phase == KEY_UP) { return; }
+        if (e.text == 'k') { up++; }
+        if (e.text == 'j' && up > 0) { up--; }
+    }
+
+    pub void mouse(Input e, Hit h) { if (e.act == MOUSE_WHEEL) { up -= 3 * e.button; if (up < 0) { up = 0; } try App::redraw(); } }
+}

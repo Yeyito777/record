@@ -317,7 +317,7 @@ module Discord {
         } else if (k == CALL_EDIT) {
             if (good) { try Model::message_from(list, src, 1); } else { try refused("Not edited", status, list, src); }
         } else if (k == CALL_DELETE) {
-            if (good || status == 404) { if (alive(m)) { try Model::drop_message(m); } } else { try refused("Not deleted", status, list, src); }
+            if (good || status == 404) { try gone(try a.more); } else { try refused("Not deleted", status, list, src); }
         } else if (k == CALL_REACT) {
             if (!good) { try refused("No reaction", status, list, src); if (alive(c)) { try c.stale = true; } }
         } else if (k == CALL_READ) { if (!good) { try ack_bulk(try a.about, try a.more); } }
@@ -462,6 +462,7 @@ module Discord {
     }
 
     void gone(long id) {
+        try Model::forget(id);
         Message@ m = try Model::message(id);
         if (alive(m)) { try Model::drop_message(m); }
     }

@@ -1,0 +1,32 @@
+// Keys that mean the same wherever the keyboard is.
+module Shortcuts {
+    // Whether it was one of them.
+    pub bool key(Input e) {
+        if (e.kind != IN_KEY || e.phase == KEY_UP || e.mods != Keys::CTRL) { return false; }
+        switch (e.key) {
+            case 'c': quit(); return true;
+            case 'j': try cycle(1); return true;
+            case 'k': try cycle(-1); return true;
+            case 'm', 's':
+                App::side_open = !App::side_open;
+                App::focus = App::side_open ? FOCUS_SIDE : FOCUS_PROMPT;
+                return true;
+            case ';':
+                App::members_open = !App::members_open;
+                App::focus = App::members_open ? FOCUS_MEMBERS : FOCUS_PROMPT;
+                return true;
+            case 'n': App::focus = App::focus == FOCUS_HISTORY ? FOCUS_PROMPT : FOCUS_HISTORY; return true;
+        }
+        return false;
+    }
+
+    // Side, chat, members, and around.
+    void cycle(int by) {
+        int at = App::focus == FOCUS_SIDE ? 0 : App::focus == FOCUS_MEMBERS ? 2 : 1;
+        for (int i = 0; i < 3; i++) {
+            at = (at + by + 3) % 3;
+            if (at == 1 || (at == 0 && App::side_open) || (at == 2 && App::members_open)) { break; }
+        }
+        App::focus = at == 0 ? FOCUS_SIDE : at == 2 ? FOCUS_MEMBERS : FOCUS_PROMPT;
+    }
+}

@@ -1,0 +1,149 @@
+// What the user has set. It comes from two places: the config.json in the directory
+// dc is started with (`dc` gives it ~/.config/record), which is only ever read, and
+// data/settings.json, which holds what was changed here and wins.
+//
+//     bool yes = try Config::yes("sidebar.arrows", false);
+//     int n = try Config::text("theme", dst);                 // 0 if it is not set
+//     try Config::keep_text("theme", "whale");                // also keep_number, keep_json
+module Config {
+    byte src[262144]; int nsrc; Json1 list[8192];               // config.json
+    byte mine[262144]; int nmine; Json1 set[8192];              // settings.json: one object, whose names have the dots in them
+    byte next_mine[262144];
+    JsonReader@ reader;
+    byte dir[1024]; int ndir;                                   // where config.json is
+
+    void parse(const byte[] from, int n, Json1[] into) {
+        Json1 none;
+        try into[0] = none; try into[1] = none;
+        if (n == 0) { return; }
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        if (!(try Json::parse(reader, from, into, len(into)))) { fail TooBig; }
+    }
+
+    pub void begin() {
+        if (arg_count() > 0) { fill(dir, 0); ndir = try arg_read(0, dir); }
+        nsrc = 0; nmine = 0;
+        load() catch (e) { nsrc = 0; print("config.json:", e); }
+        int n = file_read("settings.json", mine) catch 0;
+        nmine = n;
+        parse(mine, nmine, set) catch (e) { nmine = 0; Json1 none; set[0] = none; set[1] = none; print("settings.json:", e); }
+    }
+
+    // The path of something beside config.json. Returns where it ends.
+    pub int beside(byte[] dst, const byte[] name) { int at = try Bytes::put(dst, 0, dir); try dst[at] = '/'; at = try Bytes::put(dst, at + 1, name); try dst[at] = 0; return at; }
+
+    void load() {
+        if (ndir == 0) { return; }
+        byte path[1100];
+        try beside(path, "config.json");
+        int size = (int)(try disk_size(path));
+        if (size > len(src)) { fail TooBig; }
+        int at = 0;
+        while (at < size) { int n = try disk_read(path, at, next_mine); if (n == 0) { break; } try Bytes::move(src, at, next_mine, 0, n); at += n; }
+        nsrc = at;
+        try parse(src, nsrc, list);
+    }
+
+    // The value called "a.b" in config.json.
+    int find(const byte[] name) {
+        if (nsrc == 0) { return 0; }
+        int v = 1; int at = 0; int n = try Bytes::length(name);
+        while (at < n && v != 0) {
+            int end = at;
+            while (end < n && try name[end] != '.') { end++; }
+            int each = try Json::first(list, v);
+            v = 0;
+            while (each != 0) {
+                Json1 j = try list[each];
+                if (j.key_n == end - at && try Bytes::same(src, j.key_at, name, at, j.key_n)) { v = each; break; }
+                each = j.next;
+            }
+            at = end + 1;
+        }
+        return v;
+    }
+
+    int own(const byte[] name) { return nmine == 0 ? 0 : try Json::get(set, mine, 1, name); }
+
+    pub bool there(const byte[] name) { return try own(name) != 0 || try find(name) != 0; }
+
+    pub bool yes(const byte[] name, bool otherwise) {
+        int v = try own(name);
+        if (v != 0) { return try Json::yes(set, v); }
+        v = try find(name);
+        return v != 0 ? try Json::yes(list, v) : otherwise;
+    }
+
+    pub int number(const byte[] name, int otherwise) {
+        int v = try own(name);
+        if (v != 0 && try set[v].kind == JSON_NUMBER) { return try Json::number(set, mine, v); }
+        v = try find(name);
+        return v != 0 && try list[v].kind == JSON_NUMBER ? try Json::number(list, src, v) : otherwise;
+    }
+
+    // Copies a text and returns its length; what follows it in dst is zero.
+    pub int text(const byte[] name, byte[] dst) {
+        fill(dst, 0);
+        int v = try own(name);
+        if (v != 0) { return try Json::text(set, mine, v, dst, 0, len(dst)); }
+        v = try find(name);
+        return v != 0 ? try Json::text(list, src, v, dst, 0, len(dst)) : 0;
+    }
+
+    pub bool is(const byte[] name, const byte[] value) {
+        byte word[256];
+        int n = try text(name, word);
+        return n == len(value) && try Bytes::same(word, 0, value, 0, n);
+    }
+
+    // A value as the JSON it is, for lists and objects. Returns its length, 0 if there is none.
+    pub int json(const byte[] name, byte[] dst) {
+        int v = try own(name);
+        if (v != 0) { int from = try start(set, v); int n = try Model::span(set, mine, v) - from; try Bytes::move(dst, 0, mine, from, n); return n; }
+        v = try find(name);
+        if (v == 0) { return 0; }
+        int from = try start(list, v); int n = try Model::span(list, src, v) - from;
+        try Bytes::move(dst, 0, src, from, n);
+        return n;
+    }
+    int start(const Json1[] in1, int v) { return try in1[v].kind == JSON_TEXT ? try in1[v].at - 1 : try in1[v].at; }
+
+    pub void keep_text(const byte[] name, const byte[] value, int n) {
+        byte quoted[4096];
+        int m = try Json::put(quoted, 0, value, 0, n);
+        try keep_json(name, quoted, m);
+    }
+    pub void keep_number(const byte[] name, long value) { byte digits[24]; int n = try Bytes::put_number(digits, 0, value); try keep_json(name, digits, n); }
+    pub void keep_yes(const byte[] name, bool on) { try keep_json(name, on ? "true" : "false", on ? 4 : 5); }
+
+    // Sets a value to this JSON, and saves.
+    pub void keep_json(const byte[] name, const byte[] value, int n) {
+        int at = 1;
+        next_mine[0] = '{';
+        int each = nmine == 0 ? 0 : try Json::first(set, 1);
+        while (each != 0) {
+            Json1 j = try set[each];
+            if (!(j.key_n == len(name) && try Bytes::same(mine, j.key_at, name, 0, j.key_n))) {
+                if (at > 1) { try next_mine[at] = ','; at++; }
+                int from = try start(set, each); int m = try Model::span(set, mine, each) - from;
+                at = try Json::put(next_mine, at, mine, j.key_at, j.key_n);
+                try next_mine[at] = ':';
+                try Bytes::move(next_mine, at + 1, mine, from, m);
+                at += 1 + m;
+            }
+            each = j.next;
+        }
+        if (at > 1) { try next_mine[at] = ','; at++; }
+        at = try Json::put(next_mine, at, name, 0, len(name));
+        try next_mine[at] = ':';
+        try Bytes::move(next_mine, at + 1, value, 0, n);
+        at += 1 + n;
+        try next_mine[at] = '}';
+        at++;
+        try file_write("settings.json", next_mine, at);
+        try Bytes::move(mine, 0, next_mine, 0, at);
+        nmine = at;
+        try parse(mine, nmine, set);
+    }
+}

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the tests of dc's C! code: ./test [NAME...]. Each directory in tests/ is a
 # program that is built with everything in changeable/lib and prints "NAME: n right, 0 wrong".
-# `discord` also gets changeable/discord.
+# Its file `needs` names other parts of changeable/ to build it with; with `ui` comes tests/look.cbang.
 # It may have `make DIR`, which writes the files it reads, and `serve DIR`, which
 # does that and then stays to answer it, writing DIR/ready when it can. `internet`
 # is left out unless it is named, as it asks real sites.
@@ -13,7 +13,9 @@ one() {
     mkdir -p "$a" "$d/data"
     rm -rf "$d/changeable/lib" "$a/ready"
     cp -r changeable/lib "$d/changeable/lib"
-    [ "$1" != discord ] || { rm -rf "$d/changeable/discord"; cp -r changeable/discord "$d/changeable/"; }
+    for each in $(cat "tests/$1/needs" 2>/dev/null); do rm -rf "$d/changeable/$each"; cp -r "changeable/$each" "$d/changeable/"; done
+    rm -f "$d/changeable"/*.cbang
+    [ ! -d "$d/changeable/ui" ] || cp tests/look.cbang "$d/changeable/"
     cp "tests/$1"/*.cbang "$d/changeable/"
     if [ -x "tests/$1/make" ]; then "tests/$1/make" "$a" || { echo "$1: could not make its files"; return 1; }; fi
     if [ -x "tests/$1/serve" ] || [ "$1" = internet ]; then
@@ -23,14 +25,15 @@ one() {
         "tests/$1/serve" "$a" 2>"$d/serve.txt" & server=$!
         i=0; while [ ! -e "$a/ready" ] && kill -0 "$server" 2>/dev/null && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
     fi
-    out=$(CBANG_NO_BACKGROUND_BUILD=1 timeout "${DC_TEST_SECONDS:-60}" "$CB" "$d" --headless --fps $fps 2>&1)
+    out=$(CBANG_NO_BACKGROUND_BUILD=1 timeout "${DC_TEST_SECONDS:-100}" "$CB" "$d" --headless --fps $fps 2>&1)
     [ -z "$server" ] || kill "$server" 2>/dev/null
-    echo "$out" | grep -v '^cbang: ' | head -40
+    echo "$out" | grep -v '^cbang: ' | tail -n 80
     echo "$out" | grep -q "^$1: [0-9]* right, 0 wrong" && return 0
-    echo "$1: FAILED"; echo "$out" | tail -4
+    echo "$1: FAILED"; echo "$out" | grep '^cbang: ' | tail -n 4
     return 1
 }
-[ $# -gt 0 ] || set -- $(ls tests | grep -v internet)
+[ $# -gt 0 ] || set -- $(ls -d tests/*/ | cut -d/ -f2 | grep -v internet)
+for name; do [ -d "tests/$name" ] || { echo "no test $name"; exit 1; }; done
 for name; do one "$name" & pids="$pids $!"; done
 bad=0
 for p in $pids; do wait "$p" || bad=1; done

@@ -424,6 +424,13 @@ module Model {
 
     // ---- messages ----
 
+    long deleted[256]; int ndeleted;                    // the last ones that were
+
+    // News comes on one connection and answers on others, so one can tell of a message
+    // that the other has just said is deleted. It must not come back then.
+    pub void forget(long id) { try deleted[ndeleted & 255] = id; ndeleted++; }
+    bool forgotten(long id) { for (int i = 0; i < 256; i++) { if (try deleted[i] == id) { return true; } } return false; }
+
     // Adds a message where it belongs by its id, or updates the one we have.
     pub Message@ message_from(const Json1[] list, const byte[] src, int v) {
         long id = try Json::id(list, src, try Json::get(list, src, v, "id"));
@@ -433,6 +440,7 @@ module Model {
         n.id = id;
         Message@ m = n.message;
         if (!alive(m)) {
+            if (try forgotten(id)) { return null; }
             m = try new Message;
             try m.id = id;
             try m.channel = c;

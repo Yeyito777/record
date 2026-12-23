@@ -1,0 +1,126 @@
+// For tests of the whole program without a terminal, against the fake Discord of
+// tests/discord/serve: it types and clicks, and looks at what is drawn.
+//
+//     void init() { try Look::begin("chat", 120, 40); }
+//     void tick() { try App::step(); if (try Look::ready()) { try My::step(); } }
+//
+// A test goes in stages, since answers take time:
+//
+//     if (Look::stage == 0) { try Look::press("j", 0); try Look::next(); }
+//     else if (Look::stage == 1 && try Look::shows("hello")) { try Look::check(...); try Look::done(); }
+//
+// A stage that takes longer than 8 s is wrong, and the test ends with a picture of the screen in text.
+module Look {
+    pub int good; pub int bad; pub int stage; int since; bool over; bool entered;
+    byte name[64]; byte line[8192]; byte truth[4096]; int ntruth; Json1 parts[64];
+
+    pub void begin(const byte[] who, int cols, int rows) {
+        copy(name, who);
+        Screen::cols = cols; Screen::rows = rows;
+        ntruth = try asset_read("truth.txt", truth);
+        copy(Wire::via, "127.0.0.1");
+        Wire::port = (int)(try known("port"));
+        try asset_read("token.txt", Wire::token);
+        try App::begin();
+        try Live::start();
+        since = time_ms();
+    }
+
+    // What the fake Discord says is so: see the end of serve.ts.
+    pub long known(const byte[] what) {
+        int at = 0; int n = len(what);
+        while (at + n < ntruth) {
+            if (try truth[at + n] == ' ' && try Bytes::same(truth, at, what, 0, n)) {
+                long v = 0;
+                at += n + 1;
+                while (at < ntruth && try truth[at] != '\n') { v = v * 10 + try truth[at] - '0'; at++; }
+                return v;
+            }
+            while (at < ntruth && try truth[at] != '\n') { at++; }
+            at++;
+        }
+        print("no", what, "in truth.txt");
+        fail NotFound;
+    }
+
+    pub bool ready() {
+        if (over) { return false; }
+        if (time_ms() - since > 8000) { bad++; print("WRONG: nothing came of stage", stage, "connection", (int)Live::state, Live::why); try picture(); try done(); return false; }
+        return Live::state == LIVE_ON && !Ready::busy;
+    }
+
+    pub void next() { stage++; since = time_ms(); entered = false; }
+    // True the first time it is asked in a stage.
+    pub bool first() { if (entered) { return false; } entered = true; return true; }
+    pub void done() { over = true; print(name, good, "right,", bad, "wrong"); quit(); }
+
+    pub void check(bool right, const byte[] what) { if (right) { good++; } else { bad++; print("WRONG", what, "in stage", stage); } }
+    pub void same(long got, long want, const byte[] what) { if (got != want) { print("  got", got, "not", want); } try check(got == want, what); }
+
+    // ---- doing ----
+
+    // A key by itself or with others held: press("j", 0), press("n", Keys::CTRL).
+    pub void press(const byte[] what, int mods) {
+        for (int i = 0; i < len(what) && try what[i] != 0; ) {
+            int g = try Width::read(what, i, len(what));
+            byte code[32];
+            int c = g & 0xffffff; bool big = c >= 'A' && c <= 'Z';
+            int at = try Bytes::put(code, 0, "\e[");
+            at = try Bytes::put_number(code, at, big ? c + 32 : c);
+            at = try Bytes::put(code, at, ";");
+            at = try Bytes::put_number(code, at, 1 + (mods | (big ? Keys::SHIFT : 0)));
+            if ((mods & ~Keys::SHIFT) == 0) { at = try Bytes::put(code, at, ";"); at = try Bytes::put_number(code, at, c); }
+            at = try Bytes::put(code, at, "u");
+            try Keys::feed(code, at);
+            i += g >> 24;
+        }
+    }
+    // A key that types nothing: tap(Keys::ENTER, 0).
+    pub void tap(int key, int mods) {
+        byte code[32];
+        int at = try Bytes::put(code, 0, "\e[");
+        at = try Bytes::put_number(code, at, key);
+        at = try Bytes::put(code, at, ";");
+        at = try Bytes::put_number(code, at, 1 + mods);
+        at = try Bytes::put(code, at, "u");
+        try Keys::feed(code, at);
+    }
+    // The mouse: button 0 left, 2 right, 64 wheel up, 65 wheel down, 35 only moving; or let go.
+    pub void mouse(int row, int col, int button, bool up) {
+        byte code[32];
+        int at = try Bytes::put(code, 0, "\e[<");
+        at = try Bytes::put_number(code, at, button);
+        at = try Bytes::put(code, at, ";");
+        at = try Bytes::put_number(code, at, col + 1);
+        at = try Bytes::put(code, at, ";");
+        at = try Bytes::put_number(code, at, row + 1);
+        at = try Bytes::put(code, at, up ? "m" : "M");
+        try Keys::feed(code, at);
+    }
+    pub void click(int row, int col) { try mouse(row, col, 0, false); try mouse(row, col, 0, true); }
+
+    // Has the fake Discord do something: see `tricks` in serve.ts.
+    pub void trick(const byte[] what) {
+        byte where[64];
+        int at = try Bytes::put(where, 0, "/api/v9/test/");
+        try Bytes::put(where, at, what);
+        try Api::ask(CALL_OTHER, "POST", where, "", 0);
+    }
+
+    // ---- looking ----
+
+    // Where this text stands, as row * 1000 + column, or -1. It must be in one row.
+    pub int find(const byte[] what) {
+        for (int y = 0; y < Screen::rows; y++) {
+            int n = try Screen::row_text(y, 0, Screen::cols, line);
+            for (int i = 0; i + len(what) <= n; i++) { if (try Bytes::same(line, i, what, 0, len(what))) { return y * 1000 + try Width::of(line, 0, i); } }
+        }
+        return -1;
+    }
+    pub bool shows(const byte[] what) { return try find(what) >= 0; }
+
+    // The whole screen as text, in the log.
+    pub void picture() {
+        for (int y = 0; y < Screen::rows; y++) { fill(line, 0); int n = try Screen::row_text(y, 0, Screen::cols, line); try line[n] = 0; print("|", line); }
+    }
+}

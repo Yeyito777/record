@@ -39,6 +39,8 @@ module Live {
         attempt = 0;
     }
 
+    pub bool is_presence(const byte[] word) { return try Bytes::is(presence, 0, try Bytes::length(presence), word); }
+
     pub void stop() { try cut(1000); state = LIVE_OFF; }
 
     // ---- writing ----

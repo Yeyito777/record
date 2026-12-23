@@ -1,0 +1,255 @@
+// The program itself: what is open, who has the keyboard, where everything goes on
+// the screen, and when it is drawn. The parts are modules of their own:
+//
+//     Side, Chat, Prompt, Members     the four panes: draw(rect, focused), key(input), mouse(input, hit)
+//     Overlays    whatever covers them for a while; the first that is open gets all keys and clicks
+//     Blocks      what the status line at the bottom says
+//     Works       what goes on whether or not anything is drawn
+//
+// A frame is drawn when something called App::redraw(), Model::changed went up, or the
+// time asked for with App::again(ms) came. Then everything is drawn anew.
+
+enum Focus { FOCUS_PROMPT, FOCUS_HISTORY, FOCUS_SIDE, FOCUS_MEMBERS }
+enum Tone { TONE_MUTED, TONE_GOOD, TONE_WARNING, TONE_BAD }
+
+struct Rect { int row; int col; int h; int w; }
+
+// What is under the mouse: whoever drew it says what it is with Hits::tag, as the tag of a pen.
+enum HitKind { HIT_NONE, HIT_SIDE, HIT_CHAT, HIT_PROMPT, HIT_MEMBERS, HIT_OVERLAY, HIT_STATUS }
+struct Hit { HitKind kind; int what; long id; int n; bool hand; }      // what, id and n mean what the one who drew it wants; hand: shows as something to click
+
+module Hits {
+    Hit list[*];
+    pub void begin() { Hit none; try resize(list, 0); try push(list, none); }
+    pub int tag(Hit h) { try push(list, h); return len(list) - 1; }
+    pub Hit at(int row, int col) { Hit none; int t = try Screen::tag_at(row, col); return t < 0 || t >= len(list) ? none : try list[t]; }
+}
+
+registry Overlays { bool open(); void draw(Rect screen, Rect chat, int prompt_row); void key(Input e); void mouse(Input e, Hit h); }
+registry Blocks { int width(); void draw(int row, int col, int w); int weight(); }     // width 0: not there. The least weighty are left out first
+registry Works { void begin(); void step(); int due(); }                                // due: ms until step has something to do, or -1
+
+module App {
+    pub const int SIDE = 28; pub const int MEMBERS = 28; const int LEAST = 20;           // columns
+    pub Channel@ chat;                          // the one that is open, or null
+    pub Focus focus; pub bool side_open = true; pub bool members_open;
+    pub Rect chat_rect; pub Rect prompt_rect; pub Rect side_rect; pub Rect members_rect;
+    pub byte notice[512]; pub Tone notice_tone; int notice_until; int heard;
+    pub bool window_focused = true;
+    bool dirty = true; int drawn; int draw_at; bool drawing_later; Error last_error;
+    pub int hand;                               // what the mouse looks like: 0 pointer, 1 hand, 2 text
+    pub int frames; pub int cell_w; pub int cell_h;     // a cell in pixels, 0 if not known
+
+    // ---- asked by the parts ----
+
+    pub void redraw() { dirty = true; }
+    pub void again(int ms) { int at = time_ms() + ms; if (!drawing_later || at - draw_at < 0) { draw_at = at; drawing_later = true; } }
+
+    // Something the user should be told, at the bottom, for a while.
+    pub void tell(const byte[] what, Tone tone) { fill(notice, 0); copy(notice, what); notice_tone = tone; notice_until = time_ms() + 5000; dirty = true; }
+
+    // Where a spinner is in its turn, for something under way. It keeps turning.
+    pub void spinner(int row, int col, Pen p) { int turn[] = { 0x280b, 0x2819, 0x2839, 0x2838, 0x283c, 0x2834, 0x2826, 0x2827, 0x2807, 0x280f }; try Screen::cell(row, col, try turn[time_ms() / 80 % 10], 1, p); try again(80); }
+
+    // Opens a channel.
+    pub void go(Channel@ c) {
+        if (!alive(c)) { return; }
+        chat = c;
+        try Live::watch(c);
+        try Discord::load(c);
+        try Chat::opened(c);
+        dirty = true;
+    }
+
+    // ---- running ----
+
+    pub void begin() {
+        if (!term_ok() && Screen::cols == 0) { print("dc needs a terminal: start it with ./dc"); quit(); return; }     // a test sets the size itself
+        try Config::begin();
+        byte which[16];
+        try Config::text("theme", which);
+        try Theme::use(which);
+        byte leave[] = { 27, '[', '<', 'u', 27, '[', '?', '1', '0', '0', '3', 'l', 27, '[', '?', '1', '0', '0', '6', 'l', 27, '[', '?', '1', '0', '0', '4', 'l',
+                         27, '[', '?', '2', '0', '0', '4', 'l', 27, '[', '?', '2', '0', '2', '6', 'l', 27, ']', '1', '1', '2', 27, '\\', 27, '[', '?', '1', '0', '4', '9', 'l',
+                         27, '[', '0', ' ', 'q', 27, '[', '?', '2', '5', 'h' };
+        if (term_ok()) { try term_at_end(leave, len(leave)); }
+        // the other screen, keys the Kitty way (27: all of them, letting go too, with their text), the mouse, focus, pastes; and what is a cell's size?
+        try send("\e[?1049h\e[>27u\e[?1003h\e[?1006h\e[?1004h\e[?2004h\e[16t\e]12;#");
+        byte hex[8]; int c = Theme::cursor;
+        for (int i = 5; i >= 0; i--) { int d = c & 15; try hex[i] = (byte)(d < 10 ? '0' + d : 'a' + d - 10); c = c >> 4; }
+        try send(hex);
+        try send("\e\\");
+        for (int i = 0; i < Works::count; i++) { try Works::begin(i); }
+        if (try Config::number("test.port", 0) > 0) { try Config::text("test.host", Wire::via); Wire::port = try Config::number("test.port", 0); }      // ./demo
+        if (try Config::there("token")) { try Config::text("token", Wire::token); }
+        if (Wire::token[0] != 0) { try Live::start(); }
+    }
+
+    // Codes for the terminal that belong to no frame.
+    pub void send(const byte[] codes) { if (term_ok()) { try term_write(codes, try Bytes::length(codes)); } }
+
+    // One part failing must not stop the others. What it was is in binary/terminal.log.
+    void failed(const byte[] where, Error e) {
+        if (e == last_error) { return; }
+        last_error = e;
+        print(where, "failed:", e);
+        byte words[128];
+        int at = try Bytes::put(words, 0, "Something went wrong in ");
+        try Bytes::put(words, at, where);
+        try tell(words, TONE_BAD);
+    }
+
+    pub void step() {
+        Discord::step() catch (e) { try failed("the connection", e); }
+        if (Discord::notices != heard) { heard = Discord::notices; try tell(Discord::notice, TONE_BAD); }
+        for (int i = 0; i < Works::count; i++) { Works::step(i) catch (e) { try failed("a background job", e); } }
+        try Keys::poll();
+        Input e = try Keys::next();
+        while (e.kind != IN_NONE) {
+            input(e) catch (wrong) { try failed("a key", wrong); }
+            e = try Keys::next();
+        }
+        int now = time_ms();
+        if (notice[0] != 0 && now - notice_until >= 0) { fill(notice, 0); dirty = true; }
+        if (drawing_later && now - draw_at >= 0) { drawing_later = false; dirty = true; }
+        if (term_ok() && (term_cols() != Screen::cols || term_rows() != Screen::rows)) { dirty = true; }
+        if ((dirty || Model::changed != drawn) && term_queued() < 262144) {
+            dirty = false; drawn = Model::changed;
+            draw() catch (wrong) { try failed("drawing", wrong); }
+            frames++;
+        }
+        if (Ready::busy || dirty) { return; }
+        int wait = 250;                                 // Discord has clocks of its own to look at
+        if (drawing_later && draw_at - now < wait) { wait = draw_at - now; }
+        int due = try Keys::due();
+        if (due >= 0 && due < wait) { wait = due; }
+        for (int i = 0; i < Works::count; i++) { due = try Works::due(i); if (due >= 0 && due < wait) { wait = due; } }
+        tick_wait(wait < 0 ? 0 : wait);
+    }
+
+    // ---- input ----
+
+    void input(Input e) {
+        if (e.kind == IN_FOCUS) { window_focused = e.key == 1; dirty = true; return; }
+        if (e.kind == IN_CELL) { cell_h = e.key; cell_w = e.text; dirty = true; return; }
+        for (int i = 0; i < Overlays::count; i++) {
+            if (!(try Overlays::open(i))) { continue; }
+            if (e.kind == IN_MOUSE) { try Overlays::mouse(i, e, try Hits::at(e.row, e.col)); return; }
+            if (e.kind == IN_KEY || e.kind == IN_PASTE) { if (e.phase != KEY_UP) { dirty = true; } try Overlays::key(i, e); return; }
+        }
+        if (e.kind == IN_MOUSE) { try mouse(e); return; }
+        if (e.kind != IN_KEY && e.kind != IN_PASTE) { return; }
+        if (e.phase != KEY_UP) { dirty = true; }
+        if (try Shortcuts::key(e)) { return; }
+        switch (focus) {
+            case FOCUS_PROMPT: try Prompt::key(e);
+            case FOCUS_HISTORY: try Chat::key(e);
+            case FOCUS_SIDE: try Side::key(e);
+            case FOCUS_MEMBERS: try Members::key(e);
+        }
+    }
+
+    void mouse(Input e) {
+        Hit h = try Hits::at(e.row, e.col);
+        int shape = h.hand ? 1 : h.kind == HIT_CHAT || h.kind == HIT_PROMPT ? 2 : 0;
+        if (shape != hand) { hand = shape; try send(shape == 1 ? "\e]777;mouseshape;hand\e\\" : shape == 2 ? "\e]777;mouseshape;text\e\\" : "\e]777;mouseshape;pointer\e\\"); }
+        if (h.kind == HIT_SIDE) { try Side::mouse(e, h); }
+        else if (h.kind == HIT_MEMBERS) { try Members::mouse(e, h); }
+        else if (h.kind == HIT_PROMPT) { try Prompt::mouse(e, h); }
+        else { try Chat::mouse(e, h); }
+    }
+
+    // ---- drawing ----
+
+    Rect rect(int row, int col, int h, int w) { Rect r; r.row = row; r.col = col; r.h = h < 0 ? 0 : h; r.w = w < 0 ? 0 : w; return r; }
+
+    void line(int row, int col, int w, int color) { try Screen::repeat(row, col, 0x2500, w, try Theme::ink(color)); }
+
+    void draw() {
+        try Screen::begin(Theme::page);
+        try Hits::begin();
+        int cols = Screen::cols; int rows = Screen::rows;
+        bool members = members_open && cols - (side_open ? SIDE : 0) - MEMBERS >= LEAST;
+        bool side = side_open && cols - SIDE - (members ? MEMBERS : 0) >= LEAST;
+        if ((focus == FOCUS_SIDE && !side) || (focus == FOCUS_MEMBERS && !members)) { focus = FOCUS_PROMPT; }
+        int left = side ? SIDE : 0; int w = cols - left - (members ? MEMBERS : 0);
+        side_rect = try rect(0, 0, side ? rows : 0, side ? SIDE : 0);
+        members_rect = try rect(0, cols - MEMBERS, members ? rows : 0, members ? MEMBERS : 0);
+        if (side) { try pane(side_rect); Side::draw(side_rect, focus == FOCUS_SIDE) catch (e) { try failed("the sidebar", e); } }
+        if (members) { try pane(members_rect); Members::draw(members_rect, focus == FOCUS_MEMBERS) catch (e) { try failed("the member list", e); } }
+        try Screen::unclip();
+        try top(left, w);
+        try line(1, left, w, focus == FOCUS_HISTORY ? Theme::focused : Theme::unfocused);
+        int status = try status_line(rows - 1, left, w) ? 2 : 0;
+        int tall = try Prompt::height(w, rows - 3 - status);
+        prompt_rect = try rect(rows - status - tall, left, tall, w);
+        int edge = focus == FOCUS_PROMPT ? Theme::accent : Theme::unfocused;
+        try line(prompt_rect.row - 1, left, w, edge);
+        if (status > 0) { try line(rows - 2, left, w, edge); }
+        try pane(prompt_rect);
+        try Screen::clip(prompt_rect.row - 1, left, prompt_rect.row + tall, left + w);          // the line above it is the prompt's too, to say what it answers
+        Prompt::draw(prompt_rect, focus == FOCUS_PROMPT) catch (e) { try failed("the prompt", e); }
+        chat_rect = try rect(2, left, prompt_rect.row - 3, w);
+        try pane(chat_rect);
+        Chat::draw(chat_rect, focus == FOCUS_HISTORY) catch (e) { try failed("the messages", e); }
+        try Screen::unclip();
+        Rect all = try rect(0, 0, rows, cols);
+        for (int i = Overlays::count - 1; i >= 0; i--) {
+            if (try Overlays::open(i)) { Overlays::draw(i, all, chat_rect, prompt_rect.row) catch (e) { try failed("a window", e); } }
+        }
+        try Screen::unclip();
+        try Screen::show();
+    }
+
+    void pane(Rect r) { try Screen::clip(r.row, r.col, r.row + r.h, r.col + r.w); }
+
+    void top(int col, int w) {
+        byte words[1024];
+        int at = try Bytes::put(words, 0, " Record ");
+        at = try Bytes::put(words, at, focus == FOCUS_SIDE ? "[servers]" : focus == FOCUS_MEMBERS ? "[members]" : focus == FOCUS_HISTORY ? "[history]" : "[prompt]");
+        at = try Bytes::put(words, at, " — ");
+        if (alive(chat)) {
+            Guild@ g = try chat.guild;
+            if (alive(g)) { at = try Store::get(try g.name, words, at, 700); } else { at = try Bytes::put(words, at, "Direct Messages"); }
+            at = try Bytes::put(words, at, " / ");
+            Channel@ up = try chat.sort == SORT_THREAD ? try Model::channel(try chat.parent) : null;
+            if (alive(up)) { at = try title(up, words, at, 800); at = try Bytes::put(words, at, " / "); }
+            at = try title(chat, words, at, 1000);
+        } else { at = try Bytes::put(words, at, Live::state == LIVE_ON ? "Connected" : "Discord terminal client"); }
+        Pen p = try Theme::on(Theme::text, Theme::top); p.attr = Screen::BOLD;
+        try Screen::block(0, col, 1, w, p);
+        try Screen::short_text(0, col, words, 0, at, w, p);
+    }
+
+    // A channel's name as it is shown: with # before it in a server.
+    pub int title(Channel@ c, byte[] dst, int at, int limit) {
+        if (alive(try c.guild) && try c.sort != SORT_VOICE && try c.sort != SORT_CATEGORY) { try dst[at] = '#'; at++; }
+        return try Model::channel_name(c, dst, at, limit);
+    }
+
+    // The blocks that fit, in their order, with a bar between them. False if there are none.
+    bool status_line(int row, int col, int w) {
+        int used = 0; int shown = 0; bool some = false;
+        int left_out[16];
+        for (int i = 0; i < Blocks::count && i < 16; i++) { try left_out[i] = 1; }
+        while (true) {                                  // the weightiest first
+            int best = -1;
+            for (int i = 0; i < Blocks::count && i < 16; i++) {
+                if (try left_out[i] == 1 && try Blocks::width(i) > 0 && (best < 0 || try Blocks::weight(i) > try Blocks::weight(best))) { best = i; }
+            }
+            if (best < 0) { break; }
+            int need = try Blocks::width(best) + (shown > 0 ? 3 : 0);
+            if (shown == 0 || used + need <= w) { try left_out[best] = 0; used += need; shown++; } else { try left_out[best] = 2; }
+        }
+        int at = col;
+        for (int i = 0; i < Blocks::count && i < 16; i++) {
+            if (try left_out[i] != 0 || try Blocks::width(i) == 0) { continue; }
+            if (some) { at = try Screen::say(row, at, " │ ", try Theme::ink(Theme::accent)); }
+            int wide = try Blocks::width(i);
+            if (wide > col + w - at) { wide = col + w - at; }
+            try Blocks::draw(i, row, at, wide);
+            at += wide; some = true;
+        }
+        return some;
+    }
+}

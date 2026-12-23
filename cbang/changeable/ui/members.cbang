@@ -1,0 +1,6 @@
+// The member list of the server that is open.
+module Members {
+    pub void draw(Rect r, bool active) { try Screen::block(r.row, r.col, r.h, r.w, try Theme::on(Theme::text, Theme::side)); }
+    pub void key(Input e) { }
+    pub void mouse(Input e, Hit h) { }
+}

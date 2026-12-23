@@ -1,0 +1,44 @@
+// The blocks of the status line that are always there: who we are, whether we are online, and what there is to tell.
+module AccountBlock : Blocks(10) {
+    byte words[128]; int n;
+    int width() {
+        n = 0;
+        if (alive(Model::me)) { n = try Model::user_name(Model::me, words, 0, 100); } else { n = try Bytes::put(words, 0, "N/A"); }
+        n = try Width::fit(words, 0, n, 40);
+        return 16 + try Width::of(words, 0, n);
+    }
+    int weight() { return 1; }
+    void draw(int row, int col, int w) {
+        col = try Screen::say(row, col, "  Logged In As: ", try Theme::ink(Theme::muted));
+        try Screen::text(row, col, words, 0, n, try Theme::ink(alive(Model::me) ? Theme::accent : Theme::wrong));
+    }
+}
+
+module PresenceBlock : Blocks(20) {
+    int width() { return 10 + try draw_at(-1, 0); }
+    int weight() { return 1; }
+    void draw(int row, int col, int w) { try Screen::say(row, col, "  Status: ", try Theme::ink(Theme::muted)); try draw_at(row, col + 10); }
+
+    // Returns how wide it is; draws it unless row is -1.
+    int draw_at(int row, int col) {
+        if (Live::state != LIVE_ON) {
+            bool busy = Live::state != LIVE_OFF && Live::state != LIVE_REFUSED;
+            return try one(row, col, busy ? "Connecting" : "N/A", busy ? Theme::warning : Theme::wrong);
+        }
+        if (try Live::is_presence("dnd")) { return try one(row, col, "Do Not Disturb", Theme::wrong); }
+        if (try Live::is_presence("idle")) { return try one(row, col, "Idle", Theme::warning); }
+        if (try Live::is_presence("invisible")) { return try one(row, col, "Invisible", Theme::muted); }
+        return try one(row, col, "Online", Theme::success);
+    }
+    int one(int row, int col, const byte[] word, int color) { if (row >= 0) { try Screen::say(row, col, word, try Theme::ink(color)); } return len(word); }
+}
+
+module NoticeBlock : Blocks(60) {
+    int width() { return App::notice[0] == 0 ? 0 : 2 + try Width::of(App::notice, 0, try Bytes::length(App::notice)); }
+    int weight() { return 10; }
+    void draw(int row, int col, int w) {
+        Tone t = App::notice_tone;
+        int n = try Bytes::length(App::notice);
+        try Screen::short_text(row, col + 2, App::notice, 0, n, w - 2, try Theme::ink(t == TONE_BAD ? Theme::wrong : t == TONE_GOOD ? Theme::success : t == TONE_WARNING ? Theme::warning : Theme::muted));
+    }
+}

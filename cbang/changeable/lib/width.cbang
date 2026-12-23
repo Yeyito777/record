@@ -1,0 +1,103 @@
+// How many columns text takes in the terminal. Text is UTF-8 and is gone through
+// one glyph at a time: a character with everything that is drawn on top of it.
+//
+//     Width::begin();                                        // once a tick, cheap
+//     Glyph g = try Width::next(text, at, end);              // g.n bytes, g.w columns
+//     int w = try Width::of(text, at, end);
+//     int stop = try Width::fit(text, at, end, columns);     // where to cut it
+struct Glyph {
+    int n;                  // bytes
+    int w;                  // columns: 0, 1 or 2
+    int ch;                 // the character, or -1 if the glyph is made of several
+}
+
+module Width {
+    const int MARK = 1; const int WIDE = 2;
+    int version;
+
+    pub void begin() { if (version != WidthTable::VERSION) { try WidthTable::fill_in(); version = WidthTable::VERSION; } }
+
+    // The character at `at`, and how many bytes it takes in the high byte: n << 24 | character.
+    // Bytes that are not UTF-8 are one U+FFFD each.
+    pub int read(const byte[] text, int at, int end) {
+        int c = try text[at];
+        if (c < 128) { return 1 << 24 | c; }
+        int n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : 2;
+        if (c < 0xc2 || c > 0xf4 || at + n > end) { return 1 << 24 | 0xfffd; }
+        c = c & (0xff >> (n + 1));
+        for (int i = 1; i < n; i++) {
+            int more = try text[at + i];
+            if ((more & 0xc0) != 0x80) { return 1 << 24 | 0xfffd; }
+            c = c << 6 | (more & 0x3f);
+        }
+        if ((n == 3 && (c < 0x800 || (c >= 0xd800 && c < 0xe000))) || (n == 4 && (c < 0x10000 || c > 0x10ffff))) { return 1 << 24 | 0xfffd; }
+        return n << 24 | c;
+    }
+
+    // Writes a character as UTF-8 and returns where it ends.
+    pub int put(byte[] dst, int at, int c) {
+        if (c < 0x80) { try dst[at] = (byte)c; return at + 1; }
+        if (c < 0x800) { try dst[at] = (byte)(0xc0 | c >> 6); try dst[at + 1] = (byte)(0x80 | (c & 0x3f)); return at + 2; }
+        if (c < 0x10000) {
+            try dst[at] = (byte)(0xe0 | c >> 12); try dst[at + 1] = (byte)(0x80 | (c >> 6 & 0x3f)); try dst[at + 2] = (byte)(0x80 | (c & 0x3f));
+            return at + 3;
+        }
+        try dst[at] = (byte)(0xf0 | c >> 18); try dst[at + 1] = (byte)(0x80 | (c >> 12 & 0x3f));
+        try dst[at + 2] = (byte)(0x80 | (c >> 6 & 0x3f)); try dst[at + 3] = (byte)(0x80 | (c & 0x3f));
+        return at + 4;
+    }
+
+    pub bool mark(int c) { return c >= 0x300 && (c < 0x40000 ? try WidthTable::kinds[c] == MARK : (c >= 0xe0100 && c <= 0xe01ef)); }
+    bool tag(int c) { return c >= 0xe0020 && c <= 0xe007f; }
+    bool flag(int c) { return c >= 0x1f1e6 && c <= 0x1f1ff; }
+
+    pub Glyph next(const byte[] text, int at, int end) {
+        Glyph g;
+        int c = try text[at];
+        if (c < 128 && (at + 1 >= end || try text[at + 1] < 128)) {     // nearly everything
+            g.n = 1; g.ch = c; g.w = c >= 32 && c != 127 ? 1 : 0;
+            return g;
+        }
+        int r = try read(text, at, end);
+        g.n = r >> 24; g.ch = r & 0xffffff;
+        c = g.ch;
+        if (try mark(c)) { return g; }
+        if (c < 32 || c == 127) { return g; }
+        g.w = c < 0x40000 && try WidthTable::kinds[c] == WIDE ? 2 : 1;
+        int i = at + g.n;
+        if (try flag(c)) {
+            if (i < end) {
+                r = try read(text, i, end);
+                if (try flag(r & 0xffffff)) { g.w = 2; g.ch = -1; g.n += r >> 24; }
+            }
+            return g;
+        }
+        while (i < end) {
+            r = try read(text, i, end);
+            int m = r & 0xffffff;
+            if (!(try mark(m)) && !(g.w == 2 && try tag(m))) { break; }
+            i += r >> 24;
+            g.ch = -1;
+        }
+        g.n = i - at;
+        return g;
+    }
+
+    pub int of(const byte[] text, int at, int end) {
+        int w = 0;
+        while (at < end) { Glyph g = try next(text, at, end); w += g.w; at += g.n; }
+        return w;
+    }
+
+    // How much of the text fits in so many columns: where that part ends.
+    pub int fit(const byte[] text, int at, int end, int columns) {
+        int w = 0;
+        while (at < end) {
+            Glyph g = try next(text, at, end);
+            w += g.w;
+            if (w > columns) { return at; }
+            at += g.n;
+        }
+        return at;
+    }
+}

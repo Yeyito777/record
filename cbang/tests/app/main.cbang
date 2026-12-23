@@ -1,0 +1,32 @@
+// The program as a whole: it starts, opens a chat, sends and receives.
+module Test {
+    pub void step() {
+        if (Look::stage == 0) {
+            try Look::check(try Look::shows("Logged In As: Demo User"), "who we are");
+            try Look::check(try Look::shows("Status: Online"), "that we are online");
+            try App::go(try Model::channel(try Look::known("direct")));
+            try Look::next();
+        } else if (Look::stage == 1) {
+            if (try App::chat.asking || !(try Look::shows("Direct Messages /"))) { return; }
+            App::focus = FOCUS_PROMPT;
+            try Look::press("hello there ✓", 0);
+            try Look::next();
+        } else if (Look::stage == 2) {
+            if (!(try Look::shows("> hello there ✓"))) { return; }
+            try Look::tap(Keys::ENTER, 0);
+            try Look::next();
+        } else if (Look::stage == 3) {
+            if (try Look::shows("> hello there ✓") || !(try Look::shows("hello there ✓")) || try App::chat.newest.state != MESSAGE_SENT) { return; }
+            try Look::check(true, "sent");
+            try Look::trick("incoming");
+            try Look::next();
+        } else if (Look::stage == 4) {
+            if (!(try Look::shows("are you there?"))) { return; }
+            try Look::check(true, "an answer");
+            try Look::done();
+        }
+    }
+}
+
+void init() { try Look::begin("app:", 120, 40); }
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

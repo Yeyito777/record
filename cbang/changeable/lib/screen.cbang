@@ -1,0 +1,358 @@
+// The terminal as a grid of cells. A frame is drawn whole each time and only what
+// differs from the one before is sent:
+//
+//     Pen p; p.fg = 0x1d9bf0; p.attr = Screen::BOLD;
+//     try Screen::begin(background);
+//     int col = try Screen::text(row, col, words, 0, n, p);  // rows and columns from 0; returns where it ends
+//     try Screen::show();
+//
+// Nothing is drawn outside the clip, set with Screen::clip. A pen's tag is kept in
+// the cells it draws, so that what is under the mouse can be told: Screen::tag_at.
+//
+// When a stretch of rows moved by a few, as when a chat is scrolled, the terminal is
+// told to move them. That is found from Screen::band and what Screen::ids says each
+// row of it shows. Columns beside it, which did not move, are put right after it.
+struct Pen {
+    int fg = -1;            // 0xRRGGBB, Screen::PLAIN, or Screen::PALETTE + one of the terminal's own colours
+    int bg = -2;            // the same, or Screen::SEE for whatever is there already
+    int attr;               // Screen::BOLD and so on, added up
+    int tag;
+}
+
+struct Cell { int ch; int fg; int bg; int attr; int tag; }      // ch: a character, Screen::REST, or below that a cluster
+
+struct Band { int top; int bottom; int left; int right; }       // of cells, bottom and right not included
+
+// What else belongs to a frame, such as pictures: each adds its codes (Screen::code) once the
+// cells are sent and before the cursor is placed. Screen::moved and moved_band say which rows were moved.
+registry Layers { void add(); }
+
+module Screen {
+    pub const int COLS = 640; pub const int ROWS = 240;         // the most
+    pub const int PLAIN = -1; pub const int SEE = -2; pub const int PALETTE = 1 << 24;
+    pub const int BOLD = 1; pub const int DIM = 2; pub const int ITALIC = 4; pub const int UNDER = 8; pub const int STRIKE = 16; pub const int REVERSE = 32;
+    pub const int REST = -1;                                    // the right half of a wide character
+    pub const int BAR = 6; pub const int LINE = 4; pub const int BLOCK = 2;    // cursor shapes
+    const int NEVER = -1000000000;                              // no character: a cell whose looks are not known
+    const int FULL = 1 << 20;
+
+    pub int cols; pub int rows;
+    Cell want[ROWS][COLS]; Cell have[ROWS][COLS];
+    pub long ids[ROWS]; long had_ids[ROWS];                     // what a row of the band shows; 0 if nothing that could move
+    pub Band band;                                              // rows that may be moved together; none if empty
+    Band had_band;
+    pub int moved; pub Band moved_band;                         // what the last show() moved: rows up (or down if negative)
+    pub int held;                                               // rows it may not move by more than; 0: may not move at all
+    int top; int left; int bottom; int right;                   // the clip
+    pub int cursor_row; pub int cursor_col; pub int cursor_shape;   // shape 0: hidden
+    int had_row; int had_col; int had_shape;
+    pub byte out[FULL]; pub int nout;                           // without a terminal, what show() would have sent stays here
+    Pen now; bool now_known; int at_row; int at_col;
+    pub bool lost = true;                                       // nothing is known of what the terminal shows; set it to have everything sent again
+    pub int frames; pub long sent;
+
+    // ---- clusters: glyphs of several characters, kept once and known by a number ----
+
+    byte clusters[*][36]; int spots[8192];
+
+    int cluster(const byte[] text, int at, int n) {
+        if (n > 35) { n = 35; }
+        int h = 17;
+        for (int i = 0; i < n; i++) { h = h * 31 + try text[at + i]; }
+        int s = h & 8191;
+        while (try spots[s] != 0) {
+            int k = try spots[s] - 1;
+            if (try clusters[k][35] == n && try Bytes::same(clusters[k], 0, text, at, n)) { return -2 - k; }
+            s = (s + 1) & 8191;
+        }
+        int made = len(clusters);
+        if (made > 6000) { return 0xfffd; }                     // nobody sees that many different ones
+        try resize(clusters, made + 1);
+        try Bytes::move(clusters[made], 0, text, at, n);
+        try clusters[made][35] = (byte)n;
+        try spots[s] = made + 1;
+        return -2 - made;
+    }
+
+    // What a cell holds, written as text. Returns where it ends.
+    pub int spell(int ch, byte[] dst, int at) {
+        if (ch == REST) { return at; }
+        if (ch >= 0) { return try Width::put(dst, at, ch == 0 ? ' ' : ch); }
+        int k = -2 - ch;
+        int n = try clusters[k][35];
+        for (int i = 0; i < n; i++) { try dst[at + i] = try clusters[k][i]; }
+        return at + n;
+    }
+
+    // The cell's character for a glyph.
+    pub int glyph(const byte[] text, int at, Glyph g) { return g.ch >= 0 ? g.ch : try cluster(text, at, g.n); }
+
+    // ---- drawing ----
+
+    pub void begin(int background) {
+        try Width::begin();
+        int c = term_ok() ? term_cols() : cols; int r = term_ok() ? term_rows() : rows;
+        c = c > COLS ? COLS : c < 1 ? 1 : c; r = r > ROWS ? ROWS : r < 1 ? 1 : r;
+        if (c != cols || r != rows) { cols = c; rows = r; lost = true; }
+        Cell blank; blank.ch = ' '; blank.fg = PLAIN; blank.bg = background;
+        for (int y = 0; y < rows; y++) { for (int x = 0; x < cols; x++) { try want[y][x] = blank; } }
+        fill(ids, 0);
+        Band none; band = none; held = ROWS;
+        cursor_shape = 0;
+        try unclip();
+    }
+
+    pub void clip(int t, int l, int b, int r) {
+        top = t < 0 ? 0 : t; left = l < 0 ? 0 : l;
+        bottom = b > rows ? rows : b; right = r > cols ? cols : r;
+    }
+    pub void unclip() { top = 0; left = 0; bottom = rows; right = cols; }
+
+    // Half a wide character cannot be shown, so what covers one half blanks the other.
+    void part(int row, int col) {
+        if (try want[row][col].ch == REST && col > 0) { try want[row][col - 1].ch = ' '; }
+        if (col + 1 < cols && try want[row][col + 1].ch == REST) { try want[row][col + 1].ch = ' '; }
+    }
+
+    // One glyph of w columns.
+    pub void cell(int row, int col, int ch, int w, Pen p) {
+        if (row < top || row >= bottom || col >= right || col + w <= left || w <= 0) { return; }
+        if (col < left || col + w > right) {                    // half of it would show: a space does
+            col = col < left ? left : col;
+            ch = ' '; w = 1;
+        }
+        try part(row, col);
+        if (w == 2) { try part(row, col + 1); }
+        Cell c;
+        c.ch = ch; c.fg = p.fg; c.attr = p.attr; c.tag = p.tag;
+        c.bg = p.bg == SEE ? try want[row][col].bg : p.bg;
+        if (ch == ' ' && (p.attr & (UNDER | STRIKE | REVERSE)) == 0) { c.fg = PLAIN; c.attr = 0; }
+        try want[row][col] = c;
+        if (w == 2) { c.ch = REST; try want[row][col + 1] = c; }
+    }
+
+    pub int text(int row, int col, const byte[] words, int at, int end, Pen p) {
+        while (at < end && try words[at] != 0) {
+            Glyph g = try Width::next(words, at, end);
+            if (g.w > 0) { try cell(row, col, try glyph(words, at, g), g.w, p); }
+            col += g.w; at += g.n;
+        }
+        return col;
+    }
+
+    // The same for a text that ends at its end or first zero.
+    pub int say(int row, int col, const byte[] words, Pen p) { return try text(row, col, words, 0, len(words), p); }
+
+    // Text in at most `columns` of them, ending in … if it does not fit.
+    pub int short_text(int row, int col, const byte[] words, int at, int end, int columns, Pen p) {
+        if (columns <= 0) { return col; }
+        int stop = try Width::fit(words, at, end, columns);
+        if (stop >= end) { return try text(row, col, words, at, end, p); }
+        stop = try Width::fit(words, at, end, columns - 1);
+        col = try text(row, col, words, at, stop, p);
+        try cell(row, col, 0x2026, 1, p);
+        return col + 1;
+    }
+
+    pub void repeat(int row, int col, int ch, int n, Pen p) { for (int i = 0; i < n; i++) { try cell(row, col + i, ch, 1, p); } }
+
+    // Blanks a block of cells.
+    pub void block(int row, int col, int h, int w, Pen p) { for (int y = 0; y < h; y++) { try repeat(row + y, col, ' ', w, p); } }
+
+    // Gives cells another background, or attributes besides those they have, and leaves the rest.
+    pub void tint(int row, int col, int w, int bg, int attr) {
+        for (int x = col < left ? left : col; x < col + w && x < right; x++) {
+            if (row < top || row >= bottom) { return; }
+            if (bg != SEE) { try want[row][x].bg = bg; }
+            try want[row][x].attr |= attr;
+        }
+    }
+
+    pub void cursor(int row, int col, int shape) {
+        bool there = row >= 0 && row < rows && col >= 0 && col < cols;
+        cursor_row = row; cursor_col = col; cursor_shape = there ? shape : 0;
+    }
+
+    pub int tag_at(int row, int col) { return row < 0 || row >= rows || col < 0 || col >= cols ? 0 : try want[row][col].tag; }
+    pub Cell look(int row, int col) { return try want[row][col]; }
+
+    // What stands in columns from..to of a row, as text without the blanks at its end. Returns its length.
+    pub int row_text(int row, int from, int to, byte[] dst) {
+        int at = 0; int solid = 0;
+        for (int x = from; x < to && x < cols && at + 40 < len(dst); x++) {
+            Cell c = try want[row][x];
+            at = try spell(c.ch, dst, at);
+            if (c.ch != ' ' && c.ch != REST) { solid = at; }
+        }
+        return solid;
+    }
+
+    // ---- sending ----
+
+    void flush() { if (nout > 0 && term_ok()) { try term_write(out, nout); sent += nout; nout = 0; } }
+
+    pub void raw(const byte[] bytes, int from, int n) {
+        if (nout + n > FULL) { try flush(); }
+        if (n > FULL) { while (n > 0) { int m = n < 4096 ? n : 4096; try Bytes::move(out, 0, bytes, from, m); nout = m; try flush(); from += m; n -= m; } return; }
+        try Bytes::move(out, nout, bytes, from, n);
+        nout += n;
+    }
+    pub void code(const byte[] bytes) { try raw(bytes, 0, try Bytes::length(bytes)); }
+    pub void number(long v) { if (nout + 24 > FULL) { try flush(); } nout = try Bytes::put_number(out, nout, v); }
+    pub void go(int row, int col) { try code("\e["); try number(row + 1); try code(";"); try number(col + 1); try code("H"); at_row = row; at_col = col; }
+
+    void color(int base, int c) {
+        try number(c == PLAIN ? base + 9 : c >= PALETTE && (c & 255) < 8 ? base + (c & 255) : c >= PALETTE && (c & 255) < 16 ? base + 52 + (c & 255) : base + 8);
+        if (c == PLAIN || (c >= PALETTE && (c & 255) < 16)) { return; }
+        if (c >= PALETTE) { try code(";5;"); try number(c & 255); return; }
+        try code(";2;"); try number(c >> 16 & 255); try code(";"); try number(c >> 8 & 255); try code(";"); try number(c & 255);
+    }
+
+    void pen(Cell c) {
+        bool bg = !now_known || now.bg != c.bg; bool fg = !now_known || now.fg != c.fg; bool attr = !now_known || now.attr != c.attr;
+        if (c.ch == ' ' && c.attr == 0 && now_known && now.attr == 0) { fg = false; }       // a space does not show its colour
+        if (!bg && !fg && !attr) { return; }
+        try code("\e[");
+        bool more = false;
+        if (attr) {
+            try code("0"); more = true; bg = c.bg != PLAIN; fg = c.fg != PLAIN;
+            if ((c.attr & BOLD) != 0) { try code(";1"); }
+            if ((c.attr & DIM) != 0) { try code(";2"); }
+            if ((c.attr & ITALIC) != 0) { try code(";3"); }
+            if ((c.attr & UNDER) != 0) { try code(";4"); }
+            if ((c.attr & REVERSE) != 0) { try code(";7"); }
+            if ((c.attr & STRIKE) != 0) { try code(";9"); }
+            now.fg = PLAIN; now.bg = PLAIN;
+        }
+        if (fg) { if (more) { try code(";"); } try color(30, c.fg); now.fg = c.fg; more = true; }
+        if (bg) { if (more) { try code(";"); } try color(40, c.bg); now.bg = c.bg; }
+        try code("m");
+        now.attr = c.attr; now_known = true;
+    }
+
+    // Whether two cells look the same.
+    bool alike(Cell a, Cell b) { return a.ch == b.ch && a.bg == b.bg && a.fg == b.fg && a.attr == b.attr; }
+
+    void row_out(int y) {
+        int x = 0;
+        while (x < cols) {
+            Cell c = try want[y][x];
+            if (try alike(c, try have[y][x])) { x++; continue; }
+            if (c.ch == REST) { x--; c = try want[y][x]; }      // drawn again from its left half
+            if (at_row != y || at_col != x) {
+                if (at_row == y && at_col < x && x - at_col <= 3 && try plain(y, at_col, x)) {
+                    while (at_col < x) { try write(y, at_col); }
+                } else { try go(y, x); }
+            }
+            if (c.ch == ' ') {                                  // a long stretch of nothing is erased, not written
+                int n = 1;
+                while (x + n < cols && try alike(try want[y][x + n], c)) { n++; }
+                if (n > 8) {
+                    try pen(c);
+                    if (x + n == cols) { try code("\e[K"); }
+                    else { try code("\e["); try number(n); try code("X"); }
+                    for (int i = 0; i < n; i++) { try have[y][x + i] = c; }
+                    x += n;
+                    continue;
+                }
+            }
+            try write(y, x);
+            x += x + 1 < cols && try want[y][x + 1].ch == REST ? 2 : 1;
+        }
+    }
+
+    // Whether these unchanged cells can be written again rather than jumped over: nothing in them is wide or in other colours.
+    bool plain(int y, int from, int to) {
+        for (int x = from; x < to; x++) {
+            Cell c = try want[y][x];
+            if (c.ch < ' ' || c.ch > 126 || !now_known || c.fg != now.fg || c.bg != now.bg || c.attr != now.attr) { return false; }
+        }
+        return true;
+    }
+
+    void write(int y, int x) {
+        Cell c = try want[y][x];
+        try pen(c);
+        if (nout + 40 > FULL) { try flush(); }
+        nout = try spell(c.ch, out, nout);
+        try have[y][x] = c;
+        bool wide = x + 1 < cols && try want[y][x + 1].ch == REST;
+        if (wide) { try have[y][x + 1] = try want[y][x + 1]; }
+        at_col = x + (wide ? 2 : 1);
+        if (c.ch < 0 || c.ch > 0x2fff || at_col >= cols) { at_row = -1; }      // the terminal may think it narrower than we do
+    }
+
+    // How far the rows of the band moved up since the last frame, as most of them say; 0 if they did not.
+    int shift(int from, int to) {
+        int votes[481];
+        int best = 0; int tall = to - from;
+        for (int y = from; y < to; y++) {
+            long id = try ids[y];
+            if (id == 0) { continue; }
+            for (int o = from; o < to; o++) {
+                if (try had_ids[o] == id) {
+                    int k = o - y;
+                    try votes[k + 240] += 1;
+                    if (try votes[k + 240] > try votes[best + 240]) { best = k; }
+                    break;
+                }
+            }
+        }
+        int far = abs(best);
+        if (far == 0 || far > tall - 3 || far > held) { return 0; }
+        int enough = (tall - far) * 6 / 10;
+        return try votes[best + 240] < (enough > 3 ? enough : 3) ? 0 : best;
+    }
+
+    void move_rows() {
+        moved = 0;
+        int from = band.top > had_band.top ? band.top : had_band.top;
+        int to = band.bottom < had_band.bottom ? band.bottom : had_band.bottom;
+        if (lost || held == 0 || to - from < 4) { return; }
+        int by = try shift(from, to);
+        if (by == 0) { return; }
+        moved = by; moved_band = band; moved_band.top = from; moved_band.bottom = to;
+        Cell ground = try want[by > 0 ? to - 1 : from][band.left];
+        ground.ch = ' '; ground.fg = PLAIN; ground.attr = 0;
+        try pen(ground);                                        // what the uncovered rows are filled with
+        try code("\e["); try number(from + 1); try code(";"); try number(to); try code("r\e[");
+        try number(abs(by)); try code(by > 0 ? "S" : "T"); try code("\e[r");
+        at_row = -1;
+        if (by > 0) { for (int y = from; y < to; y++) { try take_row(y, y + by < to ? y + by : -1, ground); } }
+        else { for (int y = to - 1; y >= from; y--) { try take_row(y, y + by >= from ? y + by : -1, ground); } }
+    }
+
+    void take_row(int y, int src, Cell ground) {
+        if (src >= 0) { for (int x = 0; x < cols; x++) { try have[y][x] = try have[src][x]; } }
+        else { for (int x = 0; x < cols; x++) { try have[y][x] = ground; } }
+    }
+
+    // Sends what changed. What goes to the terminal in between belongs to the same frame.
+    pub void show() {
+        nout = 0;
+        now_known = false; at_row = -1;
+        try code("\e[?2026h");
+        int empty = nout;
+        if (lost) {
+            Cell unknown; unknown.ch = NEVER;
+            for (int y = 0; y < rows; y++) { for (int x = 0; x < cols; x++) { try have[y][x] = unknown; } }
+            had_shape = -1;
+        }
+        if (had_shape != 0 && (lost || cursor_shape == 0)) { try code("\e[?25l"); had_shape = 0; }
+        try move_rows();
+        for (int y = 0; y < rows; y++) { try row_out(y); }
+        int cells = nout;
+        for (int i = 0; i < Layers::count; i++) { try Layers::add(i); }
+        lost = false;
+        if (nout != cells) { at_row = -1; }
+        bool drew = nout > empty || moved != 0;
+        if (cursor_shape != 0) {
+            if (cursor_shape != had_shape) { try code("\e["); try number(cursor_shape); try code(" q"); }
+            if (drew || cursor_row != had_row || cursor_col != had_col || had_shape == 0) { try go(cursor_row, cursor_col); }
+            if (had_shape == 0) { try code("\e[?25h"); }
+        }
+        had_shape = cursor_shape; had_row = cursor_row; had_col = cursor_col;
+        copy(had_ids, ids); had_band = band;
+        if (nout > empty) { try code("\e[?2026l"); try flush(); frames++; } else { nout = 0; }
+    }
+}

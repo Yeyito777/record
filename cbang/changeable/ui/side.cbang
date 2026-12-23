@@ -1,0 +1,37 @@
+// The sidebar: servers, folders, channels and direct messages.
+module Side {
+    Channel@ rows[*]; int chosen;
+
+    pub void draw(Rect r, bool active) {
+        try Screen::block(r.row, r.col, r.h, r.w, try Theme::on(Theme::text, Theme::side));
+        try resize(rows, 0);
+        for (Channel@ c in Channel) { if (try c.guild == null) { try push(rows, c); } }
+        for (int i = 1; i < len(rows); i++) {
+            Channel@ c = try rows[i]; long when = try Model::recent(c); int j = i;
+            while (j > 0 && try Model::recent(try rows[j - 1]) < when) { try rows[j] = try rows[j - 1]; j--; }
+            try rows[j] = c;
+        }
+        byte name[256];
+        for (int i = 0; i < len(rows) && i < r.h - 2; i++) {
+            Channel@ c = try rows[i];
+            Hit h; h.kind = HIT_SIDE; h.id = try c.id; h.hand = true;
+            Pen p = try Theme::on(try Model::unread(c) ? Theme::text : Theme::muted, i == chosen && active ? Theme::side_selected : Theme::side);
+            p.tag = try Hits::tag(h);
+            int row = r.row + 2 + i;
+            try Screen::block(row, r.col, 1, r.w, p);
+            int n = try Model::channel_name(c, name, 0, len(name));
+            try Screen::short_text(row, r.col + 2, name, 0, n, r.w - 3, p);
+        }
+    }
+
+    pub void key(Input e) {
+        if (e.phase == KEY_UP) { return; }
+        if (e.text == 'j' && chosen + 1 < len(rows)) { chosen++; }
+        if (e.text == 'k' && chosen > 0) { chosen--; }
+        if (e.key == Keys::ENTER && chosen < len(rows)) { try App::go(try rows[chosen]); App::focus = FOCUS_PROMPT; }
+    }
+
+    pub void mouse(Input e, Hit h) {
+        if (e.act == MOUSE_PRESS && e.button == 0) { try App::go(try Model::channel(h.id)); try App::redraw(); }
+    }
+}

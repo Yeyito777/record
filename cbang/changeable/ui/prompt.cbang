@@ -1,0 +1,23 @@
+// Where messages are written.
+module Prompt {
+    byte words[8192]; int n;
+
+    // How many rows it wants, of at most this many.
+    pub int height(int w, int most) { return 1; }
+
+    pub void draw(Rect r, bool active) {
+        int col = try Screen::say(r.row, r.col, "I", try Theme::ink(Theme::insert));
+        col = try Screen::say(r.row, col, " > ", try Theme::ink(active ? Theme::accent : Theme::muted));
+        col = try Screen::text(r.row, col, words, 0, n, try Theme::ink(Theme::text));
+        if (active) { try Screen::cursor(r.row, col, Screen::BAR); }
+    }
+
+    pub void key(Input e) {
+        if (e.phase == KEY_UP) { return; }
+        if (e.text != 0 && n + 4 < len(words)) { n = try Width::put(words, n, e.text); return; }
+        if (e.key == Keys::BACKSPACE && n > 0) { n--; while (n > 0 && (try words[n] & 0xc0) == 0x80) { n--; } }
+        if (e.key == Keys::ENTER && n > 0 && alive(App::chat)) { try Discord::send(App::chat, words, n, null, true); n = 0; }
+    }
+
+    pub void mouse(Input e, Hit h) { if (e.act == MOUSE_PRESS) { App::focus = FOCUS_PROMPT; try App::redraw(); } }
+}

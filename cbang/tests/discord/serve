@@ -1,6 +1,6 @@
 #!/bin/sh
 # The fake Discord of ../../../src/demo, over TLS on this computer. Usage: serve DIR
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 python3 - "$1" <<'P' || exit 1
 import datetime as dt, struct, sys
 from cryptography import x509

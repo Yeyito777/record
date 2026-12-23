@@ -1,0 +1,37 @@
+#!/bin/sh
+# Runs dc against the fake Discord of ../src/demo, with nothing real in it: no account, no network.
+#
+#   ./demo                 in this terminal
+#   ./demo --nested NAME   in st in the nested screen NAME (dwm -h), started if it is not there. Then:
+#                              dwm -e NAME screenshot -o FILE    dwm -e NAME key j    printf hi | dwm -e NAME type
+#                              cbang apply DIR                   puts changed code into the running one (DIR is printed)
+#                              curl -sk -X POST -H "authorization: $(cat DIR/changeable/assets/token.txt)" https://127.0.0.1:PORT/api/v9/test/incoming
+#   DC_DEMO_SIZE=160x45    st's size in columns and rows
+#
+# Its directory is ~/.cache/dc-cbang-demo/NAME: the code there is this checkout's, by links.
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+name=here
+[ "$1" != --nested ] || { name=$2; nested=1; }
+d="${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-demo/$name"
+if [ -n "$nested" ]; then
+    dwm start "$name" >/dev/null || exit 1
+    rm -f "$d/changeable/assets/ready"
+    dwm -e "$name" run -- "${DC_DEMO_ST:-/usr/local/bin/st}" -g "${DC_DEMO_SIZE:-150x45}" -e env DC_DEMO_NAME="$name" "$here/demo" >/dev/null || exit 1
+    echo "$d"
+    exit 0
+fi
+[ -z "$DC_DEMO_NAME" ] || d="${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-demo/$DC_DEMO_NAME"
+a="$d/changeable/assets"
+mkdir -p "$a" "$d/data" "$d/config"
+for each in main.cbang lib discord ui; do ln -sfn "$here/changeable/$each" "$d/changeable/$each"; done
+for each in "$here"/changeable/assets/*; do case "$each" in */roots.bin) ;; *) ln -sfn "$each" "$a/" ;; esac; done
+rm -f "$a/ready"
+"$here/tests/discord/serve" "$a" >"$d/serve.txt" 2>&1 &
+server=$!
+trap 'kill $server 2>/dev/null' EXIT INT TERM HUP
+i=0; while [ ! -e "$a/ready" ] && kill -0 $server 2>/dev/null && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
+port=$(sed -n 's/^port //p' "$a/truth.txt")
+cat > "$d/config/config.json" <<C
+{ "token": "$(cat "$a/token.txt")", "test": { "host": "127.0.0.1", "port": $port } }
+C
+"${CBANG:-$HOME/Workspace/active-development/cbang/cbang}" --terminal --allow files "$d" -- "$d/config"

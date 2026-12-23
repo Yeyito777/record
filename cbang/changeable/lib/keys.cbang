@@ -1,0 +1,307 @@
+// What the user does, read from the bytes the terminal sends: keys, text, pastes,
+// the mouse, and the terminal's own answers.
+//
+//     try Keys::poll();                       // once a tick
+//     Input in1 = try Keys::next();
+//     while (in1.kind != IN_NONE) { ...; in1 = try Keys::next(); }
+//
+// Keys are known by the character they type unshifted ('a', '['), or a KEY_... of
+// their own. `text` is what a key typed, or 0. With Kitty's keyboard protocol on,
+// letting go of a key comes too, as KEY_UP; without it, plain bytes are understood.
+
+enum InputKind { IN_NONE, IN_KEY, IN_PASTE, IN_MOUSE, IN_FOCUS, IN_MODE, IN_CELL, IN_GRAPHICS, IN_OSC }
+enum InputPhase { KEY_DOWN, KEY_AGAIN, KEY_UP }
+enum MouseDo { MOUSE_PRESS, MOUSE_RELEASE, MOUSE_MOVE, MOUSE_WHEEL }
+
+struct Input {
+    InputKind kind;
+    int key;                // IN_KEY. IN_MODE: the mode asked about. IN_CELL: its height in pixels. IN_FOCUS: 1 or 0. IN_GRAPHICS: the picture's number
+    int text;               // IN_KEY: the character typed. IN_MODE: what the terminal says of it. IN_CELL: width
+    int mods;               // Keys::SHIFT and so on, added up
+    InputPhase phase;
+    MouseDo act;            // IN_MOUSE
+    int button;             // 0 left, 1 middle, 2 right, 3 none; for the wheel -1 up, 1 down, -2 left, 2 right
+    int row; int col;       // from 0
+}
+
+module Keys {
+    pub const int SHIFT = 1; pub const int ALT = 2; pub const int CTRL = 4; pub const int SUPER = 8;
+    pub const int ESCAPE = 27; pub const int ENTER = 13; pub const int TAB = 9; pub const int BACKSPACE = 127;
+    pub const int INSERT = 57348; pub const int DELETE = 57349; pub const int LEFT = 57350; pub const int RIGHT = 57351;
+    pub const int UP = 57352; pub const int DOWN = 57353; pub const int PAGE_UP = 57354; pub const int PAGE_DOWN = 57355;
+    pub const int HOME = 57356; pub const int END = 57357;
+    pub const int F1 = 57364;                               // F2 is the next number, and so on to F35
+    const int SIZE = 1 << 17;
+
+    byte buf[SIZE]; int from; int upto;                     // what has come and is not understood yet
+    int waiting;                                            // time_ms() since which a lone escape, or half a sequence, has waited; 0: none
+    pub byte paste[4194304]; pub int npaste; bool pasting;  // valid until the next call of next()
+    pub byte said[65536]; pub int nsaid;                    // what an IN_GRAPHICS or IN_OSC says; as long as `paste`
+    int more[8]; int nmore;                                 // characters typed by one key, after the first
+    pub long keys;                                          // how many came in all
+
+    pub void poll() { if (term_ok()) { try fetch(); } }
+
+    void fetch() {
+        if (from > 0) {
+            int n = upto - from;
+            for (int i = 0; i < n; i++) { try buf[i] = try buf[from + i]; }
+            from = 0; upto = n;
+        }
+        byte some[4096];
+        while (SIZE - upto >= len(some)) {
+            int n = try term_read(some);
+            if (n == 0) { break; }
+            try Bytes::move(buf, upto, some, 0, n);
+            upto += n;
+            waiting = 0;
+        }
+    }
+
+    // For tests: as if the terminal had sent this.
+    pub void feed(const byte[] bytes, int n) { try Bytes::move(buf, upto, bytes, 0, n); upto += n; waiting = 0; }
+
+    pub Input next() {
+        Input none;
+        if (nmore > 0) {
+            Input again; again.kind = IN_KEY; again.text = more[0];
+            nmore--;
+            for (int i = 0; i < nmore; i++) { try more[i] = try more[i + 1]; }
+            return again;
+        }
+        if (!pasting) { npaste = 0; }
+        nsaid = 0;
+        while (from < upto) {
+            if (pasting) {
+                if (!(try take_paste())) { return none; }
+                Input done; done.kind = IN_PASTE;
+                return done;
+            }
+            int before = from;
+            Input got = try one();
+            if (from == before) {                           // the rest of it has not come yet
+                if (waiting == 0) { waiting = time_ms(); if (waiting == 0) { waiting = 1; } }
+                if (time_ms() - waiting < 60) { return none; }
+                from++;                                     // and will not: it was the escape key
+                waiting = 0;
+                got.kind = IN_KEY; got.key = ESCAPE;
+                return got;
+            }
+            waiting = 0;
+            if (got.kind == IN_KEY) { keys++; }
+            if (got.kind != IN_NONE) { return got; }
+        }
+        return none;
+    }
+
+    // How long a tick may sleep before next() has more to say, or -1.
+    pub int due() { return waiting == 0 ? -1 : 61; }
+
+    // Text up to the end mark of a paste. False while that has not come.
+    bool take_paste() {
+        while (from < upto) {
+            int c = try buf[from];
+            if (c == 27) {
+                if (from + 6 > upto) { return false; }
+                if (try buf[from + 1] == '[' && try buf[from + 2] == '2' && try buf[from + 3] == '0' && try buf[from + 4] == '1' && try buf[from + 5] == '~') {
+                    from += 6; pasting = false;
+                    return true;
+                }
+            }
+            if (npaste < len(paste)) { try paste[npaste] = (byte)c; npaste++; }
+            from++;
+        }
+        return false;
+    }
+
+    Input one() {
+        Input r;
+        int c = try buf[from];
+        if (c == 27) {
+            if (from + 1 >= upto) { return r; }
+            int d = try buf[from + 1];
+            if (d == '[') { return try sequence(); }
+            if (d == 'O' && from + 2 < upto) {              // arrows and F1 to F4, the old way
+                int f = try letter(try buf[from + 2]);
+                if (f != 0) { from += 3; r.kind = IN_KEY; r.key = f; return r; }
+            }
+            if (d == '_' || d == ']' || d == 'P') { return try string(d); }
+            from++;                                         // escape together with a key is that key with alt
+            if (d == 27) { r.kind = IN_KEY; r.key = ESCAPE; return r; }
+            int after = from;
+            r = try one();
+            if (from == after) { from--; return r; }
+            r.mods |= ALT; r.text = 0;
+            return r;
+        }
+        r.kind = IN_KEY;
+        if (c < 32 || c == 127) {
+            from++;
+            if (c == 13 || c == 9 || c == 127) { r.key = c; return r; }
+            if (c == 8) { r.key = BACKSPACE; return r; }
+            r.mods = CTRL;
+            r.key = c == 0 ? ' ' : c < 27 ? c + 'a' - 1 : c + 64;
+            return r;
+        }
+        int size = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc2 ? 2 : 1;
+        if (from + size > upto) { r.kind = IN_NONE; return r; }
+        int got = try Width::read(buf, from, upto);
+        from += got >> 24;
+        r.text = got & 0xffffff;
+        r.key = r.text >= 'A' && r.text <= 'Z' ? r.text + 32 : r.text;
+        if (r.key != r.text) { r.mods = SHIFT; }
+        return r;
+    }
+
+    int letter(int c) {
+        switch (c) {
+            case 'A': return UP;
+            case 'B': return DOWN;
+            case 'C': return RIGHT;
+            case 'D': return LEFT;
+            case 'H': return HOME;
+            case 'F': return END;
+            case 'P': return F1;
+            case 'Q': return F1 + 1;
+            case 'R': return F1 + 2;
+            case 'S': return F1 + 3;
+        }
+        return 0;
+    }
+
+    int tilde(int n) {
+        switch (n) {
+            case 1, 7: return HOME;
+            case 2: return INSERT;
+            case 3: return DELETE;
+            case 4, 8: return END;
+            case 5: return PAGE_UP;
+            case 6: return PAGE_DOWN;
+            case 11, 12, 13, 14, 15: return F1 + n - 11;
+            case 17, 18, 19, 20, 21: return F1 + n - 12;
+            case 23, 24: return F1 + n - 13;
+        }
+        return 0;
+    }
+
+    // Keypad keys type or do what those elsewhere do.
+    int keypad(int k) {
+        byte types[16]; copy(types, "0123456789./*-+");
+        if (k >= 57399 && k <= 57413) { return try types[k - 57399]; }
+        switch (k) {
+            case 57414: return ENTER;
+            case 57415: return '=';
+            case 57416: return ',';
+            case 57417: return LEFT;
+            case 57418: return RIGHT;
+            case 57419: return UP;
+            case 57420: return DOWN;
+            case 57421: return PAGE_UP;
+            case 57422: return PAGE_DOWN;
+            case 57423: return HOME;
+            case 57424: return END;
+            case 57425: return INSERT;
+            case 57426: return DELETE;
+        }
+        return k;
+    }
+
+    // ESC [ ... : numbers separated by ; with parts separated by : and a last letter.
+    Input sequence() {
+        Input r;
+        int num[24];                                        // num[4 * field + part]
+        int field = 0; int part = 0; int mark = 0;
+        int i = from + 2;
+        while (i < upto) {
+            int c = try buf[i];
+            if (c >= '0' && c <= '9') { if (field < 6 && part < 4) { int k = 4 * field + part; if (try num[k] < 100000000) { try num[k] = (try num[k]) * 10 + c - '0'; } } }
+            else if (c == ';') { field++; part = 0; }
+            else if (c == ':') { part++; }
+            else if (c >= 0x40 && c <= 0x7e) { break; }
+            else if (c < 32) { from = i; return r; }        // broken off
+            else if (mark == 0) { mark = c; }
+            i++;
+        }
+        if (i >= upto) { return r; }
+        int last = try buf[i];
+        from = i + 1;
+        if (mark == '<' && (last == 'M' || last == 'm')) { return try mouse(num[0], num[8] - 1, num[4] - 1, last == 'm'); }
+        if (mark == '?') {
+            if (last == 'y') { r.kind = IN_MODE; r.key = num[0]; r.text = num[4]; }
+            return r;
+        }
+        if (mark != 0) { return r; }
+        if (last == '~' && num[0] == 200) { pasting = true; npaste = 0; return r; }
+        if (last == 'I' || last == 'O') { r.kind = IN_FOCUS; r.key = last == 'I' ? 1 : 0; return r; }
+        if (last == 't') { if (num[0] == 6) { r.kind = IN_CELL; r.key = num[4]; r.text = num[8]; } return r; }
+        r.mods = num[4] > 0 ? (num[4] - 1) & 15 : 0;        // caps and num lock change nothing
+        r.phase = num[5] == 2 ? KEY_AGAIN : num[5] == 3 ? KEY_UP : KEY_DOWN;
+        if (last == 'u') { r.key = try keypad(num[0]); }
+        else if (last == '~') { r.key = try tilde(num[0]); }
+        else if (last == 'Z') { r.key = TAB; r.mods |= SHIFT; }
+        else { r.key = try letter(last); }
+        if (r.key == 0) { return r; }
+        r.kind = IN_KEY;
+        if (last != 'u') { return r; }
+        if (r.key == 8) { r.key = BACKSPACE; }
+        bool ours = (r.key >= INSERT && r.key <= END) || (r.key >= F1 && r.key < F1 + 35);
+        if (r.key >= 57344 && r.key <= 63743 && !ours) { r.kind = IN_NONE; return r; }      // shift by itself, locks, media keys
+        if (r.key >= 'A' && r.key <= 'Z') { r.key += 32; r.mods |= SHIFT; }
+        if (num[8] != 0) {
+            r.text = num[8];
+            for (int k = 9; k < 12 && try num[k] != 0; k++) { try more[nmore] = try num[k]; nmore++; }
+        } else if ((r.mods & ~SHIFT) == 0 && r.key >= 32 && r.key != 127 && r.key < 57344) {
+            r.text = num[1] != 0 && r.mods == SHIFT ? num[1] : r.key;
+            if (r.mods == SHIFT && r.text >= 'a' && r.text <= 'z') { r.text -= 32; }
+        }
+        if (r.text < 32 || r.text == 127) { r.text = 0; }
+        if (r.phase == KEY_UP) { r.text = 0; nmore = 0; }
+        return r;
+    }
+
+    Input mouse(int b, int row, int col, bool up) {
+        Input r;
+        r.kind = IN_MOUSE; r.row = row; r.col = col;
+        r.mods = ((b & 4) != 0 ? SHIFT : 0) | ((b & 8) != 0 ? ALT : 0) | ((b & 16) != 0 ? CTRL : 0);
+        r.button = b & 3;
+        if ((b & 64) != 0) {
+            r.act = MOUSE_WHEEL;
+            r.button = (b & 3) == 0 ? -1 : (b & 3) == 1 ? 1 : (b & 3) == 2 ? -2 : 2;
+            if (up) { r.kind = IN_NONE; }
+        } else { r.act = up ? MOUSE_RELEASE : (b & 32) != 0 ? MOUSE_MOVE : MOUSE_PRESS; }
+        return r;
+    }
+
+    // ESC _ ... or ESC ] ..., which end in ESC \ or a bell.
+    Input string(int which) {
+        Input r;
+        int i = from + 2;
+        while (i < upto) {
+            int c = try buf[i];
+            if (c == 7 || (c == 27 && i + 1 < upto)) { break; }
+            i++;
+        }
+        if (i >= upto || (try buf[i] == 27 && i + 1 >= upto)) {
+            if (upto - from > 60000) { from = upto; }       // nothing sends one this long
+            return r;
+        }
+        nsaid = i - from - 2;
+        if (nsaid > len(said)) { nsaid = len(said); }
+        try Bytes::move(said, 0, buf, from + 2, nsaid);
+        from = try buf[i] == 7 ? i + 1 : i + 2;
+        if (which == '_' && nsaid > 0 && said[0] == 'G') {
+            r.kind = IN_GRAPHICS;
+            for (int k = 1; k + 2 < nsaid && try said[k] != ';'; k++) {
+                if (try said[k] == 'i' && try said[k + 1] == '=') {
+                    k += 2;
+                    while (k < nsaid && try said[k] >= '0' && try said[k] <= '9') { r.key = r.key * 10 + try said[k] - '0'; k++; }
+                    break;
+                }
+            }
+        } else if (which == ']') {
+            r.kind = IN_OSC;
+            for (int k = 0; k < nsaid && try said[k] >= '0' && try said[k] <= '9'; k++) { r.key = r.key * 10 + try said[k] - '0'; }
+        }
+        return r;
+    }
+}

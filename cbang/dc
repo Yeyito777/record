@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs dc in this terminal. Settings are read from Record's config directory, never written there.
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+exec "${CBANG:-$HOME/Workspace/active-development/cbang/cbang}" --terminal --allow files "$here" -- "${XDG_CONFIG_HOME:-$HOME/.config}/record"

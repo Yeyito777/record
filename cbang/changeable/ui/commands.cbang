@@ -1,0 +1,17 @@
+// What can be typed after a slash. Each command is a module that joins this list, in whichever file it belongs to.
+registry Commands {
+    void name(byte[] dst);                      // "theme"; dst is all zeros
+    void about(byte[] dst);                     // "Change the colours", for the list that comes up while typing
+    void run(const byte[] rest, int n);         // what was typed after the name
+}
+
+module ThemeCommand : Commands {
+    void name(byte[] dst) { copy(dst, "theme"); }
+    void about(byte[] dst) { copy(dst, "Change the colours: whale or cerberus"); }
+    void run(const byte[] rest, int n) {
+        bool red = try Bytes::is(rest, 0, n, "cerberus");
+        if (!red && !(try Bytes::is(rest, 0, n, "whale"))) { try App::tell("Usage: /theme whale|cerberus", TONE_WARNING); return; }
+        try Theme::use(red ? "cerberus" : "whale");
+        try Config::keep_text("theme", rest, n);
+    }
+}

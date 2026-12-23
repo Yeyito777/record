@@ -1,0 +1,236 @@
+// Widths, the grid (what is sent, played back on a small terminal of our own, must give what was drawn) and the keys.
+module Test {
+    int good; int bad; byte line[4096]; int seed = 7;
+    void check(bool right, const byte[] what) { if (right) { good++; } else { bad++; print("WRONG", what); } }
+    void same(long got, long want, const byte[] what) { if (got != want) { print("  got", got, "not", want); } try check(got == want, what); }
+    int random(int below) { seed = seed * 1103515245 + 12345; return ((seed >> 12) & 0xfffff) % below catch 0; }
+
+    void widths() {
+        try Width::begin();
+        try same(try Width::of("abc", 0, 3), 3, "letters");
+        try same(try Width::of("日本語", 0, 9), 6, "wide");
+        try same(try Width::of("é", 0, 3), 1, "a letter and its accent");
+        try same(try Width::of("🇵🇦🇨🇦", 0, 16), 4, "flags");
+        try same(try Width::of("❤️x", 0, 7), 2, "a heart with its variation");
+        try same(try Width::of("👍🏽", 0, 8), 4, "a thumb and its colour, as st draws them");
+        Glyph g = try Width::next("é!", 0, 4);
+        try check(g.n == 3 && g.w == 1 && g.ch == -1, "one glyph");
+        byte broken[4]; broken[0] = 0xe2; broken[1] = 0x82; broken[2] = 'a';
+        g = try Width::next(broken, 0, 3);
+        try check(g.n == 1 && g.ch == 0xfffd && g.w == 1, "bytes that are no character");
+        try same(try Width::fit("ab日本", 0, 8, 5), 5, "cut before what does not fit");
+        byte all[8];
+        for (int c = 32; c < 0x110000; c += 37) {
+            if (c >= 0xd800 && c < 0xe000) { continue; }
+            int n = try Width::put(all, 0, c);
+            if (try Width::read(all, 0, n) != (n << 24 | c)) { try same(c, -1, "written and read back"); break; }
+        }
+        good++;
+    }
+
+    Input key(const byte[] bytes) { try Keys::feed(bytes, len(bytes)); return try Keys::next(); }
+    void expect(const byte[] bytes, int k, int text, int mods, const byte[] what) {
+        Input e = try key(bytes);
+        try check(e.kind == IN_KEY && e.key == k && e.text == text && e.mods == mods, what);
+        if (e.kind != IN_KEY || e.key != k || e.text != text || e.mods != mods) { print("  kind", (int)e.kind, "key", e.key, "text", e.text, "mods", e.mods); }
+        try check((try Keys::next()).kind == IN_NONE, "nothing after it");
+    }
+
+    void keys() {
+        try expect("a", 'a', 'a', 0, "a letter");
+        try expect("A", 'a', 'A', Keys::SHIFT, "a capital");
+        try expect("é", 0xe9, 0xe9, 0, "a letter of two bytes");
+        try expect("\e[97;1:1;97u", 'a', 'a', 0, "a letter, the Kitty way");
+        try expect("\e[97:65;2;65u", 'a', 'A', Keys::SHIFT, "a capital, the Kitty way");
+        try expect("\e[106;5u", 'j', 0, Keys::CTRL, "ctrl and j");
+        try expect("\n", 'j', 0, Keys::CTRL, "ctrl and j, the old way");
+        try expect("\r", Keys::ENTER, 0, 0, "enter");
+        try expect("\e[13;2u", Keys::ENTER, 0, Keys::SHIFT, "shift and enter");
+        try expect("\e[91;5u", '[', 0, Keys::CTRL, "ctrl and [");
+        try expect("\e[59;69u", ';', 0, Keys::CTRL, "caps lock changes nothing");
+        try expect("\e[A", Keys::UP, 0, 0, "up");
+        try expect("\e[1;5D", Keys::LEFT, 0, Keys::CTRL, "ctrl and left");
+        try expect("\eOB", Keys::DOWN, 0, 0, "down, in the other mode");
+        try expect("\e[3~", Keys::DELETE, 0, 0, "delete");
+        try expect("\e[6;1:2~", Keys::PAGE_DOWN, 0, 0, "page down, held");
+        try expect("\e[57400u", '1', '1', 0, "1 on the keypad");
+        try expect("\ex", 'x', 0, Keys::ALT, "alt and x, the old way");
+        try expect("\e[27u", Keys::ESCAPE, 0, 0, "escape");
+        try check((try key("\e[57441;2u")).kind == IN_NONE, "shift by itself is nothing");
+        Input e = try key("\e[97;1:3u");
+        try check(e.kind == IN_KEY && e.phase == KEY_UP && e.text == 0, "letting go");
+        e = try key("\e[0;1;128077:127997u");
+        try check(e.kind == IN_NONE || e.text == 0x1f44d, "two characters at once");
+        while ((try Keys::next()).kind != IN_NONE) { }
+        e = try key("\e[<0;5;3M");
+        try check(e.kind == IN_MOUSE && e.act == MOUSE_PRESS && e.button == 0 && e.row == 2 && e.col == 4, "a click");
+        e = try key("\e[<35;5;3M");
+        try check(e.kind == IN_MOUSE && e.act == MOUSE_MOVE && e.button == 3, "the mouse moves");
+        e = try key("\e[<65;5;3M");
+        try check(e.kind == IN_MOUSE && e.act == MOUSE_WHEEL && e.button == 1, "the wheel");
+        e = try key("\e[200~hello\n\e[31mthere");
+        try check(e.kind == IN_NONE, "half a paste");
+        e = try key("\e[201~z");
+        try check(e.kind == IN_PASTE && Keys::npaste == 16 && try Bytes::same(Keys::paste, 0, "hello\n\e[31mthere", 0, 16), "a paste");
+        e = try Keys::next();
+        try check(e.kind == IN_KEY && e.text == 'z', "and what was typed after it");
+        e = try key("\e[?2026;2$y");
+        try check(e.kind == IN_MODE && e.key == 2026 && e.text == 2, "the terminal says it knows a mode");
+        e = try key("\e_Gi=31,p=1;OK\e\\");
+        try check(e.kind == IN_GRAPHICS && e.key == 31 && try Bytes::same(Keys::said, 0, "Gi=31,p=1;OK", 0, 12), "a picture arrived");
+        e = try key("\e[6;20;10t");
+        try check(e.kind == IN_CELL && e.key == 20 && e.text == 10, "the size of a cell");
+        try check((try key("\e[1;")).kind == IN_NONE, "half a sequence");
+        e = try key("5C");
+        try check(e.kind == IN_KEY && e.key == Keys::RIGHT && e.mods == Keys::CTRL, "and its other half");
+    }
+
+    // ---- a small terminal ----
+
+    const int W = 40; const int H = 16;
+    Cell shown[H][W]; Cell looks; int row; int col; int first; int last; bool wrap; bool visible;
+
+    void put(int ch, int w) {
+        if (wrap || col + w > W) { print("WRONG wrapped at", row, col); bad++; wrap = false; col = 0; }
+        for (int i = 0; i < w; i++) {
+            if (try shown[row][col + i].ch == Screen::REST && col + i > 0) { try shown[row][col + i - 1].ch = ' '; }
+            if (col + i + 1 < W && try shown[row][col + i + 1].ch == Screen::REST) { try shown[row][col + i + 1].ch = ' '; }
+        }
+        Cell c = looks; c.ch = ch;
+        try shown[row][col] = c;
+        if (w == 2) { c.ch = Screen::REST; try shown[row][col + 1] = c; }
+        col += w;
+        if (col == W) { col = W - 1; wrap = true; }
+    }
+
+    void blank(int r, int c) { Cell none = looks; none.ch = ' '; none.fg = Screen::PLAIN; none.attr = 0; try shown[r][c] = none; }
+
+    void up(int n) {
+        for (int y = first; y <= last; y++) {
+            for (int x = 0; x < W; x++) { if (y + n <= last) { try shown[y][x] = try shown[y + n][x]; } else { try blank(y, x); } }
+        }
+    }
+    void down(int n) {
+        for (int y = last; y >= first; y--) {
+            for (int x = 0; x < W; x++) { if (y - n >= first) { try shown[y][x] = try shown[y - n][x]; } else { try blank(y, x); } }
+        }
+    }
+
+    void style(int[] num, int n) {
+        int i = 0;
+        while (i < n) {
+            int v = try num[i];
+            if (v == 0) { looks.fg = Screen::PLAIN; looks.bg = Screen::PLAIN; looks.attr = 0; }
+            else if (v == 1) { looks.attr |= Screen::BOLD; } else if (v == 2) { looks.attr |= Screen::DIM; } else if (v == 3) { looks.attr |= Screen::ITALIC; }
+            else if (v == 4) { looks.attr |= Screen::UNDER; } else if (v == 7) { looks.attr |= Screen::REVERSE; } else if (v == 9) { looks.attr |= Screen::STRIKE; }
+            else if (v == 39) { looks.fg = Screen::PLAIN; } else if (v == 49) { looks.bg = Screen::PLAIN; }
+            else if (v >= 30 && v < 38) { looks.fg = Screen::PALETTE + v - 30; } else if (v >= 40 && v < 48) { looks.bg = Screen::PALETTE + v - 40; }
+            else if (v >= 90 && v < 98) { looks.fg = Screen::PALETTE + v - 82; } else if (v >= 100 && v < 108) { looks.bg = Screen::PALETTE + v - 92; }
+            else if (v == 38 || v == 48) {
+                int c = 0;
+                if (try num[i + 1] == 5) { c = Screen::PALETTE + try num[i + 2]; i += 2; }
+                else { c = (try num[i + 2]) << 16 | (try num[i + 3]) << 8 | try num[i + 4]; i += 4; }
+                if (v == 38) { looks.fg = c; } else { looks.bg = c; }
+            } else { try check(false, "a style we know"); }
+            i++;
+        }
+    }
+
+    void play_back() {
+        int at = 0;
+        while (at < Screen::nout) {
+            if (try Screen::out[at] != 27) {
+                Glyph g = try Width::next(Screen::out, at, Screen::nout);
+                try put(try Screen::glyph(Screen::out, at, g), g.w);
+                at += g.n;
+                continue;
+            }
+            at += 2;
+            int num[16]; int n = 0; bool any = false; bool asked = false;
+            while (true) {
+                int c = try Screen::out[at];
+                at++;
+                if (c >= '0' && c <= '9') { try num[n] = (try num[n]) * 10 + c - '0'; any = true; continue; }
+                if (c == ';') { n++; continue; }
+                if (c == '?') { asked = true; continue; }
+                if (c == ' ') { continue; }
+                if (any || n > 0) { n++; }
+                int one = n > 0 ? num[0] : 1;
+                if (asked) { if (num[0] == 25) { visible = c == 'h'; } }
+                else if (c == 'H') { row = num[0] - 1; col = num[1] - 1; wrap = false; }
+                else if (c == 'm') { try style(num, n); }
+                else if (c == 'K') { for (int x = col; x < W; x++) { try blank(row, x); } }
+                else if (c == 'X') { for (int x = col; x < col + one; x++) { try blank(row, x); } }
+                else if (c == 'S') { try up(one); }
+                else if (c == 'T') { try down(one); }
+                else if (c == 'r') { first = n > 0 ? num[0] - 1 : 0; last = n > 0 ? num[1] - 1 : H - 1; row = 0; col = 0; wrap = false; }
+                else if (c != 'q') { try check(false, "a sequence we know"); }
+                break;
+            }
+        }
+    }
+
+    byte pieces[1024];
+    void grid() {
+        Screen::cols = W; Screen::rows = H; first = 0; last = H - 1;
+        int moves = 0; long bytes = 0; int offset = 1000;
+        int still[80];
+        for (int frame = 0; frame < 600 && bad < 5; frame++) {
+            try Screen::begin(frame % 200 < 150 ? 0x00050f : Screen::PLAIN);
+            Pen p;
+            // a chat that scrolls, beside a panel that does not
+            if (frame % 3 != 0) { offset += (try random(9)) - 4; }
+            int band_top = 2; int band_end = 13 - (frame % 40 < 20 ? 0 : 1);
+            Screen::band.top = band_top; Screen::band.bottom = band_end; Screen::band.left = 10; Screen::band.right = W;
+            try Screen::clip(band_top, 10, band_end, W);
+            for (int y = band_top; y < band_end; y++) {
+                int k = offset + y;
+                try Screen::ids[y] = k;
+                p.fg = k % 3 == 0 ? 0xff0000 + k : k % 3 == 1 ? Screen::PALETTE + 3 : Screen::PLAIN; p.attr = k % 5 == 0 ? Screen::BOLD : k % 7 == 0 ? Screen::UNDER : 0;
+                int n = try Bytes::put_number(pieces, 0, (long)k * 7919);
+                n = try Bytes::put(pieces, n, k % 4 == 0 ? " 日本語 é more" : k % 4 == 1 ? " some words that go on past the edge" : "");
+                try Screen::text(y, 9 + k % 3, pieces, 0, n, p);
+                if (k % 6 == 0) { try Screen::tint(y, 12, 9, 0x101030, 0); }
+            }
+            try Screen::unclip();
+            // now and then something on the panel or over the chat changes
+            if (try random(4) == 0) { int k = try random(80); try still[k] = try random(5); }
+            for (int i = 0; i < 80; i++) {
+                p.fg = 0x808080 + i; p.attr = 0; p.bg = i % 9 == 0 ? 0x030814 : Screen::SEE;
+                try Screen::say(i / 5, i % 5 * 2, try still[i] == 0 ? "ab" : try still[i] == 1 ? "語" : try still[i] == 2 ? "  " : try still[i] == 3 ? "x" : "🇵🇦", p);
+            }
+            if (frame % 50 > 40) { p.bg = 0x222222; try Screen::block(5, 15, 4, 12, p); try Screen::short_text(6, 14 + frame % 5, "over 語 everything", 0, 18, 9, p); }
+            try Screen::cursor(try random(H), try random(W), frame % 10 == 0 ? 0 : Screen::BAR);
+            try Screen::show();
+            if (Screen::moved != 0) { moves++; }
+            bytes += Screen::nout;
+            try play_back();
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    Cell a = try Screen::look(y, x); Cell b = try shown[y][x];
+                    if (a.ch != b.ch || a.bg != b.bg || a.attr != b.attr || (a.ch != ' ' && a.fg != b.fg)) {
+                        print("  frame", frame, "row", y, "column", x, "is", b.ch, b.fg, b.bg, b.attr, "not", a.ch, a.fg, a.bg, a.attr);
+                        try check(false, "a cell"); y = H; break;
+                    }
+                }
+            }
+            if (frame % 10 != 0) { if (row != Screen::cursor_row || col != Screen::cursor_col || !visible) { try check(false, "the cursor"); } }
+            else if (visible) { try check(false, "no cursor"); }
+            good++;
+        }
+        try check(moves > 100, "rows moved together");
+        print("  ", moves, "of 600 frames moved rows,", bytes / 600, "bytes a frame");
+        try Screen::begin(0); try Screen::show(); try Screen::begin(0); try Screen::show();
+        try same(Screen::nout, 0, "nothing changed, nothing sent");
+    }
+
+    pub void run() {
+        try widths();
+        try keys();
+        try grid();
+        print("screen:", good, "right,", bad, "wrong");
+    }
+}
+
+void init() { try Test::run(); }
+void tick() { quit(); }

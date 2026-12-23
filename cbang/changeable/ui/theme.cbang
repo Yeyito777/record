@@ -1,0 +1,53 @@
+// The colours of everything. Theme::ink(Theme::muted) is a pen that writes in one
+// over whatever background is there; Theme::on(Theme::text, Theme::selected) sets both.
+module Theme {
+    const int RED = 1 << 24 | 1; const int YELLOW = 1 << 24 | 3; const int BLUE = 1 << 24 | 4; const int MAGENTA = 1 << 24 | 5;     // the terminal's own
+    pub byte name[16];
+    // to write in
+    pub int accent; pub int text; pub int muted; pub int wrong; pub int warning; pub int success; pub int prompt; pub int tool; pub int command;
+    pub int normal; pub int insert; pub int visual;         // what the vim modes are shown in
+    pub int focused; pub int unfocused;                     // lines around the pane with the keyboard, and others
+    pub int found_text; pub int badge_text;
+    // to write on
+    pub int page; pub int top; pub int side; pub int side_selected; pub int line; pub int ping; pub int selected; pub int cursor; pub int found; pub int badge;
+
+    pub void use(const byte[] which) {
+        bool red = try Bytes::is(which, 0, try Bytes::length(which), "cerberus");
+        fill(name, 0);
+        copy(name, red ? "cerberus" : "whale");
+        text = red ? 0xe0e0e0 : 0xffffff; muted = red ? 0x666666 : 0x646464;
+        accent = red ? 0xd32f2f : 0x1d9bf0;
+        wrong = red ? 0xf44336 : RED; warning = red ? 0xffa726 : YELLOW; success = red ? 0x66bb6a : 0x50c878;
+        prompt = red ? 0xd32f2f : BLUE; tool = red ? 0xb06464 : MAGENTA; command = red ? 0xef9a9a : 0xaed6fe;
+        normal = red ? 0xd32f2f : 0x48cae4; insert = red ? 0xff6b6b : 0x2ec4b6; visual = red ? 0xb71c1c : 0xc792ea;
+        focused = red ? 0xd32f2f : 0x1c94e5; unfocused = 0x555555;
+        page = red ? 0x141414 : 0x00050f; top = accent;
+        side = red ? 0x1a1a1a : 0x030814; side_selected = red ? 0x333333 : 0x0f193c;
+        line = red ? 0x252525 : 0x090d35; ping = 0x090d35;
+        selected = red ? 0x4a4a4a : 0x4f5258; cursor = red ? 0xd32f2f : 0x48cae4;
+        found = 0xfce094; found_text = red ? 0x141414 : 0x00050f;
+        badge = red ? 0xb71c1c : RED; badge_text = 0xffffff;
+    }
+
+    pub Pen ink(int fg) { Pen p; p.fg = fg; return p; }
+    pub Pen on(int fg, int bg) { Pen p; p.fg = fg; p.bg = bg; return p; }
+    pub Pen with(Pen p, int attr) { p.attr |= attr; return p; }
+
+    // The colour somebody has where no role gives them one: always the same for the same person.
+    pub int person(long id) {
+        byte digits[24];
+        int n = try Bytes::put_number(digits, 0, id);
+        long h = 2166136261L;
+        for (int i = 0; i < n; i++) { h = ((h ^ try digits[i]) * 16777619L) & 0xffffffffL; }
+        int bases[] = { 0xffb86c, 0xbd93f9, 0x50fa7b, 0xff79c6, 0x8be9fd, 0xf1fa8c, 0xa6e3a1, 0xfab387 };
+        int base = try bases[(int)(h % 8)];
+        float tint = -0.18 + 0.03 * (float)((h / 8) % 16);
+        int out = 0;
+        for (int s = 16; s >= 0; s -= 8) {
+            float c = (float)(base >> s & 255);
+            c = tint < 0.0 ? c * (1.0 + tint) : c + (255.0 - c) * tint;
+            out = out << 8 | (int)floor(c + 0.5);
+        }
+        return out;
+    }
+}

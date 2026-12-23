@@ -1,9 +1,36 @@
 # dc in C!
 
-The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's language. The TypeScript in `../src` is the dc in use until this one replaces it.
+The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's language. The TypeScript in `../src` is the dc in use until this one replaces it, and what says how things should look and behave.
 
-- `changeable/lib/`: what Discord's protocols need and C! does not have. Each file starts with how to use it.
-  `inflate`, `hash`, `aead`, `x25519`, `signature`, `certificate`, `tls`, `http`, `websocket`, `json`.
-- `changeable/lib/system.cbang`: stand-ins for secure random bytes and UTC time, until C!'s floor has them.
-- `changeable/assets/roots.bin`: the trusted roots, written by `tools/roots`.
-- `./test`: every test, against Python's answers and local servers. `./test internet` asks real sites.
+- `./dc`: runs it on the real account. `./demo`: runs it on a fake Discord, nothing real in it; `./demo --nested NAME` in st on a nested screen.
+- `./test [NAME...]`: the tests, all at once. `./test internet` asks real sites and is left out unless named.
+- `changeable/lib/`: what Discord's protocols and the terminal need and C! does not have. Each file starts with how to use it.
+  Network: `inflate hash aead x25519 signature certificate tls http websocket json`. Terminal: `width screen keys`.
+- `changeable/discord/`: Discord without a screen. `model` is what we know, `discord` what can be asked for.
+- `changeable/ui/`: the screen. `app` puts the parts together and starts with how they meet.
+- `changeable/assets/roots.bin`: the trusted roots, written by `tools/roots`. `lib/widthtable.cbang` is written by `tools/widths`.
+
+## The parts of the screen
+
+| Part | Files in `changeable/ui/` | What it stands for in `../src` |
+|---|---|---|
+| Messages | `chat*`, `rich*` | `timeline embeds embedlayout markdown/ messageparts history* linkhint typing`, polls, stickers, threads, pins |
+| Sides | `side*`, `members*`, `actions*` | `sidebar memberlist notifications serveractions channels startingstate`, voice members, folders, pins, mutes |
+| Prompt | `prompt*`, `editor*`, `commands*`, `complete*`, `shortcuts` | `editor* autocomplete commands servercommands actions prompt* reactionprompt quickreactions emojis keybinds` |
+| Pictures | `pictures*`, `viewer*`, `open*`, `uploads*` | `terminalimage inlineimage* customemoji sidebaricons gifplayer video* imagemodal imageclipboard terminalclipboard openable discordmedia` |
+
+`app`, `theme`, `config`, `status`, `lib/` and `discord/` belong to everyone: keep changes there small and to the point, and push them early.
+
+## Things to know about C!
+
+`~/Workspace/active-development/cbang/LANGUAGE.md` is the reference, with `COLLECTIONS.md`, `MODULES.md`, `TASKS.md`. What bites:
+
+- Names: `in` and `depth` are reserved. A parameter or local may not share its name with any global or constant in the whole program, so keep state inside a `module`. `error` is a keyword.
+- Every call to a function of ours, every index that is not constant and every use of a handle needs `try` or `catch`, also inside call arguments and `print(...)`. `(int)(try h.x)`, `((try x) & y)`. A statement with a `catch` block takes no `try`.
+- No pointers and no function values: a registry (MODULES.md) is how many modules answer to one call. Arrays are passed as views; views cannot be kept or returned, `T x[*]` can only be a global and cannot be passed, and `?:` of two arrays cannot be passed either.
+- No `const` locals, no initial value for a `byte` local array (`copy(a, "text")`), `(byte)` around an `int` that goes into a byte, enums have no `<`.
+- Fixed arrays hold 16,777,216 elements at most, over all dimensions. A struct as a parameter or local is copied; big buffers are globals.
+- A tick may take about 20 million loop steps. What can be long is spread over ticks (see `ready.cbang`).
+- Without a terminal or window `time_ms()` counts ticks; `./test` runs those that have a server with `--fps 1000`, which keeps real time.
+- `print` goes to `binary/terminal.log` when dc runs in a terminal. An Error in a part shows there and at the bottom of the screen.
+- `cbang apply DIR` puts changed code into a running dc without losing anything. `cbang errors DIR` and `cbang perf DIR` tell how it is doing.

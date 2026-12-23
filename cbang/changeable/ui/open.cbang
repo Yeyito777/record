@@ -1,0 +1,4 @@
+// Handing links and files to the programs that open them.
+module Open {
+    pub void link(const byte[] url, int at, int n) { try App::tell("Links cannot be opened yet", TONE_WARNING); }
+}
