@@ -1,0 +1,375 @@
+// What the sidebar lists: servers and folders, and the channels, threads, people in
+// voice channels and direct messages of the one that is open. It is made anew only when
+// something changed; which row is selected goes by what it shows, not by its number.
+
+enum RowKind { ROW_NONE, ROW_SERVER, ROW_FOLDER, ROW_UP, ROW_CATEGORY, ROW_CHANNEL, ROW_VOICE, ROW_LINE, ROW_LOADING, ROW_OLDER }
+
+struct Row {
+    RowKind kind;
+    long id;                        // of what it shows; for somebody in a voice channel their own
+    long place;                     // the server it belongs to, or Rows::HOME
+    Guild@ guild; Channel@ channel; Folder@ folder; Voice@ voice;
+    int deep;                       // how far it is moved in
+    int pings;                      // the number on its badge
+    int older;                      // ROW_OLDER: how many
+    bool muted; bool open;
+    bool found;                     // a search is on, and it is one of what was looked for
+}
+
+struct Chosen { RowKind kind; long id; long place; }
+
+struct Leaf { Channel@ c; bool found; }                             // a channel to be listed
+struct Direct { Channel@ c; long key; bool pinned; double order; bool stays; }
+
+module Rows {
+    pub const long HOME = 1;                    // stands for a server's id where direct messages are meant
+    pub Row list[*];
+    pub int at; pub Chosen chosen;              // the selected one
+    // what is open
+    pub long server;                            // the server, or HOME; 0: none
+    pub long current;                           // the one last opened or closed, shown in bold
+    pub long shut[*];                           // categories that are closed
+    pub bool older;                             // the older chats are listed
+    pub Folder@ inside;                         // the folder that is shown by itself, where folders open that way
+    // how
+    pub bool tree; pub bool arrows; pub bool hidden_too; pub int recent;
+    pub byte seek[256]; pub int nseek;          // only what has this in its name is listed, if anything
+    int built; Channel@ built_chat; bool stirred = true;
+
+    Leaf leaves[*]; Channel@ groups[*]; Direct directs[*]; Leaf hits[*];
+    byte words[2048];
+
+    pub void stir() { stirred = true; Model::changed++; }
+
+    pub void settings() {
+        tree = !(try Config::is("sidebar.folders", "navigate"));
+        arrows = try Config::is("sidebar.arrows", "show");
+        hidden_too = try Config::yes("channels.showHidden", false);
+        recent = try Config::is("sidebar.recentChats", "all") ? 0 : try Config::number("sidebar.recentChats", 10);
+        try stir();
+    }
+
+    // Brings the list up to date. Everything that looks at it calls this first.
+    pub void fresh() {
+        if (!stirred && built == Model::changed && built_chat == App::chat) { return; }
+        if (built_chat != App::chat && alive(App::chat)) { current = try place_of(App::chat); }
+        stirred = false; built = Model::changed; built_chat = App::chat;
+        try resize(list, 0);
+        try tally();
+        try Folders::gather();
+        if (nseek > 0) { try search(); }
+        else {
+            if (!alive(inside)) { inside = null; }
+            if (!tree && inside != null) { Row r; r.kind = ROW_UP; try push(list, r); }
+            if (tree || inside == null) { try home(false); }
+            try level(tree ? null : inside, 0);
+        }
+        try find();
+    }
+
+    pub long place_of(Channel@ c) { Guild@ g = try c.guild; return alive(g) ? try g.id : HOME; }
+
+    // ---- selecting ----
+
+    pub bool stop(int i) { if (i < 0 || i >= len(list)) { return false; } RowKind k = try list[i].kind; return k != ROW_LINE && k != ROW_LOADING; }
+
+    pub int where(Chosen c) {
+        for (int i = 0; i < len(list); i++) { Row r = try list[i]; if (r.kind == c.kind && r.id == c.id && r.place == c.place) { return i; } }
+        return -1;
+    }
+
+    pub void pick(int i) {
+        if (i < 0 || i >= len(list)) { return; }
+        at = i;
+        Row r = try list[i];
+        if (chosen.kind == ROW_CHANNEL && chosen.place == HOME && chosen.id != r.id) { stirred = true; }      // it may have been listed only for being selected
+        chosen.kind = r.kind; chosen.id = r.id; chosen.place = r.place;
+    }
+    pub void seek_out(RowKind kind, long id, long place) { chosen.kind = kind; chosen.id = id; chosen.place = place; try stir(); try fresh(); }
+
+    // The selected row, or the nearest one there is instead.
+    void find() {
+        int i = chosen.kind == ROW_NONE ? -1 : try where(chosen);
+        if (i < 0) { i = try near(at); }
+        if (i < 0) { at = 0; return; }
+        try pick(i);
+    }
+    pub int near(int i) {
+        if (len(list) == 0) { return -1; }
+        i = i < 0 ? 0 : i >= len(list) ? len(list) - 1 : i;
+        for (int d = 0; d < len(list); d++) { if (try stop(i + d)) { return i + d; } if (try stop(i - d)) { return i - d; } }
+        return -1;
+    }
+
+    pub Row here() { try fresh(); Row none; return at < len(list) ? try list[at] : none; }
+
+    // The folder a row is listed in; null for none.
+    pub Folder@ holder(Row r) {
+        if (r.kind == ROW_FOLDER) { return alive(r.folder) ? try r.folder.up : null; }
+        if (r.place == HOME || r.place == 0) { return null; }
+        Folder@ f = try Folders::spot(r.place).folder;
+        return alive(f) ? f : null;
+    }
+
+    // ---- counting ----
+
+    // What is new for the user in a channel.
+    pub int news(Channel@ c) {
+        int n = try c.mentions;
+        if (n == 0 || try c.muted) { return 0; }
+        Channel@ up = try c.parent == 0 ? null : try Model::channel(try c.parent);
+        if (alive(up)) {
+            if (try up.muted) { return 0; }
+            up = try up.parent == 0 ? null : try Model::channel(try up.parent);
+            if (alive(up) && try up.muted) { return 0; }
+        }
+        return n;
+    }
+
+    int home_news;
+    void tally() {
+        for (Guild@ g in Guild) { try g.pings = 0; }
+        home_news = 0;
+        for (Channel@ c in Channel) {
+            if (try c.mentions == 0) { continue; }
+            int n = try news(c);
+            Guild@ g = try c.guild;
+            if (g == null) { home_news += n; } else if (alive(g)) { try g.pings += n; }
+        }
+    }
+
+    // ---- listing ----
+
+    void home(bool found) {
+        Row r; r.kind = ROW_SERVER; r.id = HOME; r.place = HOME; r.pings = home_news; r.open = server == HOME; r.found = found;
+        try push(list, r);
+        if (nseek == 0 && server == HOME) { try chats(1); }
+    }
+
+    depth(40) void level(Folder@ f, int deep) {
+        for (int i = 0; i < len(Folders::items); i++) {
+            Item t = try Folders::items[i];
+            if (t.up != f) { continue; }
+            if (t.kind == ROW_SERVER) { try one(t.guild, deep, false); if (server == t.id) { try leaves_of(t.guild); try branch(t.guild, deep); } continue; }
+            bool wide = tree && try t.folder.open;
+            try folder(t.folder, deep, wide, false);
+            if (wide) { try level(t.folder, deep + 1); }
+        }
+    }
+
+    void one(Guild@ g, int deep, bool found) {
+        Row r; r.kind = ROW_SERVER; r.id = try g.id; r.place = r.id; r.guild = g; r.deep = deep; r.muted = try g.muted;
+        r.pings = r.muted ? 0 : try g.pings; r.open = server == r.id; r.found = found;
+        try push(list, r);
+    }
+
+    void folder(Folder@ f, int deep, bool wide, bool found) {
+        Row r; r.kind = ROW_FOLDER; r.id = try f.id; r.folder = f; r.deep = deep; r.pings = wide ? 0 : try f.pings; r.open = wide; r.found = found;
+        try push(list, r);
+    }
+
+    bool listed(Channel@ c) {
+        if (try c.sort == SORT_CATEGORY || (try c.hidden && !hidden_too)) { return false; }
+        if (try c.sort != SORT_THREAD) { return true; }
+        return !(try c.archived) && (try c.joined || (alive(Model::me) && try c.owner == try Model::me.id));
+    }
+
+    // Threads by their last message, everything else as the server has it.
+    bool before(Channel@ a, Channel@ b) {
+        if (try a.sort == SORT_THREAD && try b.sort == SORT_THREAD && try a.last != try b.last) { return try a.last > try b.last; }
+        if (try a.position != try b.position) { return try a.position < try b.position; }
+        return try Letters::compare(try a.name, try b.name) < 0;
+    }
+
+    void leaf(Channel@ c, bool found) {
+        for (int i = 0; nseek > 0 && i < len(leaves); i++) { if (try leaves[i].c == c) { if (found) { try leaves[i].found = true; } return; } }
+        Leaf l; l.c = c; l.found = found;
+        try push(leaves, l);
+        int j = len(leaves) - 1;
+        while (j > 0 && try before(c, try leaves[j - 1].c)) { try leaves[j] = try leaves[j - 1]; j--; }
+        try leaves[j] = l;
+    }
+
+    void leaves_of(Guild@ g) {
+        try resize(leaves, 0); try resize(groups, 0);
+        for (Channel@ c in Channel) {
+            if (try c.guild != g) { continue; }
+            if (try listed(c)) { try leaf(c, false); }
+            else if (hidden_too && try c.sort == SORT_CATEGORY) { try group(c); }
+        }
+    }
+
+    void group(Channel@ c) {
+        for (int i = 0; i < len(groups); i++) { if (try groups[i] == c) { return; } }
+        try push(groups, c);
+        int j = len(groups) - 1;
+        while (j > 0 && try before(c, try groups[j - 1])) { try groups[j] = try groups[j - 1]; j--; }
+        try groups[j] = c;
+    }
+
+    // The channels in `leaves`: first those in no category, then threads whose channel is not there, then the categories.
+    void branch(Guild@ g, int deep) {
+        for (int i = 0; i < len(leaves); i++) {
+            Channel@ c = try leaves[i].c;
+            Channel@ up = try c.sort == SORT_THREAD || try c.parent == 0 ? null : try Model::channel(try c.parent);
+            if (alive(up) && try up.sort == SORT_CATEGORY) { try group(up); }
+        }
+        bool threads = false;
+        for (int i = 0; i < len(leaves); i++) { if (try leaves[i].c.sort == SORT_THREAD) { threads = true; } }
+        for (int i = 0; i < len(leaves); i++) {
+            Channel@ c = try leaves[i].c;
+            if (try c.sort != SORT_THREAD && !(try in_group(c))) { try stem(try leaves[i], deep + 1, threads); }
+        }
+        for (int i = 0; threads && i < len(leaves); i++) {
+            Leaf l = try leaves[i];
+            if (try l.c.sort != SORT_THREAD) { continue; }
+            bool with = false;
+            for (int k = 0; k < len(leaves) && !with; k++) { with = try leaves[k].c.id == try l.c.parent; }
+            if (!with) { try channel(l, deep + 1); }
+        }
+        for (int k = 0; k < len(groups); k++) {
+            Channel@ top = try groups[k];
+            Row r; r.kind = ROW_CATEGORY; r.id = try top.id; r.place = try g.id; r.guild = g; r.channel = top; r.deep = deep + 1; r.muted = try top.muted;
+            r.open = nseek > 0 || !(try closed(r.id));
+            try push(list, r);
+            for (int i = 0; r.open && i < len(leaves); i++) {
+                Channel@ c = try leaves[i].c;
+                if (try c.parent == r.id && try c.sort != SORT_THREAD) { try stem(try leaves[i], deep + 2, threads); }
+            }
+        }
+    }
+    bool in_group(Channel@ c) { long up = try c.parent; for (int i = 0; up != 0 && i < len(groups); i++) { if (try groups[i].id == up) { return true; } } return false; }
+
+    pub bool closed(long id) { for (int i = 0; i < len(shut); i++) { if (try shut[i] == id) { return true; } } return false; }
+    pub void close(long id, bool yes) {
+        if (try closed(id) == yes) { return; }
+        if (yes) { try push(shut, id); return; }
+        int n = 0;
+        for (int i = 0; i < len(shut); i++) { if (try shut[i] != id) { try shut[n] = try shut[i]; n++; } }
+        try resize(shut, n);
+    }
+
+    // A channel with its threads.
+    void stem(Leaf l, int deep, bool threads) {
+        try channel(l, deep);
+        for (int i = 0; threads && i < len(leaves); i++) {
+            Leaf t = try leaves[i];
+            if (try t.c.sort == SORT_THREAD && try t.c.parent == try l.c.id) { try channel(t, deep + 1); }
+        }
+    }
+
+    // A channel with who is in it.
+    void channel(Leaf l, int deep) {
+        Channel@ c = l.c;
+        Row r; r.kind = ROW_CHANNEL; r.id = try c.id; r.channel = c; r.guild = try c.guild; r.place = r.guild == null ? HOME : try r.guild.id;
+        r.deep = deep; r.muted = try c.muted; r.pings = try news(c); r.found = l.found;
+        try push(list, r);
+        if (try c.sort != SORT_VOICE) { return; }
+        int first = len(list);
+        for (Voice@ v in Voice) {
+            if (try v.channel != c || !alive(try v.user)) { continue; }
+            Row p; p.kind = ROW_VOICE; p.id = try v.user.id; p.place = r.place; p.channel = c; p.guild = r.guild; p.voice = v; p.deep = deep + 1;
+            try push(list, p);
+            int j = len(list) - 1;
+            while (j > first && try sooner(v, try list[j - 1].voice)) { try list[j] = try list[j - 1]; j--; }
+            try list[j] = p;
+        }
+    }
+    bool sooner(Voice@ a, Voice@ b) {                       // ourselves first, then by name
+        if (try a.user == Model::me || try b.user == Model::me) { return try a.user == Model::me; }
+        return try Letters::compare(try name_text(a), try name_text(b)) < 0;
+    }
+    int name_text(Voice@ v) { User@ u = try v.user; return try u.shown != 0 ? try u.shown : try u.name; }
+
+    // Direct messages: the pinned ones as they were arranged, then the others with the newest first.
+    void direct(Channel@ c, bool stays) {
+        Spot s = try Folders::spot(try c.id);
+        Direct d; d.c = c; d.pinned = s.pinned; d.order = s.order; d.key = try Model::recent(c); d.stays = stays;
+        long moved = s.recent == 0 ? 0L : (s.recent - 1420070400000L) << 22;
+        if (moved > d.key) { d.key = moved; }
+        try push(directs, d);
+        int j = len(directs) - 1;
+        while (j > 0) {
+            Direct o = try directs[j - 1];
+            bool first = d.pinned != o.pinned ? d.pinned : d.pinned ? d.order < o.order : d.key > o.key;
+            if (!first) { break; }
+            try directs[j] = o; j--;
+        }
+        try directs[j] = d;
+    }
+
+    void chats(int deep) {
+        try resize(directs, 0);
+        for (Channel@ c in Channel) {
+            if (try c.guild == null) { try direct(c, c == App::chat || (chosen.kind == ROW_CHANNEL && chosen.id == try c.id)); }
+        }
+        for (Voice@ v in Voice) { for (int i = 0; try v.guild == null && i < len(directs); i++) { if (try directs[i].c == try v.channel) { try directs[i].stays = true; } } }
+        if (len(directs) == 0 && (Ready::busy || Live::state == LIVE_FINDING || Live::state == LIVE_JOINING)) {
+            Row r; r.kind = ROW_LOADING; r.place = HOME; r.deep = deep; try push(list, r);
+            return;
+        }
+        try lay_out(deep, recent);
+    }
+
+    // Lists `directs`, of the ones not pinned only so many: the rest waits behind a row that says how many they are. 0: all.
+    void lay_out(int deep, int most) {
+        int rest = 0; int hold = 0; int behind = 0; int i = 0;
+        Row d;
+        while (i < len(directs) && try directs[i].pinned) { try chat(i, deep); i++; }
+        if (i > 0 && i < len(directs)) { d.kind = ROW_LINE; d.place = HOME; d.deep = deep; try push(list, d); }
+        int first = i;
+        for (; i < len(directs); i++) {
+            if (most == 0 || i - first < most || (!older && try directs[i].stays)) { try chat(i, deep); }
+            else { rest++; behind += try news(try directs[i].c); }
+        }
+        if (rest == 0) { return; }
+        Row r; r.kind = ROW_OLDER; r.id = HOME; r.place = HOME; r.deep = deep; r.older = rest; r.pings = older ? 0 : behind; r.open = older;
+        try push(list, r);
+        for (i = first + most; older && i < len(directs); i++) { try chat(i, deep); }
+    }
+    void chat(int i, int deep) { Leaf l; l.c = try directs[i].c; l.found = nseek > 0; try channel(l, deep); }
+
+    // ---- searching ----
+
+    bool has(int n) {
+        try Letters::small(words, n);
+        for (int i = 0; i + nseek <= n; i++) { if (try words[i] == seek[0] && try Bytes::same(words, i, seek, 0, nseek)) { return true; } }
+        return false;
+    }
+
+    // Folders, servers and channels with `seek` in their name, each below what it is in.
+    void search() {
+        for (int i = 0; i < len(Folders::items); i++) {
+            Item t = try Folders::items[i];
+            if (t.kind == ROW_FOLDER && try has(try Store::get(t.name, words, 0, len(words)))) { try folder(t.folder, 0, false, true); }
+        }
+        try resize(hits, 0); try resize(directs, 0);
+        for (Channel@ c in Channel) {
+            if (!(try listed(c)) || !(try has(try Model::channel_name(c, words, 0, len(words))))) { continue; }
+            if (try c.guild == null) { try direct(c, false); } else { Leaf l; l.c = c; l.found = true; try push(hits, l); }
+        }
+        bool named = try has(try Bytes::put(words, 0, "Direct Messages"));
+        if (named || len(directs) > 0) {
+            try home(named);
+            if (named && server == HOME) { try resize(directs, 0); try chats(1); } else { try lay_out(1, 0); }
+        }
+        for (int i = 0; i < len(Folders::items); i++) {
+            Item t = try Folders::items[i];
+            if (t.kind != ROW_SERVER) { continue; }
+            named = try has(try Store::get(t.name, words, 0, len(words)));
+            bool all = named && server == t.id;
+            try resize(leaves, 0); try resize(groups, 0);
+            if (all) { try leaves_of(t.guild); }
+            for (int k = 0; !all && k < len(hits); k++) {
+                Leaf l = try hits[k];
+                if (try l.c.guild != t.guild) { continue; }
+                try leaf(l.c, true);
+                Channel@ up = try l.c.sort == SORT_THREAD ? try Model::channel(try l.c.parent) : null;
+                if (alive(up) && try listed(up)) { try leaf(up, false); }
+            }
+            if (!named && len(leaves) == 0) { continue; }
+            try one(t.guild, 0, named);
+            if (len(leaves) > 0) { try branch(t.guild, 0); }
+        }
+    }
+}

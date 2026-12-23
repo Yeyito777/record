@@ -104,7 +104,8 @@ module Ready {
         Model::changed++;
     }
 
-    long key_id(const Json1[] list, const byte[] src, int v) {
+    // The id that is a member's name.
+    pub long key_id(const Json1[] list, const byte[] src, int v) {
         long id = 0;
         for (int i = 0; i < try list[v].key_n; i++) {
             int digit = try src[try list[v].key_at + i] - '0';

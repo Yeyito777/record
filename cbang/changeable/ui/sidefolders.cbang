@@ -1,0 +1,552 @@
+// The user's own folders of servers, and where in the sidebar servers and chats were put.
+// Discord knows nothing of these: they are kept in our settings, and the first time
+// they are taken from the files of the client before this one.
+
+struct Folder {
+    int id; int name; Folder@ up; bool pinned; double order; bool open;
+    int servers; int pings;         // in it and in the folders in it, as last counted
+    int pins; int rest;             // while its rows are numbered
+}
+
+// Where a server or a direct message was put.
+struct Spot {
+    long id;
+    Folder@ folder;                 // of a server; null: in none
+    bool pinned;
+    double order;                   // among those beside it that are pinned too, or are not
+    long recent;                    // of a chat: when it was unpinned (utc_ms), which counts as activity
+}
+
+// A server or folder as something that can be moved.
+struct Item { RowKind kind; long id; Folder@ folder; Guild@ guild; Folder@ up; bool pinned; double order; int name; }
+
+module Folders {
+    Spot spots[*];                          // in the order of their ids
+    pub Item items[*];                      // all servers and folders: pinned ones first, then by their order
+    int made;                               // the number of the last folder
+    byte one[1024]; byte other[1024];
+    byte raw[1048576]; Json1 parts[60000]; JsonReader@ reader;
+    byte out[1048576];
+
+    // ---- looking ----
+
+    int find(long id) {                     // the first one that is not before it
+        int low = 0; int high = len(spots);
+        while (low < high) { int mid = (low + high) / 2; if (try spots[mid].id < id) { low = mid + 1; } else { high = mid; } }
+        return low;
+    }
+
+    pub Spot spot(long id) {
+        Spot none; none.id = id;
+        int i = try find(id);
+        return i < len(spots) && try spots[i].id == id ? try spots[i] : none;
+    }
+
+    pub void put(Spot s) {
+        int i = try find(s.id);
+        if (i == len(spots) || try spots[i].id != s.id) {
+            try push(spots, s);
+            for (int k = len(spots) - 1; k > i; k--) { try spots[k] = try spots[k - 1]; }
+        }
+        try spots[i] = s;
+    }
+
+    // Whether a folder is another one or somewhere in it.
+    pub bool within(Folder@ f, Folder@ outer) {
+        for (int i = 0; i < 64 && alive(f); i++) { if (f == outer) { return true; } f = try f.up; }
+        return false;
+    }
+
+    // "Games/Old". Returns where it ends.
+    pub depth(64) int path(Folder@ f, byte[] dst, int at, int limit) {
+        if (!alive(f)) { return at; }
+        if (alive(try f.up)) { at = try path(try f.up, dst, at, limit); if (at < limit) { try dst[at] = '/'; at++; } }
+        return try Store::get(try f.name, dst, at, limit);
+    }
+
+    // Whether what is in it is on screen: it and all it is in are open.
+    pub bool shown(Folder@ f) {
+        for (int i = 0; i < 64 && alive(f); i++) { if (!(try f.open)) { return false; } f = try f.up; }
+        return true;
+    }
+    pub void reveal(Folder@ f) { for (int i = 0; i < 64 && alive(f); i++) { try f.open = true; f = try f.up; } }
+
+    bool before(Item a, Item b) {
+        if (a.pinned != b.pinned) { return a.pinned; }
+        if (a.order != b.order) { return a.order < b.order; }
+        return try Letters::compare(a.name, b.name) < 0;
+    }
+
+    // Lists all servers and folders. The first server ever seen without a spot goes where Discord has it.
+    pub void gather() {
+        try resize(items, 0);
+        for (Folder@ f in Folder) {
+            if (!alive(try f.up) || try within(try f.up, f)) { try f.up = null; }
+            Item t; t.kind = ROW_FOLDER; t.id = try f.id; t.folder = f; t.up = try f.up; t.pinned = try f.pinned; t.order = try f.order; t.name = try f.name;
+            try push(items, t);
+            try f.servers = 0; try f.pings = 0;
+        }
+        for (Guild@ g in Guild) {
+            Item t; t.kind = ROW_SERVER; t.id = try g.id; t.guild = g; t.name = try g.name;
+            int i = try find(t.id);
+            if (i < len(spots) && try spots[i].id == t.id) {
+                Spot s = try spots[i];
+                t.up = alive(s.folder) ? s.folder : null; t.pinned = s.pinned; t.order = s.order;
+            } else { t.order = (double)(try g.place); }
+            try push(items, t);
+            Folder@ f = t.up;
+            for (int k = 0; k < 64 && f != null; k++) { try f.servers += 1; if (!(try g.muted)) { try f.pings += try g.pings; } f = try f.up; }
+        }
+        for (int i = 1; i < len(items); i++) {
+            Item t = try items[i]; int j = i;
+            while (j > 0 && try before(t, try items[j - 1])) { try items[j] = try items[j - 1]; j--; }
+            if (j != i) { try items[j] = t; }
+        }
+    }
+
+    pub Item item(RowKind kind, long id) {
+        for (int i = 0; i < len(items); i++) { if (try items[i].id == id && try items[i].kind == kind) { return try items[i]; } }
+        Item none; return none;
+    }
+
+    // ---- changing ----
+
+    void set(Item t) {
+        if (t.kind == ROW_FOLDER) { try t.folder.up = t.up; try t.folder.pinned = t.pinned; try t.folder.order = t.order; return; }
+        Spot s = try spot(t.id);
+        s.folder = t.up; s.pinned = t.pinned; s.order = t.order;
+        try put(s);
+    }
+
+    // Numbers everything 0, 1, 2 in the order it has now.
+    void number() {
+        try gather();
+        int pins = 0; int rest = 0;
+        for (Folder@ f in Folder) { try f.pins = 0; try f.rest = 0; }
+        for (int i = 0; i < len(items); i++) {
+            Item t = try items[i];
+            int n;
+            if (t.up == null) { n = t.pinned ? pins : rest; if (t.pinned) { pins++; } else { rest++; } }
+            else if (t.pinned) { n = try t.up.pins; try t.up.pins += 1; }
+            else { n = try t.up.rest; try t.up.rest += 1; }
+            t.order = (double)n;
+            try items[i] = t;
+            try set(t);
+        }
+    }
+    pub void settle() { try number(); try save(); try Rows::stir(); }
+
+    Item held[*];                           // what is being moved, from the top down
+    pub void hold_none() { try resize(held, 0); }
+    pub void hold(Item t) { try push(held, t); }
+    pub int holding() { return len(held); }
+    pub Item holds(int i) { return try held[i]; }
+
+    // Puts what is held into a folder (null: none), before something there, or else on top. Pins are taken off.
+    pub bool move(Folder@ to, RowKind kind, long id) {
+        int n = 0;
+        for (int i = 0; i < len(held); i++) {
+            Item t = try held[i];
+            if (t.kind == ROW_FOLDER ? alive(t.folder) && !(try within(to, t.folder)) : t.kind == ROW_SERVER && alive(t.guild)) { try held[n] = t; n++; }
+        }
+        try resize(held, n);
+        if (n == 0) { return false; }
+        try number();
+        double low = 0; double high = 0; bool some = false; bool found = false;
+        for (int i = 0; i < len(items); i++) {
+            Item t = try items[i];
+            if (t.up != to || t.pinned || try is_held(t)) { continue; }
+            if (t.kind == kind && t.id == id) { high = t.order; found = true; break; }
+            low = t.order; some = true;
+        }
+        if (!found) {
+            some = false; high = 0;
+            for (int i = 0; i < len(items); i++) { Item t = try items[i]; if (t.up == to && !t.pinned && !(try is_held(t))) { high = t.order; break; } }
+        }
+        double gap = some ? (high - low) / (double)(n + 1) catch 1.0d : 1.0d;
+        for (int i = 0; i < n; i++) {
+            Item t = try held[i];
+            t.up = to; t.pinned = false;
+            t.order = some ? low + gap * (double)(i + 1) : high - (double)(n - i);
+            try set(t);
+        }
+        return true;
+    }
+    bool is_held(Item t) { for (int i = 0; i < len(held); i++) { if (try held[i].id == t.id && try held[i].kind == t.kind) { return true; } } return false; }
+
+    // Moves what is held one up (-1), one down (1) or to the top (0) among those beside it. It must be in one piece.
+    pub bool shift(int by) {
+        if (len(held) == 0) { return false; }
+        try number();
+        Item lead = try item(try held[0].kind, try held[0].id);
+        int first = -1; int last = -1; int met = 0; int over = -1; int under = -1; int top = -1;
+        for (int i = 0; i < len(items); i++) {
+            Item t = try items[i];
+            if (t.up != lead.up || t.pinned != lead.pinned) { continue; }
+            if (top < 0) { top = i; }
+            if (try is_held(t)) { if (first < 0) { first = i; } last = i; met++; }
+            else if (first < 0) { over = i; }
+            else if (under < 0) { under = i; }
+        }
+        if (met != len(held) || (by <= 0 && over < 0) || (by > 0 && under < 0)) { return false; }
+        double step = 0.5d / (double)(met + 1) catch 0.1d;
+        double from = by > 0 ? try items[under].order : by < 0 ? try items[over].order - 0.5d : try items[top].order - 0.5d;
+        int n = 0;
+        for (int i = first; i <= last; i++) {
+            Item t = try items[i];
+            if (t.up != lead.up || t.pinned != lead.pinned || !(try is_held(t))) { continue; }
+            n++;
+            t.order = from + step * (double)n;
+            try set(t);
+        }
+        try settle();
+        return true;
+    }
+
+    // Makes a folder, with what is held in it if there is something.
+    pub Folder@ make(const byte[] words, int n, Folder@ up) {
+        try number();
+        Folder@ f = try new Folder;
+        made++;
+        try f.id = made; try f.name = try Store::put(words, 0, n); try f.up = up;
+        double low = 0; bool pinned = true; bool beside = false; double top = 0;
+        for (int i = 0; i < len(items); i++) {
+            Item t = try items[i];
+            if (t.up != up) { continue; }
+            if (try is_held(t)) { if (!beside || t.order < low) { low = t.order; } beside = true; pinned = pinned && t.pinned; }
+            if (!t.pinned && t.order < top) { top = t.order; }
+        }
+        try f.pinned = beside && pinned;
+        try f.order = beside ? low : top - 1.0d;
+        if (len(held) > 0) { try move(f, ROW_NONE, 0); }
+        try settle();
+        return f;
+    }
+
+    // Takes a folder away and leaves what is in it where it was.
+    pub void unwrap(Folder@ f) {
+        try resize(held, 0);
+        try gather();
+        for (int i = 0; i < len(items); i++) { if (try items[i].up == f) { try push(held, try items[i]); } }
+        // after the folder, as a pinned one has nothing unpinned before it
+        if (len(held) > 0) { try move(try f.up, ROW_FOLDER, try f.id); }
+        try Store::drop(try f.name);
+        try free f;
+        try settle();
+    }
+
+    pub void rename(Folder@ f, const byte[] words, int n) {
+        try Store::drop(try f.name);
+        try f.name = try Store::put(words, 0, n);
+        try settle();
+    }
+
+    // Pins a chat, last of the pinned ones; or takes the pin off, which counts as activity in it.
+    pub void pin(long id) {
+        Spot s = try spot(id);
+        s.pinned = !s.pinned; s.order = 0; s.recent = s.pinned ? 0 : utc_ms();
+        if (s.pinned) {
+            for (Channel@ c in Channel) {
+                if (try c.guild != null || try c.id == id) { continue; }
+                Spot o = try spot(try c.id);
+                if (o.pinned && o.order >= s.order) { s.order = o.order + 1.0d; }
+            }
+        }
+        try put(s);
+        try save();
+        try Rows::stir();
+    }
+
+    // Has two chats change places.
+    pub void swap(long a, long b) {
+        Spot x = try spot(a); Spot y = try spot(b);
+        double was = x.order; x.order = y.order; y.order = was;
+        try put(x); try put(y);
+    }
+
+    // ---- keeping ----
+
+    long account;                           // whose these are
+
+    int name_of(byte[] dst) { int at = try Bytes::put(dst, 0, "sidebar.layout."); return try Bytes::put_number(dst, at, account); }
+
+    int real(int at, double x) {            // two places are plenty
+        long whole = (long)floor(x * 100.0d + 0.5d);
+        if (whole < 0) { try out[at] = '-'; at++; whole = -whole; }
+        at = try Bytes::put_number(out, at, whole / 100);
+        if (whole % 100 != 0) { try out[at] = '.'; try out[at + 1] = (byte)('0' + whole / 10 % 10); try out[at + 2] = (byte)('0' + whole % 10); at += 3; }
+        return at;
+    }
+
+    pub void save() {
+        if (account == 0) { return; }
+        int at = try Bytes::put(out, 0, "{\"folders\":[");
+        bool some = false;
+        for (Folder@ f in Folder) {
+            at = try Bytes::put(out, at, some ? ",{\"id\":" : "{\"id\":"); some = true;
+            at = try Bytes::put_number(out, at, try f.id);
+            at = try Bytes::put(out, at, ",\"name\":");
+            int n = try Store::get(try f.name, one, 0, len(one));
+            at = try Json::put(out, at, one, 0, n);
+            if (alive(try f.up)) { at = try Bytes::put(out, at, ",\"in\":"); at = try Bytes::put_number(out, at, try f.up.id); }
+            if (try f.pinned) { at = try Bytes::put(out, at, ",\"pinned\":true"); }
+            if (try f.open) { at = try Bytes::put(out, at, ",\"open\":true"); }
+            at = try Bytes::put(out, at, ",\"order\":");
+            at = try real(at, try f.order);
+            at = try Bytes::put(out, at, "}");
+        }
+        at = try Bytes::put(out, at, "],\"spots\":[");
+        some = false;
+        for (int i = 0; i < len(spots); i++) {
+            Spot s = try spots[i];
+            at = try Bytes::put(out, at, some ? ",{\"id\":\"" : "{\"id\":\""); some = true;
+            at = try Bytes::put_number(out, at, s.id);
+            at = try Bytes::put(out, at, "\"");
+            if (alive(s.folder)) { at = try Bytes::put(out, at, ",\"in\":"); at = try Bytes::put_number(out, at, try s.folder.id); }
+            if (s.pinned) { at = try Bytes::put(out, at, ",\"pinned\":true"); }
+            if (s.recent != 0) { at = try Bytes::put(out, at, ",\"recent\":"); at = try Bytes::put_number(out, at, s.recent); }
+            at = try Bytes::put(out, at, ",\"order\":");
+            at = try real(at, s.order);
+            at = try Bytes::put(out, at, "}");
+        }
+        at = try Bytes::put(out, at, "]}");
+        byte key[64];
+        int k = try name_of(key);
+        try Config::keep_json(key, out, at);
+    }
+
+    bool parse(int n) {
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        return try Json::parse(reader, raw, parts, len(parts));
+    }
+
+    // Reads those of an account.
+    pub void load(long id) {
+        if (account == id) { return; }
+        account = id;
+        for (Folder@ f in Folder) { try Store::drop(try f.name); try free f; }
+        try resize(spots, 0);
+        made = 0;
+        byte key[64];
+        try name_of(key);
+        int n = try Config::json(key, raw);
+        if (n > 0 && try parse(n)) { try ours(); } else { try theirs(); }
+        try Rows::stir();
+    }
+
+    Folder@ numbered(int id) { for (Folder@ f in Folder) { if (try f.id == id) { return f; } } return null; }
+    int part(int v, const byte[] name) { return try Json::get(parts, raw, v, name); }
+
+    void ours() {
+        int each = try Json::first(parts, try part(1, "folders"));
+        while (each != 0) {
+            Folder@ f = try new Folder;
+            try f.id = try Json::number(parts, raw, try part(each, "id"));
+            int n = try Json::text(parts, raw, try part(each, "name"), one, 0, len(one));
+            try f.name = try Store::put(one, 0, n);
+            try f.pinned = try Json::yes(parts, try part(each, "pinned"));
+            try f.open = try Json::yes(parts, try part(each, "open"));
+            try f.order = try Json::real(parts, raw, try part(each, "order"));
+            if (try f.id > made) { made = try f.id; }
+            each = try Json::next(parts, each);
+        }
+        each = try Json::first(parts, try part(1, "folders"));
+        while (each != 0) {
+            Folder@ f = try numbered(try Json::number(parts, raw, try part(each, "id")));
+            int up = try Json::number(parts, raw, try part(each, "in"));
+            if (up != 0 && alive(f)) { try f.up = try numbered(up); }
+            each = try Json::next(parts, each);
+        }
+        each = try Json::first(parts, try part(1, "spots"));
+        while (each != 0) {
+            Spot s;
+            s.id = try Json::id(parts, raw, try part(each, "id"));
+            int up = try Json::number(parts, raw, try part(each, "in"));
+            if (up != 0) { s.folder = try numbered(up); }
+            s.pinned = try Json::yes(parts, try part(each, "pinned"));
+            s.order = try Json::real(parts, raw, try part(each, "order"));
+            s.recent = try Json::id(parts, raw, try part(each, "recent"));
+            try put(s);
+            each = try Json::next(parts, each);
+        }
+    }
+
+    // ---- from the client before this one ----
+
+    // Reads a file of the account beside config.json into `raw`; false if it is not there.
+    bool open(const byte[] file) {
+        byte rest[128]; byte where[1200];
+        int at = try Bytes::put(rest, 0, "accounts/");
+        at = try Bytes::put_number(rest, at, account);
+        at = try Bytes::put(rest, at, "/");
+        try Bytes::put(rest, at, file);
+        try Config::beside(where, rest);
+        return try whole(where);
+    }
+
+    bool whole(const byte[] where) {
+        int size = (int)(disk_size(where) catch 0L);
+        if (size <= 0 || size > len(raw)) { return false; }
+        int at = 0;
+        while (at < size) { int n = try disk_read(where, at, out); if (n == 0) { break; } try Bytes::move(raw, at, out, 0, n); at += n; }
+        return try parse(at);
+    }
+
+    // There a folder is known by a text. `one` holds it.
+    int lists; int lists_n;                 // the array of folders, and how many we made of them
+    Folder@ called(int v) {
+        if (try parts[v].kind != JSON_TEXT) { return null; }
+        int n = 0;
+        int each = try Json::first(parts, lists);
+        while (each != 0) {
+            n++;
+            int id = try part(each, "id");
+            if (try parts[id].n == try parts[v].n && try Bytes::same(raw, try parts[id].at, raw, try parts[v].at, try parts[v].n)) { return try numbered(n); }
+            each = try Json::next(parts, each);
+        }
+        return null;
+    }
+
+    void theirs() {
+        if (try open("server-folders.json")) {
+            int all = try part(1, "layout");
+            lists = try part(all, "folders");
+            int each = try Json::first(parts, lists);
+            while (each != 0) {
+                made++;
+                Folder@ f = try new Folder;
+                try f.id = made;
+                int n = try Json::text(parts, raw, try part(each, "name"), one, 0, len(one));
+                try f.name = try Store::put(one, 0, n);
+                try f.pinned = try Json::yes(parts, try part(each, "pinned"));
+                try f.order = try Json::real(parts, raw, try part(each, "sortOrder"));
+                each = try Json::next(parts, each);
+            }
+            each = try Json::first(parts, lists);
+            int k = 0;
+            while (each != 0) { k++; Folder@ f = try numbered(k); try f.up = try called(try part(each, "parentId")); each = try Json::next(parts, each); }
+            each = try Json::first(parts, try part(all, "expandedFolderIds"));
+            while (each != 0) { Folder@ f = try called(each); if (alive(f)) { try f.open = true; } each = try Json::next(parts, each); }
+            each = try Json::first(parts, try part(all, "guildPlacements"));
+            while (each != 0) {
+                Spot s; s.id = try Ready::key_id(parts, raw, each);
+                s.folder = try called(try part(each, "folderId"));
+                s.pinned = try Json::yes(parts, try part(each, "pinned"));
+                s.order = try Json::real(parts, raw, try part(each, "sortOrder"));
+                if (alive(try Model::guild(s.id))) { try put(s); }
+                each = try Json::next(parts, each);
+            }
+        }
+        if (try open("private-channel-layout.json")) {
+            int each = try Json::first(parts, try part(try part(1, "layout"), "@me::dms"));
+            while (each != 0) {
+                Spot s; s.id = try Ready::key_id(parts, raw, each);
+                s.pinned = try Json::yes(parts, try part(each, "pinned"));
+                s.order = try Json::real(parts, raw, try part(each, "sortOrder"));
+                s.recent = (long)(try Json::real(parts, raw, try part(each, "recentAt")));
+                if (s.pinned || s.recent != 0) { try put(s); }
+                each = try Json::next(parts, each);
+            }
+        }
+    }
+
+    // What was open when that client last ended: its text in `raw`, for SideKept.
+    pub bool ending(byte[] dst) {
+        byte where[1200];
+        try Config::beside(where, "storage/tui-state.json");
+        int size = (int)(disk_size(where) catch 0L);
+        if (size <= 0 || size > len(dst)) { return false; }
+        int at = 0;
+        while (at < size) { int n = try disk_read(where, at, out); if (n == 0) { break; } try Bytes::move(dst, at, out, 0, n); at += n; }
+        return true;
+    }
+}
+
+// Letters and words as far as sorting, searching and initials need them.
+module Letters {
+    byte a_text[1024]; byte b_text[1024];
+
+    // The small letter of a capital one, for the alphabets that have them side by side.
+    pub int lower(int c) {
+        if (c < 128) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+        if ((c >= 0xc0 && c <= 0xde && c != 0xd7) || (c >= 0x391 && c <= 0x3a9) || (c >= 0x410 && c <= 0x42f)) { return c + 32; }
+        if (c >= 0x400 && c <= 0x40f) { return c + 80; }
+        if ((c >= 0x100 && c <= 0x137) || (c >= 0x14a && c <= 0x177) || (c >= 0x460 && c <= 0x481) || (c >= 0x1e00 && c <= 0x1eff)) { return c | 1; }
+        if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17e)) { return (c & 1) == 1 ? c + 1 : c; }
+        return c;
+    }
+    int upper(int c) {
+        if (c >= 'a' && c <= 'z') { return c - 32; }
+        if (c < 128) { return c; }
+        if (c != 0xdf && c != 0xf7 && c != 0xff && try lower(c - 32) == c) { return c - 32; }
+        if (c >= 0x450 && c <= 0x45f) { return c - 80; }
+        return try lower(c - 1) == c ? c - 1 : c;
+    }
+
+    // Makes a whole text small, in place. None of these letters changes its length.
+    pub void small(byte[] text, int n) {
+        int i = 0;
+        while (i < n) {
+            int g = try Width::read(text, i, n);
+            int c = g & 0xffffff; int l = try lower(c);
+            if (l != c) { try Width::put(text, i, l); }
+            i += g >> 24;
+        }
+    }
+
+    // Two texts of the Store as names in a list: below 0 if the first comes first.
+    pub int compare(int a, int b) {
+        int n = try Store::get(a, a_text, 0, len(a_text)); int m = try Store::get(b, b_text, 0, len(b_text));
+        try small(a_text, n); try small(b_text, m);
+        for (int i = 0; i < n && i < m; i++) { int d = (int)(try a_text[i]) - try b_text[i]; if (d != 0) { return d; } }
+        return n - m;
+    }
+
+    bool digit(int c) { return c >= '0' && c <= '9'; }
+    bool letter(int c) {
+        if (c < 128) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
+        return c == 0xaa || c == 0xb5 || c == 0xba || (c >= 0xc0 && c < 0x2b0 && c != 0xd7 && c != 0xf7) || (c >= 0x370 && c < 0x530 && c != 0x37e && c != 0x387)
+            || (c >= 0x531 && c < 0x589 && c != 0x55a) || (c >= 0x5d0 && c < 0x5eb) || (c >= 0x620 && c < 0x64b) || (c >= 0x904 && c < 0xe50) || (c >= 0x10a0 && c < 0x1200)
+            || (c >= 0x1e00 && c < 0x1fff) || (c >= 0x3041 && c < 0x3100) || (c >= 0x3400 && c < 0xa000) || (c >= 0xac00 && c < 0xd7a4) || (c >= 0x1d400 && c < 0x1d800);
+    }
+    // Whether it goes on a word that began with another one.
+    bool follows(int c) {
+        if (c < 128) { return (c >= 'a' && c <= 'z') || try digit(c) || c == '\''; }
+        return c == 0x2019 || (c < 0x530 && try letter(c) && try lower(c) == c);
+    }
+
+    // Two columns that stand for a name without a picture: the first letters of its first
+    // two words, or the first two of its only one. Returns how many bytes they take.
+    pub int initials(const byte[] text, int n, byte[] dst) {
+        int at = 0; int found = 0; int i = 0; int second = 0;
+        while (i < n && found < 2) {
+            int g = try Width::read(text, i, n);
+            int c = g & 0xffffff;
+            i += g >> 24;
+            if (!(try letter(c))) { continue; }
+            Glyph first = try Width::next(text, i - (g >> 24), n);
+            if (first.w == 1) { at = try Width::put(dst, at, try upper(c)); found++; }
+            bool whole = false;
+            while (i < n) {
+                g = try Width::read(text, i, n);
+                if (!(try follows(g & 0xffffff))) { break; }
+                if (!whole && found == 1 && second == 0) { second = g & 0xffffff; }
+                whole = true;
+                i += g >> 24;
+            }
+        }
+        if (found == 2) { return at; }
+        if (found == 1) { return second != 0 ? try Width::put(dst, at, try lower(second)) : try Bytes::put(dst, at, " "); }
+        i = 0;
+        while (i < n && try text[i] == ' ') { i++; }
+        if (i < n) {
+            Glyph only = try Width::next(text, i, n);
+            if (only.w > 0 && only.n + 1 < len(dst)) {
+                try Bytes::move(dst, 0, text, i, only.n);
+                return only.w == 2 ? only.n : try Bytes::put(dst, only.n, " ");
+            }
+        }
+        return try Bytes::put(dst, 0, "  ");
+    }
+}

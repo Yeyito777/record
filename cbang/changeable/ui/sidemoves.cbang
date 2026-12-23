@@ -1,0 +1,86 @@
+// Moving through a list the way vim does, for the panes on both sides.
+struct View { int total; int tall; int top; int at; }       // rows in all, rows on screen, the first of these, the selected one
+
+module Moves {
+    int within(int x, int low, int high) { return x > high ? (high < low ? low : high) : x < low ? low : x; }
+
+    // The view scrolled so far that the selected row is in it.
+    pub View follow(View v) {
+        int most = v.total > v.tall ? v.total - v.tall : 0;
+        v.at = try within(v.at, 0, v.total - 1);
+        if (v.at < v.top) { v.top = v.at; } else if (v.at >= v.top + v.tall) { v.top = v.at - v.tall + 1; }
+        v.top = try within(v.top, 0, most);
+        return v;
+    }
+
+    // how: 0 a line (the selected row stays while it can), 1 half a page, 2 a page, 4 an eighth. by: -1 up, 1 down.
+    pub View scroll(View v, int how, int by) {
+        if (v.total == 0) { return v; }
+        int most = v.total > v.tall ? v.total - v.tall : 0;
+        int page = v.tall > 1 ? v.tall : 1;
+        int half = page / 2;
+        if (how == 4) { v.at += by * (half / 4 > 1 ? half / 4 : 1); return try follow(v); }
+        if (how == 1) { v.at = try within(v.at + by * half, 0, v.total - 1); v.top = try within(v.top + by * half, 0, most); return try follow(v); }
+        v.top = try within(v.top + by * (how == 0 ? 1 : page), 0, most);
+        v.at = try within(try within(v.at, v.top, v.top + v.tall - 1), 0, v.total - 1);
+        return v;
+    }
+
+    // H (-1), M (0), L (1): the first, middle or last row on screen. There already, H and L go on half a page.
+    pub View edge(View v, int which) {
+        if (v.total == 0 || v.tall <= 0) { return v; }
+        int most = v.total > v.tall ? v.total - v.tall : 0;
+        v.top = try within(v.top, 0, most);
+        int last = v.top + v.tall - 1 < v.total - 1 ? v.top + v.tall - 1 : v.total - 1;
+        if (which == 0) { v.at = (v.top + last) / 2; return v; }
+        if (v.at == (which < 0 ? v.top : last)) {
+            v.top = try within(v.top + which * (v.tall / 2), 0, most);
+            last = v.top + v.tall - 1 < v.total - 1 ? v.top + v.tall - 1 : v.total - 1;
+        }
+        v.at = which < 0 ? v.top : last;
+        return v;
+    }
+}
+
+// One line of text being written, for the bars at the bottom of the sidebar.
+module Entry {
+    pub byte text[1024]; pub int n; pub int caret;
+
+    pub void clear() { fill(text, 0); n = 0; caret = 0; }
+    pub void set(const byte[] words, int m) { try clear(); try Bytes::move(text, 0, words, 0, m); n = m; caret = m; }
+
+    int back() { int at = 0; int last = 0; while (at < caret) { last = at; Glyph g = try Width::next(text, at, n); at += g.n; } return last; }
+    void cut(int from, int to) { for (int i = to; i < n; i++) { try text[from + i - to] = try text[i]; } n -= to - from; caret = from; fill(text, 0, n) catch {} }
+    void insert(const byte[] words, int m) {
+        if (n + m >= len(text)) { return; }
+        for (int i = n - 1; i >= caret; i--) { try text[i + m] = try text[i]; }
+        for (int i = 0; i < m; i++) { int c = try words[i]; try text[caret + i] = (byte)(c < 32 ? ' ' : c); }
+        n += m; caret += m;
+    }
+
+    // What a key does to it: 1 the text changed, 2 it was empty and is to be closed, 0 neither.
+    pub int key(Input e) {
+        if (e.kind == IN_PASTE) { if (Keys::npaste > 0 && Keys::npaste < 900) { try insert(Keys::paste, Keys::npaste); } return 1; }
+        switch (e.key) {
+            case Keys::BACKSPACE: if (caret > 0) { try cut(try back(), caret); return 1; } return n == 0 ? 2 : 0;
+            case Keys::DELETE: if (caret < n) { Glyph g = try Width::next(text, caret, n); try cut(caret, caret + g.n); return 1; } return 0;
+            case Keys::LEFT: caret = try back(); return 0;
+            case Keys::RIGHT: if (caret < n) { Glyph g = try Width::next(text, caret, n); caret += g.n; } return 0;
+            case Keys::HOME: caret = 0; return 0;
+            case Keys::END: caret = n; return 0;
+        }
+        if (e.text < 32 || (e.mods & (Keys::CTRL | Keys::ALT | Keys::SUPER)) != 0) { return 0; }
+        byte typed[8];
+        try insert(typed, try Width::put(typed, 0, e.text));
+        return 1;
+    }
+
+    // Draws it, and says where its cursor is.
+    pub int draw(int row, int col, int w, const byte[] instead, Pen p) {
+        int from = 0;
+        while (from < caret && try Width::of(text, from, caret) > w) { Glyph g = try Width::next(text, from, n); from += g.n; }
+        if (n == 0) { p.attr = Screen::DIM; try Screen::short_text(row, col, instead, 0, len(instead), w, p); return col; }
+        try Screen::text(row, col, text, from, try Width::fit(text, from, n, w), p);
+        return col + try Width::of(text, from, caret);
+    }
+}

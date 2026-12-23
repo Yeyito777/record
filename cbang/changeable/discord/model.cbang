@@ -11,6 +11,7 @@ struct Guild {
     bool muted;
     bool away;                      // Discord cannot reach it right now
     bool seen;                      // mentioned by the READY being read
+    int pings;                      // what is new for us in all its channels, as the sidebar last counted it
 }
 
 struct Role { long id; Guild@ guild; int name; int color; long allows; int position; bool mine; bool seen; }
@@ -30,6 +31,7 @@ struct Channel {
     bool nsfw;
     bool muted;
     bool joined; bool archived;     // threads
+    long owner;                     // who began a thread or a group
     bool seen;
     long last;                      // its newest message, or 0
     long read;                      // the newest one we have read
@@ -44,12 +46,15 @@ struct Channel {
 struct User { long id; int name; int shown; int avatar; bool bot; }
 
 // Somebody in a server: what they are called there, and the role that colours their name.
-struct Member { Guild@ guild; User@ user; int nick; Role@ paint; }
+struct Member { Guild@ guild; User@ user; int nick; Role@ paint; int height; }      // height: how far up their highest role is
 
 struct Typing { Channel@ channel; User@ user; int until; }          // until: time_ms()
 
 // Somebody in a voice channel or a call.
-struct Voice { Guild@ guild; Channel@ channel; User@ user; int session; bool muted; bool deaf; bool video; bool streaming; }
+struct Voice {
+    Guild@ guild; Channel@ channel; User@ user; int session; bool muted; bool deaf; bool video; bool streaming;
+    bool held_muted; bool held_deaf;    // not by themselves, but by who runs the server
+}
 
 enum MessageState { MESSAGE_SENT, MESSAGE_SENDING, MESSAGE_FAILED }
 
@@ -171,9 +176,11 @@ module Model {
         Member@ m = n.member;
         try m.nick = try keep(m.nick, list, src, try Json::get(list, src, v, "nick"));
         Role@ best = null;
+        try m.height = 0;
         int each = try Json::first(list, try Json::get(list, src, v, "roles"));
         while (each != 0) {
             Named r = try Ids::get(try Json::id(list, src, each));
+            if (alive(r.role) && try r.role.position > try m.height) { try m.height = try r.role.position; }
             if (alive(r.role) && try r.role.color != 0 && (best == null || try r.role.position > try best.position)) { best = r.role; }
             each = try Json::next(list, each);
         }
@@ -201,8 +208,10 @@ module Model {
         if (mine == null) { mine = try new Voice; try mine.user = u; try mine.guild = g; }
         try mine.channel = c;
         try mine.session = try keep(mine.session, list, src, try Json::get(list, src, v, "session_id"));
-        try mine.muted = try Json::yes(list, try Json::get(list, src, v, "self_mute")) || try Json::yes(list, try Json::get(list, src, v, "mute"));
-        try mine.deaf = try Json::yes(list, try Json::get(list, src, v, "self_deaf")) || try Json::yes(list, try Json::get(list, src, v, "deaf"));
+        try mine.held_muted = try Json::yes(list, try Json::get(list, src, v, "mute"));
+        try mine.held_deaf = try Json::yes(list, try Json::get(list, src, v, "deaf"));
+        try mine.muted = try mine.held_muted || try Json::yes(list, try Json::get(list, src, v, "self_mute"));
+        try mine.deaf = try mine.held_deaf || try Json::yes(list, try Json::get(list, src, v, "self_deaf"));
         try mine.video = try Json::yes(list, try Json::get(list, src, v, "self_video"));
         try mine.streaming = try Json::yes(list, try Json::get(list, src, v, "self_stream"));
     }
@@ -326,6 +335,8 @@ module Model {
             int m = try Json::get(list, src, member, "muted");
             if (m != 0) { try c.muted = try Json::yes(list, m); }
         }
+        int from = try Json::get(list, src, v, "owner_id");
+        if (from != 0) { try c.owner = try Json::id(list, src, from); }
         int about = try Json::get(list, src, v, "thread_metadata");
         if (about != 0) { try c.archived = try Json::yes(list, try Json::get(list, src, about, "archived")); }
         int ids = try Json::first(list, try Json::get(list, src, v, "recipient_ids"));      // READY sends the people themselves separately
