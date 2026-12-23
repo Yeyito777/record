@@ -50,7 +50,7 @@ module Entry {
     pub void set(const byte[] words, int m) { try clear(); try Bytes::move(text, 0, words, 0, m); n = m; caret = m; }
 
     int back() { int at = 0; int last = 0; while (at < caret) { last = at; Glyph g = try Width::next(text, at, n); at += g.n; } return last; }
-    void cut(int from, int to) { for (int i = to; i < n; i++) { try text[from + i - to] = try text[i]; } n -= to - from; caret = from; fill(text, 0, n) catch {} }
+    void cut(int from, int to) { for (int i = to; i < n; i++) { try text[from + i - to] = try text[i]; } n -= to - from; caret = from; }
     void insert(const byte[] words, int m) {
         if (n + m >= len(text)) { return; }
         for (int i = n - 1; i >= caret; i--) { try text[i + m] = try text[i]; }

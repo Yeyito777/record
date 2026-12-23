@@ -277,8 +277,8 @@ module Side {
         }
     }
     bool can_hold(Folder@ f) {
-        bool all = Folders::holding() > 0;
-        for (int i = 0; i < Folders::holding(); i++) {
+        bool all = (try Folders::holding()) > 0;
+        for (int i = 0; i < (try Folders::holding()); i++) {
             Item t = try Folders::holds(i);
             if (t.up != f) { all = false; }
             if (t.kind == ROW_FOLDER && try Folders::within(f, t.folder)) { return false; }
@@ -410,15 +410,15 @@ module Side {
             if (!(try movable(r))) { continue; }
             Item t = try Folders::item(r.kind, r.id);
             bool along = false;
-            for (int k = 0; k < Folders::holding() && !along; k++) { Item o = try Folders::holds(k); along = o.kind == ROW_FOLDER && try Folders::within(t.up, o.folder); }
+            for (int k = 0; k < (try Folders::holding()) && !along; k++) { Item o = try Folders::holds(k); along = o.kind == ROW_FOLDER && try Folders::within(t.up, o.folder); }
             if (!along) { try Folders::hold(t); }
         }
     }
-    bool holds(Row r) { for (int k = 0; k < Folders::holding(); k++) { Item o = try Folders::holds(k); if (o.kind == r.kind && o.id == r.id) { return true; } } return false; }
+    bool holds(Row r) { for (int k = 0; k < (try Folders::holding()); k++) { Item o = try Folders::holds(k); if (o.kind == r.kind && o.id == r.id) { return true; } } return false; }
     bool goes(Row r) {              // with what is held
         if (try holds(r)) { return true; }
         Folder@ f = try Rows::holder(r);
-        for (int k = 0; k < Folders::holding(); k++) { Item o = try Folders::holds(k); if (o.kind == ROW_FOLDER && try Folders::within(f, o.folder)) { return true; } }
+        for (int k = 0; k < (try Folders::holding()); k++) { Item o = try Folders::holds(k); if (o.kind == ROW_FOLDER && try Folders::within(f, o.folder)) { return true; } }
         return false;
     }
     bool pinned(Row r) { return try movable(r) && try Folders::item(r.kind, r.id).pinned; }
@@ -479,7 +479,7 @@ module Side {
     void moved_out() {                                          // <
         Folder@ f = try inside();
         try hold();
-        if (f == null || Folders::holding() == 0) { return; }
+        if (f == null || (try Folders::holding()) == 0) { return; }
         marking = false;
         if (try Folders::move(try f.up, ROW_FOLDER, try f.id)) { try Folders::settle(); }
     }
@@ -514,7 +514,7 @@ module Side {
             return;
         }
         try hold();
-        if (Folders::holding() == 0 || !(try Folders::shift(by))) { try App::tell("Select a server or folder row that can move.", TONE_MUTED); }
+        if ((try Folders::holding()) == 0 || !(try Folders::shift(by))) { try App::tell("Select a server or folder row that can move.", TONE_MUTED); }
     }
 
     // ---- the bar ----
@@ -707,7 +707,7 @@ module Side {
             case 'N': try again(-way);
             case 'v', 'V': Row r = try Rows::here(); if (try movable(r)) { marking = !marking; mark = Rows::chosen; }
             case 'f': if (marking) { try hold(); } else { try Folders::hold_none(); } try begin(ASK_FOLDER);
-            case 'F': try hold(); if (Folders::holding() > 0) { try begin(ASK_MOVE); try find_offers(); }
+            case 'F': try hold(); if ((try Folders::holding()) > 0) { try begin(ASK_MOVE); try find_offers(); }
             case 'r': Row r = try Rows::here(); if (r.kind == ROW_FOLDER) { renamed = r.folder; try begin(ASK_RENAME); }
             case 'x': try unwrap();
             case '<': try moved_out();

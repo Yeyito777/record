@@ -1,0 +1,5 @@
+// What can be done with a server, a channel or somebody in a voice channel, in a menu beside the sidebar.
+module Actions {
+    pub void mute(Row r) { }
+    pub void open_for(Row r) { }
+}
