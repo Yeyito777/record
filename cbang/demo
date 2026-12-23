@@ -35,4 +35,4 @@ cat > "$d/config/config.json" <<C
 { "token": "$(cat "$a/token.txt")", "test": { "host": "127.0.0.1", "port": $port } }
 C
 "$here/tools/build" "${CBANG:-$HOME/Workspace/active-development/cbang/cbang}" build "$d" || exit 1
-CBANG_JOBS=3 "${CBANG:-$HOME/Workspace/active-development/cbang/cbang}" --terminal --allow files "$d" -- "$d/config"
+DC_DATA="$d/data" CBANG_JOBS=3 "${CBANG:-$HOME/Workspace/active-development/cbang/cbang}" --terminal --allow files,pty "$d" -- "$d/config"

@@ -1,0 +1,77 @@
+// Small jobs for the programs of this computer: the clipboard's, ls, and the like.
+//
+//     byte args[64]; int n = try Bytes::put(args, 0, "/tmp");         // $1, $2 and so on, a zero byte between them
+//     Running@ r = try Run::start("ls -a \"$1\"", args, n, "", 0, 2000);
+//     ...
+//     if (try Run::over(r)) { r.status, r.said[0..r.n) ...; delete r; }   // asked once a tick
+//
+//     try Run::off("xdg-open \"$1\"", args, n);                        // starts something that lives on by itself
+//
+// It is a shell script in a pty (cbang --allow pty) that passes every byte as it is. What it
+// prints is kept, errors too, as far as it fits. Nothing waits; one that takes too long is stopped.
+struct Running {
+    int pty; bool ready; int began; int limit;
+    int nin;                            // what it is given to read, kept in `said` until it is ready for that
+    byte said[262144]; int n;
+    int status;                         // 0: it went well. -1: it could not be started, or took too long
+}
+
+module Run {
+    pub Running@ start(const byte[] script, const byte[] args, int nargs, const byte[] input, int ninput, int limit) {
+        Running@ r = try new Running;
+        r.began = time_ms(); r.limit = limit; r.status = -1;
+        try Bytes::move(r.said, 0, input, 0, ninput);
+        r.nin = ninput;
+        r.pty = open("stty raw -echo; printf '\\1'; ", script, "", args, nargs) catch 0;
+        return r;
+    }
+
+    pub void off(const byte[] script, const byte[] args, int nargs) {
+        for (int i = len(gone) - 1; i >= 0; i--) {
+            int p = try gone[i];
+            if (pty_state(p) == PTY_RUNNING) { continue; }
+            pty_close(p) catch { }
+            try gone[i] = try gone[len(gone) - 1];
+            try resize(gone, len(gone) - 1);
+        }
+        try push(gone, try open("trap '' HUP; { ", script, "; } </dev/null >/dev/null 2>&1 &", args, nargs));
+    }
+    int gone[*];                        // the ptys those were started from
+
+    int open(const byte[] before, const byte[] script, const byte[] after, const byte[] args, int nargs) {
+        byte line[8192];
+        copy(line, "sh");
+        int at = try Bytes::put(line, 3, "-c") + 1;
+        at = try Bytes::put(line, at, before);
+        at = try Bytes::put(line, at, script);
+        at = try Bytes::put(line, at, after) + 1;
+        at = try Bytes::put(line, at, "sh");
+        if (nargs > 0) { at++; try Bytes::move(line, at, args, 0, nargs); at += nargs; }
+        return try pty_open(line, at, "", 0, "", 80, 24);
+    }
+
+    pub bool over(Running@ r) {
+        if (try r.pty == 0) { return true; }
+        byte some[4096];
+        while (true) {
+            int n = pty_read(try r.pty, some) catch -1;
+            if (n == 0) { break; }
+            if (n < 0) { r.status = pty_status(r.pty); try stop(r); return true; }
+            int from = 0;
+            if (!r.ready) {
+                while (from < n && try some[from] != 1) { from++; }
+                if (from == n) { continue; }
+                from++; r.ready = true;
+                if (r.nin > 0) { try pty_write(r.pty, r.said, r.nin); }
+            }
+            int m = n - from < len(r.said) - r.n ? n - from : len(r.said) - r.n;
+            try Bytes::move(r.said, r.n, some, from, m);
+            r.n += m;
+        }
+        if (time_ms() - r.began < r.limit) { return false; }
+        try stop(r);
+        return true;
+    }
+
+    pub void stop(Running@ r) { if (try r.pty != 0) { pty_close(r.pty) catch { } r.pty = 0; } }
+}

@@ -1,0 +1,254 @@
+// Where the motions of the prompt's editor lead, and its text objects. They only look at Editor::words.
+module Motions {
+    // ---- characters and glyphs ----
+
+    int after(int p) { return p >= Editor::n ? Editor::n : p + (try Width::read(Editor::words, p, Editor::n) >> 24); }
+    int before(int p) {
+        if (p <= 0) { return 0; }
+        p--;
+        while (p > 0 && (try Editor::words[p] & 0xc0) == 0x80) { p--; }
+        return p;
+    }
+    bool plain(int c) { return c >= 32 && c < 127; }
+
+    // The end of the glyph that begins at p. What the terminal draws side by side, a family or a
+    // hand and its colour, is one glyph here all the same.
+    int glyph_end(int p) {
+        while (p < Editor::n) {
+            Glyph g = try Width::next(Editor::words, p, Editor::n);
+            p += g.n;
+            if (p >= Editor::n || try Editor::words[p] < 128) { return p; }
+            bool joined = p >= 3 && try Editor::words[p - 3] == 0xe2 && try Editor::words[p - 2] == 0x80 && try Editor::words[p - 1] == 0x8d;
+            int c = try Width::read(Editor::words, p, Editor::n) & 0xffffff;
+            if (!joined && !(c >= 0x1f3fb && c <= 0x1f3ff)) { return p; }
+        }
+        return p;
+    }
+    // The start of the glyph that p is in.
+    pub int glyph_start(int p) {
+        if (p <= 0) { return 0; }
+        if (p >= Editor::n) { return Editor::n; }
+        int from = p;
+        while (from > 0 && p - from < 300) {                        // back to where one surely begins
+            int c = try Editor::words[from - 1];
+            if (c == '\n' || (try plain(c) && try plain(try Editor::words[from]))) { break; }
+            from--;
+        }
+        while (from < p && (try Editor::words[from] & 0xc0) == 0x80) { from++; }
+        while (true) {
+            int end = try glyph_end(from);
+            if (end > p || end <= from) { return from; }
+            from = end;
+        }
+        return from;
+    }
+    pub int glyph_before(int p) { return p <= 0 ? 0 : try glyph_start(p - 1); }
+    // The end of the glyph that p is in.
+    pub int over(int p) { return p >= Editor::n ? Editor::n : try glyph_end(try glyph_start(p)); }
+
+    pub int line_start(int p) { while (p > 0 && try Editor::words[p - 1] != '\n') { p--; } return p < 0 ? 0 : p; }
+    pub int line_end(int p) { while (p < Editor::n && try Editor::words[p] != '\n') { p++; } return p; }
+
+    // Where the cursor of normal mode may stand: on a glyph, and on a line break only if the line is empty.
+    pub int settle(int p) {
+        if (Editor::n == 0) { return 0; }
+        int last = try Editor::words[Editor::n - 1] == '\n' ? Editor::n : try glyph_before(Editor::n);
+        p = try glyph_start(p < last ? p : last);
+        return p < Editor::n && try Editor::words[p] == '\n' && p > 0 && try Editor::words[p - 1] != '\n' ? try glyph_before(p) : p;
+    }
+
+    // The line of p and so many more below it, or above it if fewer than none.
+    pub Span lines(int p, int more) {
+        Span s;
+        s.from = try line_start(p); s.to = try line_end(p);
+        while (more > 0 && s.to < Editor::n) { s.to = try line_end(s.to + 1); more--; }
+        while (more < 0 && s.from > 0) { s.from = try line_start(s.from - 1); more++; }
+        return s;
+    }
+
+    // ---- words ----
+
+    // 0 a blank or a line break, 1 a sign, 2 part of a word. Big words are made of all that is no blank.
+    pub int kind(int p, bool big) {
+        if (p >= Editor::n) { return 0; }
+        int c = try Editor::words[p];
+        if (c == ' ' || c == '\t' || c == '\n') { return 0; }
+        return big || try Letters::is(try Width::read(Editor::words, p, Editor::n) & 0xffffff) ? 2 : 1;
+    }
+    bool empty_line(int p) { return (p == 0 || try Editor::words[p - 1] == '\n') && (p == Editor::n || try Editor::words[p] == '\n'); }
+
+    int word_forward(int p, bool big) {
+        if (p >= Editor::n) { return p; }
+        int k = try kind(p, big);
+        if (k == 0 && !big) { p = try after(p); }
+        while (k != 0 && p < Editor::n && try kind(p, big) == k) { p = try after(p); }
+        while (p < Editor::n && try kind(p, big) == 0 && !(try empty_line(p))) { p = try after(p); }
+        return p;
+    }
+    int word_backward(int p, bool big) {
+        if (p <= 0) { return 0; }
+        p = try before(p);
+        while (p > 0 && try kind(p, big) == 0 && !(try empty_line(p))) { p = try before(p); }
+        int k = try kind(p, big);
+        while (k != 0 && p > 0 && try kind(try before(p), big) == k) { p = try before(p); }
+        return p;
+    }
+    int word_end(int p, bool big) {
+        int last = try before(Editor::n);
+        if (p >= last) { return last; }
+        p = try after(p);
+        while (p < Editor::n && try kind(p, big) == 0) { p = try after(p); }
+        return try stretch_end(p, big);
+    }
+    // The last character of the word or the signs that p is in.
+    int stretch_end(int p, bool big) {
+        int k = try kind(p, big);
+        while (k != 0) { int then = try after(p); if (then >= Editor::n || try kind(then, big) != k) { break; } p = then; }
+        return p;
+    }
+    // Where cw ends: the end of the word, even if that is where the cursor is.
+    pub int change_end(int p, int many, bool big) {
+        p = try stretch_end(p, big);
+        for (int i = 1; i < many; i++) { int to = try word_end(p, big); if (to == p) { break; } p = to; }
+        return try over(p);
+    }
+
+    // ---- motions, by their key ----
+
+    pub bool is(int c) {
+        switch (c) { case 'h', 'j', 'k', 'l', 'w', 'b', 'e', 'W', 'B', 'E', '0', '^', '$': return true; }
+        return false;
+    }
+
+    // j and k go by rows: see Rows::move. g and G are the ends of the text.
+    pub int go(int motion, int p, int many) {
+        for (int i = 0; i < many; i++) { int to = try step(motion, p); if (to == p) { break; } p = to; }
+        return p;
+    }
+    int step(int motion, int p) {
+        switch (motion) {
+            case 'h': return p > 0 && try Editor::words[p - 1] == '\n' ? p : try glyph_before(p);
+            case 'l':
+                int end = try line_end(p);
+                int to = try over(p);
+                return to > (end > try line_start(p) ? try glyph_before(end) : end) ? p : to;
+            case 'w', 'W': return try word_forward(p, motion == 'W');
+            case 'b', 'B': return try word_backward(p, motion == 'B');
+            case 'e', 'E': return try word_end(p, motion == 'E');
+            case '0': return try line_start(p);
+            case '$': return try line_end(p);
+            case '^':
+                int first = try line_start(p);
+                while (first < Editor::n && (try Editor::words[first] == ' ' || try Editor::words[first] == '\t')) { first++; }
+                return first;
+            case 'g': return 0;
+            case 'G': return Editor::n;
+        }
+        return p;
+    }
+
+    // f F t T: the character c in this line, `many` times on, or -1. Repeated, t and T do not stay before the one they are at.
+    pub int find(int p, int c, int which, int many, bool again) {
+        for (int i = 0; i < many && p >= 0; i++) { p = try find_one(p, c, which, again || i > 0); }
+        return p;
+    }
+    int find_one(int p, int c, int which, bool again) {
+        bool till = which == 't' || which == 'T';
+        if (which == 'f' || which == 't') {
+            int end = try line_end(p);
+            int to = p < end ? try over(p) : end;
+            if (till && again && to < end) { to = try over(to); }
+            while (to < end) {
+                if ((try Width::read(Editor::words, to, Editor::n) & 0xffffff) == c) { return till ? try glyph_before(to) : to; }
+                to = try over(to);
+            }
+            return -1;
+        }
+        int start = try line_start(p);
+        if (till && again && p > start) { p = try glyph_before(p); }
+        while (p > start) {
+            p = try glyph_before(p);
+            if ((try Width::read(Editor::words, p, Editor::n) & 0xffffff) == c) { return till ? try over(p) : p; }
+        }
+        return -1;
+    }
+}
+
+// iw, a", i( and the like. An empty stretch means there is none.
+module Objects {
+    pub Span find(bool inner, int c, int p) {
+        switch (c) {
+            case 'w', 'W': return try word(inner, p, c == 'W');
+            case '"', '\'', '`': return try quote(inner, p, c);
+            case '(', ')', 'b': return try pair(inner, p, '(', ')');
+            case '{', '}', 'B': return try pair(inner, p, '{', '}');
+            case '[', ']': return try pair(inner, p, '[', ']');
+            case '<', '>': return try pair(inner, p, '<', '>');
+        }
+        Span none;
+        return none;
+    }
+
+    Span word(bool inner, int p, bool big) {
+        Span s;
+        if (Editor::n == 0) { return s; }
+        if (p >= Editor::n) { p = try Motions::before(Editor::n); }
+        int k = try Motions::kind(p, big);
+        s.from = p; s.to = try Motions::after(p);
+        while (s.from > 0 && try Motions::kind(try Motions::before(s.from), big) == k) { s.from = try Motions::before(s.from); }
+        while (s.to < Editor::n && try Motions::kind(s.to, big) == k) { s.to = try Motions::after(s.to); }
+        if (inner) { return s; }
+        if (s.to < Editor::n && try Motions::kind(s.to, big) == 0) { while (s.to < Editor::n && try Motions::kind(s.to, big) == 0) { s.to++; } return s; }
+        while (s.from > 0 && try Motions::kind(try Motions::before(s.from), big) == 0) { s.from--; }
+        return s;
+    }
+
+    // The quotes around p in its line, or else the next ones after it.
+    Span quote(bool inner, int p, int c) {
+        Span s;
+        int start = try Motions::line_start(p); int end = try Motions::line_end(p); int open = -1;
+        for (int i = start; i < end; i++) {
+            if (try Editor::words[i] != c || (i > start && try Editor::words[i - 1] == '\\')) { continue; }
+            if (open < 0) { open = i; continue; }
+            if (p <= i) { s.from = inner ? open + 1 : open; s.to = inner ? i : i + 1; return s; }
+            open = -1;
+        }
+        return s;
+    }
+
+    int closing(int p, int open, int close) {
+        int inside = 0;
+        for (int i = p + 1; i < Editor::n; i++) {
+            int c = try Editor::words[i];
+            if (c == open) { inside++; }
+            if (c == close) { if (inside == 0) { return i; } inside--; }
+        }
+        return -1;
+    }
+    int opening(int p, int open, int close) {
+        int inside = 0;
+        for (int i = p - 1; i >= 0; i--) {
+            int c = try Editor::words[i];
+            if (c == close) { inside++; }
+            if (c == open) { if (inside == 0) { return i; } inside--; }
+        }
+        return -1;
+    }
+    Span pair(bool inner, int p, int open, int close) {
+        int a = -1; int b = -1;
+        int c = p < Editor::n ? try Editor::words[p] : 0;
+        if (c == close) { a = try opening(p, open, close); b = p; }
+        else {
+            a = c == open ? p : try opening(p, open, close);
+            b = a < 0 ? -1 : try closing(a, open, close);
+        }
+        if (a < 0 || b < 0) {                                       // the next ones in this line
+            int end = try Motions::line_end(p);
+            a = -1;
+            for (int i = p + 1; i < end && a < 0; i++) { if (try Editor::words[i] == open) { b = try closing(i, open, close); if (b >= 0) { a = i; } } }
+        }
+        Span s;
+        if (a >= 0 && b >= 0) { s.from = inner ? a + 1 : a; s.to = inner ? b : b + 1; }
+        return s;
+    }
+}

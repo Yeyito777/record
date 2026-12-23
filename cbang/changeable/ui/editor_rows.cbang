@@ -1,0 +1,56 @@
+// How the prompt's text falls into rows: cut where the row is full, not between words. j and k go by them.
+struct Cell { int row; int col; }
+
+module Rows {
+    pub const int FAR = 1000000;
+    pub int from[*]; pub int to[*];             // the text of each row, without its line break
+    pub int width = 1000000;                    // columns; who draws the text sets it
+    pub int want = -1;                          // the column j and k keep to; FAR: the end of each row
+    int laid; int laid_width;
+
+    pub int count() { try lay(); return len(from); }
+
+    void lay() {
+        if (laid == Editor::changes + 1 && laid_width == width) { return; }
+        laid = Editor::changes + 1; laid_width = width;
+        try resize(from, 0); try resize(to, 0);
+        int start = 0; int p = 0; int w = 0;
+        while (true) {
+            if (p >= Editor::n || try Editor::words[p] == '\n') {
+                try push(from, start); try push(to, p);
+                if (p >= Editor::n) { return; }
+                p++; start = p; w = 0;
+                continue;
+            }
+            Glyph g = try Width::next(Editor::words, p, Editor::n);
+            if (w + g.w > width && p > start) { try push(from, start); try push(to, p); start = p; w = 0; }
+            w += g.w; p += g.n;
+        }
+    }
+
+    // Where a position is. At the end of a row that goes on below it is the start of that one; behind a full line the column is the width.
+    pub Cell of(int p) {
+        try lay();
+        Cell c;
+        int low = 0; int high = len(from) - 1;                      // the last row that begins at or before p
+        while (low < high) { int mid = (low + high + 1) / 2; if (try from[mid] <= p) { low = mid; } else { high = mid - 1; } }
+        c.row = low;
+        c.col = try Width::of(Editor::words, try from[low], p);
+        return c;
+    }
+
+    // j and k. In normal mode the cursor stays on the last character of a row.
+    pub void move(int by, int many, bool normal) {
+        Cell c = try of(Editor::at);
+        bool past = c.col >= width;                                 // drawn alone in a row below
+        if (want < 0) { want = past ? 0 : c.col; }
+        bool back = past && by < 0;
+        int row = c.row + by * (back ? many - 1 : many);
+        if (row < 0) { row = 0; } if (row >= len(from)) { row = len(from) - 1; }
+        if (row == c.row && !back) { return; }
+        int start = try from[row]; int end = try to[row];
+        int p = try Width::fit(Editor::words, start, end, want);
+        if (p >= end && end > start && (normal || (row + 1 < len(from) && try from[row + 1] == end))) { p = try Motions::glyph_before(end); }
+        Editor::at = p;
+    }
+}

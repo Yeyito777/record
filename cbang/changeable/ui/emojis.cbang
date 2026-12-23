@@ -1,0 +1,56 @@
+// Custom emojis in the prompt. While text is written each is one character, from Pictures::emoji;
+// Discord and other programs get it as <:name:id>, or <a:name:id> if it moves.
+struct Named_emoji { long id; int name; bool moves; }       // name: in the Store
+
+module Emojis {
+    Named_emoji known[*];
+    pub int found;                                          // the character token() found
+
+    int spot(long id) { for (int i = 0; i < len(known); i++) { if (try known[i].id == id) { return i; } } return -1; }
+
+    // The character for an emoji, whose name is remembered.
+    pub int of(long id, bool moves, const byte[] name, int at, int n) {
+        if (try spot(id) < 0) { Named_emoji e; e.id = id; e.moves = moves; e.name = try Store::put(name, at, n); try push(known, e); }
+        return try Pictures::emoji(id, moves);
+    }
+
+    // How long the <:name:id> at `at` is, or 0 if there is none; its character is `found`.
+    pub int token(const byte[] src, int at, int end) {
+        int i = at + 1; bool moves = false;
+        if (i < end && try src[i] == 'a') { moves = true; i++; }
+        if (i >= end || try src[i] != ':') { return 0; }
+        i++;
+        int from = i;
+        while (i < end && ((try src[i] < 128 && try Letters::is(try src[i])) || try src[i] == '~')) { i++; }
+        int upto = i;
+        if (i == from || i >= end || try src[i] != ':') { return 0; }
+        i++;
+        long id = 0; int digits = 0;
+        while (i < end && digits < 19 && try src[i] >= '0' && try src[i] <= '9') { id = id * 10 + try src[i] - '0'; i++; digits++; }
+        if (digits == 0 || i >= end || try src[i] != '>') { return 0; }
+        found = try of(id, moves, src, from, upto - from);
+        return i + 1 - at;
+    }
+
+    // Copies text into dst with its emojis written out, and returns its length.
+    pub int written(const byte[] src, int from, int n, byte[] dst) {
+        int at = 0; int end = from + n;
+        while (from < end) {
+            int c = try src[from];
+            if (c < 0xee) { try dst[at] = (byte)c; at++; from++; continue; }
+            int g = try Width::read(src, from, end);
+            long id = try Pictures::emoji_id(g & 0xffffff);
+            int i = id == 0 ? -1 : try spot(id);
+            if (i < 0) { int m = g >> 24; try Bytes::move(dst, at, src, from, m); at += m; }
+            else {
+                at = try Bytes::put(dst, at, try known[i].moves ? "<a:" : "<:");
+                at = try Store::get(try known[i].name, dst, at, len(dst));
+                try dst[at] = ':';
+                at = try Bytes::put_number(dst, at + 1, id);
+                try dst[at] = '>'; at++;
+            }
+            from += g >> 24;
+        }
+        return at;
+    }
+}

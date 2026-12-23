@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+# Writes changeable/lib/letters.cbang: which characters words are made of, in any script.
+import unicodedata as U
+from pathlib import Path
+here = Path(__file__).resolve().parent.parent
+def word(c): return not 0xFE00 <= c <= 0xFE0F and (U.category(chr(c))[0] in "LN" or U.category(chr(c)) in ("Mn", "Mc"))
+edges, inside = [], False
+for c in range(128, 0x110000):
+    if word(c) != inside: edges.append(c); inside = not inside
+rows, row = [], "       "
+for e in edges:
+    if len(row) + 9 > 150: rows.append(row); row = "       "
+    row += f" {e:#x},"
+rows.append(row.rstrip(","))
+(here / "changeable/lib/letters.cbang").write_text("""// Written by tools/letters. The characters words are made of: letters, digits and their marks in any script, and _.
+module Letters {
+    // Where a stretch of them begins, where it ends, where the next begins, and so on.
+    const int EDGES[] = {
+""" + "\n".join(rows) + """
+    };
+
+    pub bool is(int c) {
+        if (c < 128) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+        int low = 0; int high = len(EDGES);             // how many edges are at or before c
+        while (low < high) { int mid = (low + high) / 2; if (try EDGES[mid] <= c) { low = mid + 1; } else { high = mid; } }
+        return (low & 1) == 1;
+    }
+}
+""")

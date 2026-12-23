@@ -1,0 +1,534 @@
+// The vim editor of the prompt: its text, the cursor, undo, and what each key does to them.
+//
+//     Wish w = try Editor::key(e);            // what is left to do for the one who has the editor
+//     try Editor::set(text, 0, n);            // other text, the old one undo away
+//     Editor::words[0..Editor::n)             // the text; Editor::at is the cursor in it
+//
+// Motions are in editor_motions.cbang, how the text falls into rows in editor_rows.cbang.
+// Positions are bytes, always at the start of a character. A glyph is a character with what
+// is drawn on top of it, and the cursor of normal mode stands on glyphs.
+
+enum Mode { MODE_INSERT, MODE_NORMAL, MODE_VISUAL, MODE_LINES }
+enum Wish { WISH_NOTHING, WISH_SEND, WISH_TOP, WISH_END }
+
+struct Before { int text; int at; }             // what an undo goes back to; text is the Store's
+struct Span { int from; int to; }
+
+module Editor {
+    pub const int SIZE = 262144; const int UNDOS = 200;
+    pub byte words[SIZE]; pub int n; pub int at;
+    pub int changes;                            // goes up when the text does not stay as it is
+    pub int anchor;                             // the other end of what is selected
+    byte clean[SIZE]; int nclean; byte other[SIZE];
+
+    // ---- a command that is half typed ----
+    int count;                                  // 0: none typed
+    int op; int op_count;                       // d, c, y
+    int prefix;                                 // g, <, >
+    int find; int object; bool replacing;       // f F t T; i a; r
+    int last_find; int last_char;               // for ; and ,
+
+    Before undo[*]; Before redo[*];
+    Before entry; bool entered;                 // the text when insert mode began
+    Before held; int held_changes;
+    int kept_undos;                             // undo goes no further than this: see put_away
+    Before away; bool is_away;
+
+    pub bool pending() { return prefix != 0 || op != 0 || object != 0 || count != 0 || find != 0 || replacing; }
+    // Whether the cursor shows that a key is waited for.
+    pub bool waits() { return op != 0 || replacing || prefix == '<' || prefix == '>'; }
+    void cancel() { count = 0; op = 0; op_count = 0; prefix = 0; find = 0; object = 0; replacing = false; }
+
+    // ---- changing the text ----
+
+    // Puts src[from..from + m) in place of the text from a to b.
+    void replace(int a, int b, const byte[] src, int from, int m) {
+        if (m == b - a && try Bytes::same(words, a, src, from, m)) { return; }
+        int grown = m - (b - a);
+        if (n + grown > SIZE) { fail TooBig; }
+        if (grown < 0) { try Bytes::move(words, b + grown, words, b, n - b); }
+        else if (grown > 0) {
+            int i = n;
+            while (i - 4 >= b) { i -= 4; try put_int(words, i + grown, try get_int(words, i)); }
+            while (i > b) { i--; try words[i + grown] = try words[i]; }
+        }
+        try Bytes::move(words, a, src, from, m);
+        n += grown;
+        changes++;
+    }
+    void cut(int a, int b) { if (b > a) { try replace(a, b, "", 0, 0); } }
+    void type(const byte[] src, int from, int m) { at = at > n ? n : at; try replace(at, at, src, from, m); at += m; Rows::want = -1; }
+    void type_char(int c) { byte one[4]; int m = try Width::put(one, 0, c); try type(one, 0, m); }
+
+    // ---- undo ----
+
+    Before now_as() { Before b; b.text = try Store::put(words, 0, n); b.at = at; return b; }
+    void go_to(Before b) { n = try Store::get(b.text, words, 0, SIZE); at = b.at; changes++; try Store::drop(b.text); }
+    void forget_redo() { while (len(redo) > 0) { try drop_last_redo(); } }
+    void drop_last_redo() { int i = len(redo) - 1; try Store::drop(try redo[i].text); try resize(redo, i); }
+
+    void remember(Before b) {
+        if (len(undo) >= UNDOS) {
+            try Store::drop(try undo[0].text);
+            for (int i = 1; i < len(undo); i++) { try undo[i - 1] = try undo[i]; }
+            try resize(undo, len(undo) - 1);
+            if (kept_undos > 0) { kept_undos--; }
+        }
+        try push(undo, b);
+        try forget_redo();
+    }
+    // Every change of normal mode stands between these two. With nothing changed there is nothing to undo.
+    void begin() { held = try now_as(); held_changes = changes; }
+    void finish(int to) {
+        if (changes != held_changes) { try remember(held); } else { try Store::drop(held.text); }
+        held.text = 0;
+        at = try Motions::settle(to);
+        Rows::want = -1;
+        try cancel();
+    }
+    // What is typed from here until insert mode is left is one step.
+    void mark() { if (entered) { try Store::drop(entry.text); } entry = try now_as(); entered = true; }
+    void commit() {
+        if (!entered) { return; }
+        entered = false;
+        int m = try Store::get(entry.text, other, 0, SIZE);
+        if (m == n && try Bytes::same(words, 0, other, 0, n)) { try Store::drop(entry.text); } else { try remember(entry); }
+        entry.text = 0;
+    }
+
+    void swap_with(bool back) {
+        if (back ? len(undo) <= kept_undos : len(redo) == 0) { return; }
+        Before b; Before was = try now_as();
+        if (back) { int i = len(undo) - 1; b = try undo[i]; try resize(undo, i); try push(redo, was); }
+        else { int i = len(redo) - 1; b = try redo[i]; try resize(redo, i); try push(undo, was); }
+        try go_to(b);
+        at = try Motions::settle(at);
+        Rows::want = -1;
+        try cancel();
+    }
+
+    // ---- for others ----
+
+    pub void insert_mode(int where) {
+        Prompt::mode = MODE_INSERT; try cancel();
+        at = where < 0 ? 0 : where > n ? n : where;
+        Rows::want = -1;
+        try mark();
+    }
+    pub void leave_insert() {
+        if (Prompt::mode != MODE_INSERT) { return; }
+        try commit();
+        Prompt::mode = MODE_NORMAL; try cancel();
+        if (at > 0 && at <= n && try words[at - 1] != '\n') { at = try Motions::glyph_before(at); }
+        at = try Motions::settle(at);
+        Rows::want = -1;
+    }
+
+    // Other text in insert mode; the old one is an undo away.
+    pub void set(const byte[] src, int from, int m) {
+        if (Prompt::mode == MODE_INSERT) { try commit(); }
+        if (m != n || !(try Bytes::same(words, 0, src, from, n))) { try remember(try now_as()); }
+        try replace(0, n, src, from, m);
+        try insert_mode(n);
+    }
+
+    // As new: no text, nothing to undo.
+    pub void clear() {
+        while (len(undo) > kept_undos) { int i = len(undo) - 1; try Store::drop(try undo[i].text); try resize(undo, i); }
+        try forget_redo();
+        try cut(0, n);
+        last_find = 0;
+        try insert_mode(0);
+    }
+
+    // The text makes room for another for a while, and comes back with its undos.
+    pub void put_away() {
+        if (is_away) { return; }
+        if (Prompt::mode == MODE_INSERT) { try commit(); }
+        away = try now_as(); is_away = true; kept_undos = len(undo);
+        try clear();
+    }
+    pub void bring_back() {
+        if (!is_away) { return; }
+        try clear();
+        is_away = false; kept_undos = 0;
+        try go_to(away);
+        away.text = 0;
+        try insert_mode(at);
+    }
+
+    // Puts text in place of a stretch while typing, as completion does.
+    pub void complete(int a, int b, const byte[] src, int from, int m) { try replace(a, b, src, from, m); at = a + m; Rows::want = -1; }
+
+    // Text from a clipboard, without anything a terminal would obey.
+    void cleaned(const byte[] src, int m) {
+        nclean = 0;
+        int i = 0;
+        while (i < m && nclean + 4 <= SIZE) {
+            int c = try src[i];
+            if (c == 27) { i = try past_escape(src, i, m); continue; }
+            if (c == 0xc2 && i + 1 < m && try src[i + 1] >= 0x80 && try src[i + 1] < 0xa0) { i = try src[i + 1] == 0x9b ? try past_sequence(src, i + 2, m) : i + 2; continue; }
+            if (c == Bytes::CR) { i++; if (i < m && try src[i] == '\n') { i++; } c = '\n'; }
+            else if (c == '\t') { i++; try Bytes::put(clean, nclean, "    "); nclean += 4; continue; }
+            else if ((c < 32 && c != '\n') || c == 127) { i++; continue; }
+            else if (c == '<') {
+                int size = try Emojis::token(src, i, m);
+                if (size > 0) { nclean = try Width::put(clean, nclean, Emojis::found); i += size; continue; }
+                i++;
+            } else { i++; }
+            try clean[nclean] = (byte)c; nclean++;
+        }
+    }
+    int past_sequence(const byte[] src, int i, int m) {
+        while (i < m && try src[i] >= '0' && try src[i] <= '?') { i++; }
+        while (i < m && try src[i] >= ' ' && try src[i] <= '/') { i++; }
+        return i < m && try src[i] >= '@' && try src[i] <= '~' ? i + 1 : i;
+    }
+    int past_escape(const byte[] src, int i, int m) {
+        if (i + 1 >= m) { return i + 1; }
+        int d = try src[i + 1];
+        if (d == '[') { return try past_sequence(src, i + 2, m); }
+        if (d == ']' || d == 'P' || d == '^' || d == '_') {         // up to its end, if that ever comes
+            for (int k = i + 2; k < m; k++) {
+                if (try src[k] == 7 && d == ']') { return k + 1; }
+                if (try src[k] == 27 && k + 1 < m && try src[k + 1] == '\\') { return k + 2; }
+            }
+        }
+        return d >= '@' && d <= '_' ? i + 2 : i + 1;
+    }
+
+    // A paste is a step of its own.
+    pub void paste(const byte[] src, int m) {
+        try cleaned(src, m);
+        if (nclean == 0) { return; }
+        try commit();
+        try remember(try now_as());
+        if (Prompt::mode != MODE_INSERT) { try insert_mode(at); }
+        if (n + nclean > SIZE) { try App::tell("That is too long for a message.", TONE_WARNING); return; }
+        try type(clean, 0, nclean);
+        try mark();
+    }
+
+    // ---- keys ----
+
+    pub Wish key(Input e) {
+        if (Prompt::mode == MODE_INSERT) { return try insert_key(e); }
+        int c = (e.mods & ~Keys::SHIFT) == 0 ? e.text : 0;
+        if (find == 0 && !replacing) {                              // arrows are h j k l 0 $
+            switch (e.key) {
+                case Keys::LEFT: c = 'h';
+                case Keys::RIGHT: c = 'l';
+                case Keys::UP: c = 'k';
+                case Keys::DOWN: c = 'j';
+                case Keys::HOME: c = '0'; count = 0;
+                case Keys::END: c = '$';
+            }
+        }
+        if (Prompt::mode != MODE_NORMAL) { try visual_key(c, e.key); return WISH_NOTHING; }
+        return try normal_key(c, e);
+    }
+
+    Wish insert_key(Input e) {
+        int sign = 0;
+        switch (e.key) {                                            // st sends ctrl with 1, 2, 3, 9, 0 and - as these
+            case Keys::F1 + 13: sign = 0x2190;
+            case Keys::F1 + 14: sign = 0x2022;
+            case Keys::F1 + 15: sign = 0x2192;
+            case Keys::F1 + 21: sign = 0x2717;
+            case Keys::F1 + 22: sign = 0x2713;
+            case Keys::F1 + 23: sign = 0x2014;
+        }
+        if (sign != 0) { try type_char(sign); return WISH_NOTHING; }
+        if (e.text != 0 && (e.mods & ~Keys::SHIFT) == 0) { try type_char(e.text); return WISH_NOTHING; }
+        if (e.key == 'l' && e.mods == Keys::CTRL) { try type("\n", 0, 1); return WISH_NOTHING; }
+        switch (e.key) {
+            case Keys::ENTER:
+                if ((e.mods & Keys::SHIFT) != 0) { try type("\n", 0, 1); return WISH_NOTHING; }
+                return WISH_SEND;
+            case Keys::ESCAPE: try leave_insert(); return WISH_NOTHING;
+            case Keys::TAB: try type("    ", 0, 4);
+            case Keys::BACKSPACE:
+                int from = at >= 4 && try blanks(at - 4) ? at - 4 : try Motions::glyph_before(at);
+                try cut(from, at);
+                at = from; Rows::want = -1;
+            case Keys::DELETE:
+                try cut(at, at + 4 <= n && try blanks(at) && try Motions::over(at + 3) == at + 4 ? at + 4 : try Motions::over(at));
+                Rows::want = -1;
+            case Keys::LEFT: at = try Motions::glyph_before(at); Rows::want = -1;
+            case Keys::RIGHT: at = try Motions::over(at); Rows::want = -1;
+            case Keys::HOME: at = try Motions::line_start(at); Rows::want = -1;
+            case Keys::END: at = try Motions::line_end(at); Rows::want = Rows::FAR;
+            case Keys::UP: try Rows::move(-1, 1, false);
+            case Keys::DOWN: try Rows::move(1, 1, false);
+        }
+        return WISH_NOTHING;
+    }
+    bool blanks(int from) { return try Bytes::same(words, from, "    ", 0, 4); }
+
+    // Digits count; 0 only once there is another before it.
+    bool counts(int c) {
+        if (!((c >= '1' && c <= '9') || (c == '0' && count != 0))) { return false; }
+        if (count < 100000) { count = count * 10 + c - '0'; }
+        return true;
+    }
+    int times() { return (op_count == 0 ? 1 : op_count) * (count == 0 ? 1 : count); }
+
+    // Moves the cursor as a motion says. In visual mode it may stand after the last character.
+    void move(int motion, bool normal) {
+        if (motion == 'j' || motion == 'k') { try Rows::move(motion == 'j' ? 1 : -1, try times(), true); }
+        else {
+            int to = try Motions::go(motion, at, try times());
+            at = normal ? try Motions::settle(to) : to;
+            Rows::want = motion == '$' ? Rows::FAR : -1;
+        }
+        try cancel();
+    }
+
+    // f, F, t, T with their character, or ; and , which repeat the last.
+    void find_key(int which, int c, bool again) {
+        if (!again) { last_find = which; last_char = c; }
+        int to = try Motions::find(at, c, which, try times(), again);
+        int does = op; bool ahead = which == 'f' || which == 't';
+        try cancel();
+        if (to < 0) { return; }
+        if (does == 0) { at = to; Rows::want = -1; return; }
+        int from = ahead ? at : to; int upto = ahead ? try Motions::over(to) : at;
+        if (from < upto) { try operate(does, from, upto); }
+    }
+    // Whether the key was one of these.
+    bool finds(int c) {
+        if (find != 0) { if (c != 0) { try find_key(find, c, false); } else { try cancel(); } return true; }
+        if (c == 'f' || c == 'F' || c == 't' || c == 'T') { find = c; return true; }
+        if (c != ';' && c != ',') { return false; }
+        if (last_find == 0) { try cancel(); return true; }
+        try find_key(c == ';' ? last_find : last_find ^ 32, last_char, true);          // the other direction is the other case
+        return true;
+    }
+
+    void change(int from, int to) { try mark(); try cut(from, to); Prompt::mode = MODE_INSERT; try cancel(); at = from; Rows::want = -1; }
+
+    void operate(int does, int from, int to) {
+        if (does == 'd') { try begin(); try cut(from, to); try finish(from); }
+        else if (does == 'c') { try change(from, to); }
+        else { try Clipboard::copy(words, from, to - from, false); try cancel(); }
+    }
+    // The same for whole lines: from the start of the first to the end of the last.
+    void operate_lines(int does, int from, int to) {
+        if (does == 'c') { try change(from, to); return; }
+        if (does == 'y') { try Clipboard::copy(words, from, to - from, true); try cancel(); return; }
+        try begin();
+        if (to < n) { to++; } else if (from > 0) { from--; }
+        try cut(from, to);
+        try finish(try Motions::line_start(from));
+    }
+    void operate_motion(int does, int motion, int many) {
+        if (motion == 'j' || motion == 'k') {
+            Span s = try Motions::lines(at, motion == 'j' ? many : -many);
+            if (s.from != try Motions::line_start(at) || s.to != try Motions::line_end(at)) { try operate_lines(does, s.from, s.to); }
+            return;
+        }
+        if (does == 'c' && (motion == 'w' || motion == 'W') && at < n && try Motions::kind(at, false) != 0) { try change(at, try Motions::change_end(at, many, motion == 'W')); return; }
+        int to = at;
+        if (motion == 'l') {                                        // up to the end of the line, which l by itself does not reach
+            int end = try Motions::line_end(at);
+            for (int i = 0; i < many && to < end; i++) { to = try Motions::over(to); }
+        } else {
+            int from = at;
+            for (int i = 0; i < many; i++) { from = to; to = try Motions::go(motion, to, 1); if (to == from) { break; } }
+            if (to != at && (motion == 'w' || motion == 'W')) {     // a word that ends its line takes no line break along
+                int end = try Motions::line_end(from);
+                if (end > from && end < to) { to = end; }
+            }
+            if (to != at && (motion == 'e' || motion == 'E')) { to = try Motions::over(to); }
+        }
+        if (to != at) { try operate(does, to < at ? to : at, to < at ? at : to); }
+    }
+
+    Wish normal_key(int c, Input e) {
+        if (e.key == 'r' && e.mods == Keys::CTRL) { try swap_with(false); return WISH_NOTHING; }
+        if (e.key == Keys::ENTER) {
+            bool half = try pending(); bool splits = replacing && at < n && try words[at] != '\n';
+            try cancel();
+            if (splits) { try begin(); try replace(at, try Motions::over(at), "\n", 0, 1); try finish(at + 1); }
+            return half ? WISH_NOTHING : WISH_SEND;
+        }
+        if (c == 0) {
+            bool half = try pending();
+            try cancel();
+            if (half) { return WISH_NOTHING; }
+            if (e.key == Keys::BACKSPACE && at > 0) { int from = try Motions::glyph_before(at); try operate('d', from, at); }
+            if (e.key == Keys::DELETE && at < n) { try operate('d', at, try Motions::over(at)); }
+            return WISH_NOTHING;
+        }
+        if ((prefix == '<' || prefix == '>') && c != prefix) { try cancel(); return WISH_NOTHING; }
+        if (replacing) {
+            try cancel();
+            if (at < n && try words[at] != '\n') { byte one[4]; int m = try Width::put(one, 0, c); try begin(); try replace(at, try Motions::over(at), one, 0, m); try finish(at); }
+            return WISH_NOTHING;
+        }
+        if (find == 0 && try counts(c)) { return WISH_NOTHING; }
+        if (find == 0 && c == 'r' && op == 0) { replacing = true; return WISH_NOTHING; }
+        if (try finds(c)) { return WISH_NOTHING; }
+        if (op != 0) { try after_operator(c); return WISH_NOTHING; }
+        if (prefix == 'g') { try cancel(); return c == 'g' ? WISH_TOP : WISH_NOTHING; }
+        if (try Motions::is(c)) { try move(c, true); return WISH_NOTHING; }
+        if (c == 'd' || c == 'c' || c == 'y') { op = c; op_count = count; count = 0; return WISH_NOTHING; }
+        int many = try times();
+        if ((c == '<' || c == '>') && prefix == 0) { prefix = c; return WISH_NOTHING; }
+        if (c == 'g') { prefix = c; return WISH_NOTHING; }
+        try cancel();
+        if (c == 'G') { return WISH_END; }
+        try command(c, many);
+        return WISH_NOTHING;
+    }
+
+    // What follows d, c or y.
+    void after_operator(int c) {
+        int does = op; int many = try times();
+        if (object != 0) {
+            Span s = try Objects::find(object == 'i', c, at);
+            try cancel();
+            if (s.from != s.to) { try operate(does, s.from, s.to); }
+            return;
+        }
+        if (c == 'i' || c == 'a') { object = c; return; }
+        try cancel();
+        if (c == does) { Span s = try Motions::lines(at, many - 1); try operate_lines(does, s.from, s.to); }
+        else if (try Motions::is(c)) { try operate_motion(does, c, many); }
+    }
+
+    void command(int c, int many) {
+        int end = try Motions::line_end(at);
+        int to = at;
+        switch (c) {
+            case 'i': try insert_mode(at);
+            case 'a': to = try Motions::over(at); try insert_mode(to < end ? to : end);
+            case 'I': try insert_mode(try Motions::go('^', at, 1));
+            case 'A': try insert_mode(end);
+            case 'v': Prompt::mode = MODE_VISUAL; anchor = at;
+            case 'V': Prompt::mode = MODE_LINES; anchor = at;
+            case 'x':
+                for (int i = 0; i < many && to < end; i++) { to = try Motions::over(to); }
+                try operate('d', at, to);
+            case 'X':
+                int start = try Motions::line_start(at);
+                for (int i = 0; i < many && to > start; i++) { to = try Motions::glyph_before(to); }
+                try operate('d', to, at);
+            case 'D': Span s = try Motions::lines(at, many - 1); try operate('d', at, s.to);
+            case 'C': Span d = try Motions::lines(at, many - 1); try operate('c', at, d.to);
+            case 'o': try change(end, end); at = end; try type("\n", 0, 1);
+            case 'O': int first = try Motions::line_start(at); try change(first, first); try type("\n", 0, 1); at = first;
+            case '<', '>': Span t = try Motions::lines(at, many - 1); try begin(); try shift(at, t.to, c == '>');
+            case '~':
+                for (int i = 0; i < many && to < end; i++) { to = try Motions::over(to); }
+                try begin(); try swap_case(at, to); try finish(to);
+            case 'p', 'P': try put(c == 'p', many);
+            case 'u': try swap_with(true);
+        }
+    }
+
+    // Every line that has something of from..to moves by four columns.
+    void shift(int from, int to, bool right) {
+        int first = try Motions::line_start(from); int line = try Motions::line_start(to);
+        while (true) {
+            if (right) { try replace(line, line, "    ", 0, 4); }
+            else { int k = 0; while (k < 4 && line + k < n && try words[line + k] == ' ') { k++; } try cut(line, line + k); }
+            if (line <= first) { break; }
+            line = try Motions::line_start(line - 1);
+        }
+        try finish(try Motions::go('^', first, 1));
+    }
+
+    void swap_case(int from, int to) {
+        int i = from;
+        while (i < to) {
+            int g = try Width::read(words, i, n); int c = try other_case(g & 0xffffff);
+            if (c != (g & 0xffffff)) { try Width::put(words, i, c); changes++; }      // both take as many bytes
+            i += g >> 24;
+        }
+    }
+    int other_case(int c) {
+        if ((c >= 'a' && c <= 'z') || (c >= 0xe0 && c <= 0xfe && c != 0xf7) || (c >= 0x3b1 && c <= 0x3c9 && c != 0x3c2) || (c >= 0x430 && c <= 0x44f)) { return c - 32; }
+        if ((c >= 'A' && c <= 'Z') || (c >= 0xc0 && c <= 0xde && c != 0xd7) || (c >= 0x391 && c <= 0x3a9) || (c >= 0x410 && c <= 0x42f)) { return c + 32; }
+        if (c >= 0x400 && c <= 0x40f) { return c + 80; }
+        if (c >= 0x450 && c <= 0x45f) { return c - 80; }
+        if ((c >= 0x100 && c <= 0x12f) || (c >= 0x132 && c <= 0x137) || (c >= 0x14a && c <= 0x177)) { return c ^ 1; }
+        if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17e)) { return (c & 1) == 1 ? c + 1 : c - 1; }
+        return c;
+    }
+
+    // ---- putting what was copied ----
+
+    bool put_after; int put_times;
+
+    // It has to be asked for; until it comes no key is looked at.
+    void put(bool after, int many) { put_after = after; put_times = many; try Clipboard::ask(); }
+
+    // Here it is. Lines go below or above the cursor's, anything else after or before the cursor.
+    pub void put_now(const byte[] src, int m, bool lines) {
+        try cleaned(src, m);
+        if (nclean == 0) { return; }
+        if (lines && try clean[nclean - 1] != '\n') { try clean[nclean] = '\n'; nclean++; }
+        if ((long)n + (long)nclean * (long)put_times >= (long)SIZE) { try App::tell("That is too long for a message.", TONE_WARNING); return; }
+        try begin();
+        int to = at;
+        if (lines) {
+            to = put_after ? try Motions::line_end(at) + 1 : try Motions::line_start(at);
+            bool last = to > n;                                     // the line break goes before the lines, not after
+            if (last) { try replace(n, n, "\n", 0, 1); }
+            for (int i = 0; i < put_times; i++) { try replace(to, to, clean, 0, nclean); }
+            if (last) { try cut(n - 1, n); }
+            try finish(try Motions::go('^', to, 1));
+            return;
+        }
+        if (put_after && at < n && try words[at] != '\n') { to = try Motions::over(at); }
+        for (int i = 0; i < put_times; i++) { try replace(to, to, clean, 0, nclean); }
+        try finish(try Motions::glyph_before(to + nclean * put_times));
+    }
+
+    // ---- visual mode ----
+
+    // What is selected: whole glyphs, or whole lines.
+    pub Span selected() {
+        Span s;
+        s.from = anchor < at ? anchor : at; s.to = anchor < at ? at : anchor;
+        if (s.to > n) { s.to = n; }
+        if (Prompt::mode == MODE_LINES) {
+            s.from = try Motions::line_start(s.from); s.to = try Motions::line_end(s.to);
+            if (s.to < n) { s.to++; }
+        } else { s.from = try Motions::glyph_start(s.from); s.to = try Motions::over(s.to); }
+        return s;
+    }
+    void leave_visual() { Prompt::mode = MODE_NORMAL; try cancel(); at = try Motions::settle(at); }
+
+    void visual_key(int c, int k) {
+        bool lines = Prompt::mode == MODE_LINES;
+        if (k == Keys::ESCAPE || c == (lines ? 'V' : 'v')) { try leave_visual(); return; }
+        if (c == 'v' || c == 'V') { Prompt::mode = lines ? MODE_VISUAL : MODE_LINES; return; }
+        if (c == 0 || ((prefix == '<' || prefix == '>') && c != prefix)) { try cancel(); return; }
+        if (try finds(c)) { return; }
+        if (object != 0) {
+            Span s = try Objects::find(object == 'i', c, at);
+            object = 0;
+            if (s.from != s.to) { anchor = s.from; at = try Motions::glyph_before(s.to); }
+            return;
+        }
+        if (try counts(c)) { return; }
+        if (c == 'i' || c == 'a') { object = c; return; }
+        if (prefix == 'g') { prefix = 0; if (c == 'g') { try move('g', false); } else { try cancel(); } return; }
+        if (c == 'G' || c == 'j' || c == 'k' || (!lines && try Motions::is(c))) { try move(c, false); return; }
+        if (c == 'g' || ((c == '<' || c == '>') && prefix == 0)) { prefix = c; return; }
+        try cancel();
+        Span s = try selected();
+        switch (c) {
+            case 'o': int was = anchor; anchor = at; at = was; Rows::want = -1;
+            case '<', '>': int from = anchor < at ? anchor : at; int to = anchor < at ? at : anchor; try leave_visual(); try begin(); try shift(from, to, c == '>');
+            case 'y': try yank(s, lines); try leave_visual();
+            case 'd', 'x': try leave_visual(); try operate('d', s.from, s.to);
+            case 'D': try yank(s, lines); try leave_visual(); try operate('d', s.from, s.to);
+            case 'c': try change(s.from, lines && s.to > s.from && try words[s.to - 1] == '\n' ? s.to - 1 : s.to);
+            case '~': try leave_visual(); try begin(); try swap_case(s.from, s.to); try finish(s.from);
+        }
+    }
+    void yank(Span s, bool lines) { try Clipboard::copy(words, s.from, s.to - s.from - (lines && s.to > s.from && try words[s.to - 1] == '\n' ? 1 : 0), lines); }
+}

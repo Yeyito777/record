@@ -1,0 +1,47 @@
+// The system's clipboard, for text. It is reached through the programs of the system, as a
+// terminal has none of its own; with none of them there, what was copied here is remembered here.
+//
+//     try Clipboard::copy(words, from, n, false);         // lines: it is whole lines, which p puts below
+//     try Clipboard::ask();                               // the answer goes to Editor::put_now
+module Clipboard {
+    byte mine[Editor::SIZE + 1]; int nmine; bool lines;     // what was copied last
+    byte both[Editor::SIZE];
+    Running@ reading; Running@ writing;
+
+    pub void copy(const byte[] src, int from, int n, bool whole) {
+        nmine = try Emojis::written(src, from, n, mine);
+        lines = whole;
+        if (whole && nmine < len(mine)) { try mine[nmine] = '\n'; nmine++; }
+        if (!term_ok() || nmine > Editor::SIZE) { return; }     // a test leaves the user's alone
+        if (writing != null) { try Run::stop(writing); delete writing; }
+        byte size[16]; int k = try Bytes::put_number(size, 0, nmine);
+        writing = try Run::start("exec 2>/dev/null; trap '' HUP; if command -v pbcopy >&2; then set -- \"$1\" pbcopy; elif [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-copy >&2; then set -- \"$1\" wl-copy; elif command -v xclip >&2; then set -- \"$1\" xclip -selection clipboard; else exit 1; fi; n=$1; shift; head -c \"$n\" | \"$@\" >/dev/null", size, k, mine, nmine, 3000);
+    }
+
+    // True from ask() until the answer has been used: keys wait for it.
+    pub bool busy() { return reading != null; }
+
+    pub void ask() {
+        if (!term_ok()) { try Editor::put_now(mine, nmine, lines); return; }
+        reading = try Run::start("exec 2>/dev/null; if command -v pbpaste >&2; then exec pbpaste; fi; if [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-paste >&2; then l='wl-paste --list-types'; p='wl-paste --no-newline --type'; elif [ -n \"$DISPLAY\" ] && command -v xclip >&2; then l='xclip -selection clipboard -o -t TARGETS'; p='xclip -selection clipboard -o -t'; else exit 1; fi; t=$($l) || exit 1; for m in UTF8_STRING 'text/plain;charset=utf-8' text/plain STRING TEXT; do if printf '%s\\n' \"$t\" | grep -qxF \"$m\"; then exec $p \"$m\"; fi; done; exit 1", "", 0, "", 0, 1500);
+    }
+
+    pub void look() {
+        if (writing != null && try Run::over(writing)) { delete writing; }
+        if (reading == null || !(try Run::over(reading))) { return; }
+        bool there = try reading.status == 0; int n = try reading.n;
+        if (there) { try Bytes::move(both, 0, reading.said, 0, n); }
+        delete reading;
+        App::redraw();
+        if (!there) { try Editor::put_now(mine, nmine, lines); return; }
+        // still the lines copied here? wl-paste leaves out the last line break
+        bool ours = lines && (n == nmine || n + 1 == nmine) && try Bytes::same(both, 0, mine, 0, n);
+        try Editor::put_now(both, n, ours);
+    }
+}
+
+module ClipboardWork : Works(40) {
+    void begin() { }
+    void step() { try Clipboard::look(); }
+    int due() { return -1; }                                // a pty that says something ends the sleep
+}
