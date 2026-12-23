@@ -89,7 +89,7 @@ const web = Bun.serve({
     const body = request.method === "GET" || request.method === "DELETE" ? undefined : await request.text();
     if (body === "" && request.headers.has("content-type")) return json({ message: "The request body contains invalid JSON.", code: 50109 }, 400);
     if (path === "/api/v9/users/@me/settings-proto/1") {
-      if (request.method === "PATCH") settings = Buffer.from(JSON.parse(body!).settings, "base64");
+      if (request.method === "PATCH") settings = Buffer.concat([settings.subarray(0, 4), Buffer.from(JSON.parse(body!).settings, "base64")]);     // what is not named stays
       return json({ settings: settings.toString("base64") });
     }
     if (path.endsWith("/application-command-index")) return json(apps);

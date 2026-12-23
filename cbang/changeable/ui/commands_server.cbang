@@ -555,7 +555,7 @@ module ServerCommands : Answers(30) {
         if (!aloud) { return false; }
         byte all[200];
         int m = try Bytes::put(all, 0, why);
-        if (len(limit) > 0) { int v = try at(o, limit); m += try choice(list, src, v, other); try Bytes::put(all, try Bytes::put(all, 0, why), other); m = try Bytes::length(all); try Bytes::put(all, m, after); }
+        if (len(limit) > 0) { int k = try choice(list, src, try at(o, limit), other); try Bytes::move(all, m, other, 0, k); try Bytes::put(all, m + k, after); }
         try warn_option("", o, all);
         return false;
     }

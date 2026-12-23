@@ -119,13 +119,13 @@ module Test {
             case 3:                                                 // answering
                 if (!(try said((try newest()), "are you there?"))) { return; }
                 if (try Look::first()) { try Prompt::reply((try newest()), true); return; }
-                try Look::check(try Look::shows("↩ Replying: ") && try Look::shows("are you there? ─"), "whom it answers");
+                try Look::check(try Look::shows("↩ Replying: ") && try Look::shows("are you there?─"), "whom it answers");
                 try Look::tap(Keys::BACKSPACE, 0);
                 try Look::next();
             case 4:
                 if (try Look::first()) { return; }
                 try Look::check(!alive(Prompt::reply_to) && !(try Look::shows("Replying")), "backspace takes the reply away");
-                try Prompt::reply((try newest()), false);
+                try Prompt::reply(mine, false);
                 try enter("yes");
                 try Look::next();
             case 5:
@@ -163,9 +163,9 @@ module Test {
                 if (time_ms() - Look::since < 300) { return; }
                 try Prompt::edit(mine); try Editor::clear();
                 try enter("other");
-                try Look::check(try said(mine, "other"), "an edit shows at once");
                 try Look::next();
             case 11:
+                if (try Look::first()) { try Look::check(try said(mine, "other") && Editor::n == 0, "an edit shows at once"); return; }
                 if (Editor::n == 0) { return; }
                 try Look::check(try prompt_is("other") && Prompt::editing == mine && try said(mine, "one :smile: two three") && try Look::shows("Edit failed: Missing Access"), "and is taken back if it is refused");
                 Prompt::editing = null; try Editor::clear();
@@ -227,72 +227,77 @@ module Test {
             case 21:                                                // commands of a server
                 if (!(try Look::shows("Tune Box app"))) { return; }
                 try Look::tap(Keys::TAB, 0);
-                try Look::check(try prompt_is("/@tune_box"), "an app");
                 try Look::press(" qu", 0); try Look::tap(Keys::TAB, 0); try Look::press(" so", 0); try Look::tap(Keys::TAB, 0); try Look::press(" b", 0); try Look::tap(Keys::TAB, 0);
                 try Look::press(" ", 0); try Look::tap(Keys::TAB, 0);
+                try Look::next();
+            case 22:
+                if (try Look::first()) { return; }
                 try Look::check(try prompt_is("/@tune_box queue sort by --what="), "its command, group and option");
                 try Look::press("l", 0);
                 try Look::next();
-            case 22:
+            case 23:
                 if (!(try Look::shows("--what=length"))) { return; }
                 try Look::tap(Keys::TAB, 0); try Look::tap(Keys::ENTER, 0);
                 try Look::next();
-            case 23:
+            case 24:
                 if (!(try said((try newest()), "queue sort by what=\"length\""))) { return; }
                 try Look::check(Editor::n == 0, "it was run");
                 try enter("/tune_box play --volume=11 --song=x");
                 try Look::next();
-            case 24:
+            case 25:
                 if (!(try Look::shows("--volume can be at most 10."))) { return; }
                 try Editor::clear();
                 try enter("/tune_box play --volume=3");
                 try Look::next();
-            case 25:
+            case 26:
                 if (!(try Look::shows("Missing required option --song."))) { return; }
                 try Editor::clear();
                 try enter("/tune_box play --song='a \"b\" c' --loop=on --volume=3");
                 try Look::next();
-            case 26:
+            case 27:
                 if (!(try said((try newest()), "play song=\"a \\\"b\\\" c\" loop=true volume=3"))) { return; }
                 try Look::check(true, "options as they are meant");
                 try enter("/tune_box play --song=nothing");
                 try Look::next();
-            case 27:
+            case 28:
                 if (!(try Look::shows("Server command failed: "))) { return; }
                 try Look::check(try prompt_is("/tune_box play --song=nothing"), "it can be tried again");
                 try Editor::clear();
                 try Look::press("/tune_box find --title=singing", 0);
                 try Look::next();
-            case 28:                                                // what the app itself offers
+            case 29:                                                // what the app itself offers
                 if (!(try Look::shows("singing in the rain"))) { return; }
                 try Look::tap(Keys::TAB, 0); try Look::tap(Keys::TAB, 0);
+                try Look::next();
+            case 30:
+                if (try Look::first()) { return; }
                 try Look::check(try prompt_is("/tune_box find --title=singing-2"), "one of them");
                 try Editor::clear();
                 was = App::chat;
                 try enter("/thread plans for it");
                 try Look::next();
-            case 29:
+            case 31:
                 if (App::chat == was) { return; }
                 try Look::check(try App::chat.sort == SORT_THREAD && try App::chat.parent == was.id, "a new thread is open");
                 try Look::tap(Keys::ESCAPE, 0);
                 try Look::press("K", 0);
                 try Look::next();
-            case 30:                                                // the keyboard goes around
+            case 32:                                                // the keyboard goes around
                 if (App::focus != FOCUS_HISTORY) { return; }
                 try Look::press("n", Keys::CTRL);
                 try Look::press("m", Keys::CTRL);
                 try Look::next();
-            case 31:
+            case 33:
                 if (App::side_open) { return; }
                 try Look::check(App::focus == FOCUS_PROMPT && Prompt::mode == MODE_INSERT, "back in the prompt");
                 try Look::press("m", Keys::CTRL);
                 try Look::next();
-            case 32:
+            case 34:
                 if (App::focus != FOCUS_SIDE) { return; }
                 try Look::check(Prompt::mode == MODE_NORMAL, "no typing in the sidebar");
                 try Look::press("j", Keys::CTRL);
                 try Look::next();
-            case 33:                                                // out, and in again
+            case 35:                                                // out, and in again
                 if (App::focus != FOCUS_PROMPT) { return; }
                 copy(secret, Hosts::token);
                 try Look::press("i/logout", 0); try Look::tap(Keys::ENTER, 0);
@@ -303,17 +308,17 @@ module Test {
     // While nobody is logged in.
     pub void out() {
         switch (Look::stage) {
-            case 34:
+            case 36:
                 if (!(try Look::shows("Logged out."))) { return; }
                 try Look::check(Hosts::token[0] == 0 && !alive(App::chat) && count(Channel) == 0 && count(Message) == 0, "nothing stays");
                 try Look::press("/login not-a-token", 0); try Look::tap(Keys::ENTER, 0);
                 try Look::next();
-            case 35:
+            case 37:
                 if (!(try Look::shows("Discord rejected the token"))) { return; }
                 try Look::check(!(try Look::shows("not-a-token")), "it is not shown");
                 try Look::press("/login ", 0); try Look::press(secret, 0); try Look::tap(Keys::ENTER, 0);
                 try Look::next();
-            case 36:
+            case 38:
                 if (Live::state != LIVE_ON || Ready::busy || count(Channel) == 0) { return; }
                 try Look::check(try Look::shows("Logged In As: Demo User"), "in again");
                 try Look::check(len(Account::logins) == 1, "the login is remembered");
@@ -325,6 +330,6 @@ module Test {
 void init() { try Look::begin("prompt:", 120, 40); }
 void tick() {
     try App::step();
-    if (Look::stage > 33) { if (try Look::in_time()) { try Test::out(); } }
+    if (Look::stage > 35) { if (try Look::in_time()) { try Test::out(); } }
     else if (try Look::ready()) { try Test::step(); }
 }

@@ -47,7 +47,7 @@ module Look {
     // The same whether or not we are connected.
     pub bool in_time() {
         if (over) { return false; }
-        if (time_ms() - since > 8000) { bad++; print("WRONG: nothing came of stage", stage, "connection", (int)Live::state, Live::why); try picture(); try done(); return false; }
+        if (time_ms() - since > 8000) { bad++; print("WRONG: nothing came of stage", stage, "connection", (int)Live::state, Live::why, App::notice); try picture(); try done(); return false; }
         return true;
     }
 
