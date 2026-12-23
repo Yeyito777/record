@@ -34,17 +34,18 @@ settings = Buffer.concat([settings.subarray(0, 4), Buffer.from([0x5a, settings.l
 const apps = { applications: [{ id: "900000000000000001", name: "Tune Box" }, { id: "900000000000000002", name: "Night Owl" }], application_commands: [
   { id: "900000000000000011", application_id: "900000000000000001", version: "7", type: 1, name: "play", description: "Play a song", options: [
     { type: 3, name: "song", description: "What to play", required: true, max_length: 40 }, { type: 4, name: "volume", description: "How loud", min_value: 1, max_value: 10 },
-    { type: 5, name: "loop", description: "Again and again" }, { type: 6, name: "for", description: "Whose song" }] },
+    { type: 5, name: "loop", description: "Again and again" }, { type: 6, name: "for", description: "Whose song" }, { type: 11, name: "cover", description: "Its picture", file_types: ["image"] }] },
   { id: "900000000000000012", application_id: "900000000000000001", version: "7", type: 1, name: "queue", description: "What comes next", options: [
     { type: 1, name: "show", description: "Show it" }, { type: 2, name: "sort", description: "Order it", options: [{ type: 1, name: "by", description: "By what", options: [
       { type: 3, name: "what", description: "Name or length", required: true, choices: [{ name: "Name", value: "name" }, { name: "Length", value: "length" }] }] }] }] },
   { id: "900000000000000013", application_id: "900000000000000001", version: "7", type: 1, name: "find", description: "Find a song", options: [{ type: 3, name: "title", description: "Its title", autocomplete: true }] },
   { id: "900000000000000014", application_id: "900000000000000002", version: "1", type: 1, name: "hoot", description: "Hoot", nsfw: true },
 ] };
-const interact = (payload: any) => {
+const interact = (payload: any, files?: FormData) => {
   const { data } = payload;
   if (data.version !== data.application_command.version || !payload.session_id || !payload.nonce) return json({ message: "Invalid Form Body", code: 50035 }, 400);
   const typed = (options: any[]): string => options.map((o) => o.options ? `${o.name} ${typed(o.options)}` : o.type < 3 ? o.name : `${o.name}=${JSON.stringify(o.value)}`).join(" ");
+  for (const { id, filename } of data.attachments) if ((files?.get(`files[${id}]`) as File | null)?.name !== filename) return json({ message: "A file is missing", code: 50035 }, 400);
   if (payload.type === 4) {
     const word = data.options.find((o: any) => o.focused).value;
     server.dispatch("APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE", { nonce: payload.nonce, choices: [{ name: `${word} in the rain`, value: `${word}-1` }, { name: `${word} at night`, value: `${word}-2` }] });
@@ -134,7 +135,7 @@ const web = Bun.serve({
       return json({ settings: settings.toString("base64") });
     }
     if (path.endsWith("/application-command-index")) return json(apps);
-    if (path === "/api/v9/interactions") return interact(JSON.parse(body as string)) ?? new Response(null, { status: 204 });
+    if (path === "/api/v9/interactions") return interact(JSON.parse(String(body instanceof FormData ? body.get("payload_json") : body)), body instanceof FormData ? body : undefined) ?? new Response(null, { status: 204 });
     return server.fetch(`https://${request.headers.get("host")}${path}${url.search}`, { method: request.method, body, headers: { "content-type": request.headers.get("content-type") ?? "", authorization: request.headers.get("authorization") ?? "" } });
   },
   websocket: {

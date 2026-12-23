@@ -257,47 +257,58 @@ module Test {
             case 27:
                 if (!(try said((try newest()), "play song=\"a \\\"b\\\" c\" loop=true volume=3"))) { return; }
                 try Look::check(true, "options as they are meant");
+                try Uploads::pasted_one("/etc/hostname", "cover.png", "png");
+                try enter("/tune_box play --song=y");
+                try Look::next();
+            case 28:                                                 // and with a picture
+                if (!(try Look::shows("no option for one or more attached images."))) { return; }
+                try Prompt::clear();
+                try enter("/tune_box play --song=y --cover");
+                try Look::next();
+            case 29:
+                if (!(try said((try newest()), "play song=\"y\" cover=0"))) { return; }
+                try Look::check(Uploads::count == 0 && Editor::n == 0, "a picture for an option");
                 try enter("/tune_box play --song=nothing");
                 try Look::next();
-            case 28:
+            case 30:
                 if (!(try Look::shows("Server command failed: "))) { return; }
                 try Look::check(try prompt_is("/tune_box play --song=nothing"), "it can be tried again");
                 try Editor::clear();
                 try Look::press("/tune_box find --title=singing", 0);
                 try Look::next();
-            case 29:                                                // what the app itself offers
+            case 31:                                                // what the app itself offers
                 if (!(try Look::shows("singing in the rain"))) { return; }
                 try Look::tap(Keys::TAB, 0); try Look::tap(Keys::TAB, 0);
                 try Look::next();
-            case 30:
+            case 32:
                 if (try Look::first()) { return; }
                 try Look::check(try prompt_is("/tune_box find --title=singing-2"), "one of them");
                 try Editor::clear();
                 was = App::chat;
                 try enter("/thread plans for it");
                 try Look::next();
-            case 31:
+            case 33:
                 if (App::chat == was) { return; }
                 try Look::check(try App::chat.sort == SORT_THREAD && try App::chat.parent == was.id, "a new thread is open");
                 try Look::tap(Keys::ESCAPE, 0);
                 try Look::press("K", 0);
                 try Look::next();
-            case 32:                                                // the keyboard goes around
+            case 34:                                                // the keyboard goes around
                 if (App::focus != FOCUS_HISTORY) { return; }
                 try Look::press("n", Keys::CTRL);
                 try Look::press("m", Keys::CTRL);
                 try Look::next();
-            case 33:
+            case 35:
                 if (App::side_open) { return; }
                 try Look::check(App::focus == FOCUS_PROMPT && Prompt::mode == MODE_INSERT, "back in the prompt");
                 try Look::press("m", Keys::CTRL);
                 try Look::next();
-            case 34:
+            case 36:
                 if (App::focus != FOCUS_SIDE) { return; }
                 try Look::check(Prompt::mode == MODE_NORMAL, "no typing in the sidebar");
                 try Look::press("j", Keys::CTRL);
                 try Look::next();
-            case 35:                                                // out, and in again
+            case 37:                                                // out, and in again
                 if (App::focus != FOCUS_PROMPT) { return; }
                 copy(secret, Hosts::token);
                 try Look::press("i/logout", 0); try Look::tap(Keys::ENTER, 0);
@@ -308,17 +319,17 @@ module Test {
     // While nobody is logged in.
     pub void out() {
         switch (Look::stage) {
-            case 36:
+            case 38:
                 if (!(try Look::shows("Logged out."))) { return; }
                 try Look::check(Hosts::token[0] == 0 && !alive(App::chat) && count(Channel) == 0 && count(Message) == 0, "nothing stays");
                 try Look::press("/login not-a-token", 0); try Look::tap(Keys::ENTER, 0);
                 try Look::next();
-            case 37:
+            case 39:
                 if (!(try Look::shows("Discord rejected the token"))) { return; }
                 try Look::check(!(try Look::shows("not-a-token")), "it is not shown");
                 try Look::press("/login ", 0); try Look::press(secret, 0); try Look::tap(Keys::ENTER, 0);
                 try Look::next();
-            case 38:
+            case 40:
                 if (Live::state != LIVE_ON || Ready::busy || count(Channel) == 0) { return; }
                 try Look::check(try Look::shows("Logged In As: Demo User"), "in again");
                 try Look::check(len(Account::logins) == 1, "the login is remembered");
@@ -330,6 +341,6 @@ module Test {
 void init() { try Look::begin("prompt:", 120, 40); }
 void tick() {
     try App::step();
-    if (Look::stage > 35) { if (try Look::in_time()) { try Test::out(); } }
+    if (Look::stage > 37) { if (try Look::in_time()) { try Test::out(); } }
     else if (try Look::ready()) { try Test::step(); }
 }
