@@ -94,7 +94,7 @@ module Complete {
     }
 
     void choose(int by) {
-        chosen = by > 0 ? (chosen + 1) % count : (chosen <= 0 ? count : chosen) - 1;
+        if (by > 0) { chosen = chosen + 1 < count ? chosen + 1 : 0; } else { chosen = (chosen <= 0 ? count : chosen) - 1; }
         int n = try Sources::insert(source, try rows[chosen], put);
         try Editor::complete(from, to, put, 0, n);
         to = from + n;
@@ -171,11 +171,11 @@ module Files : Sources(90) {
         if (n == 1) { try Editor::complete(a, a + 1, "~/", 0, 2); return true; }
         folder = n;
         while (folder > 0 && try token[folder - 1] != '/') { folder--; }
-        byte args[2048]; try Bytes::move(args, 0, token, 0, folder); int n = folder;
-        try args[n] = 0; n++;
-        try Bytes::move(args, n, token, folder, ntoken - folder); n += ntoken - folder;
-        if (asking != null) { try Run::stop(asking); delete asking; }
-        asking = try Run::start("exec 2>/dev/null; d=$1; case $d in '~/'*) d=$HOME/${d#??};; esac; cd -- \"$d\" || exit; case $2 in .*) a=-A;; *) a=;; esac; ls -1p $a | while IFS= read -r f; do case $f in \"$2\"*) printf '%s\\n' \"$f\";; esac; done", args, n, "", 0, 2000);
+        byte args[2048]; try Bytes::move(args, 0, token, 0, folder); int size = folder;
+        try args[size] = 0; size++;
+        try Bytes::move(args, size, token, folder, ntoken - folder); size += ntoken - folder;
+        if (asking != null) { try Run::stop(asking); try free asking; asking = null; }
+        asking = try Run::start("exec 2>/dev/null; d=$1; case $d in '~/'*) d=$HOME/${d#??};; esac; cd -- \"$d\" || exit; case $2 in .*) a=-A;; *) a=;; esac; ls -1p $a | while IFS= read -r f; do case $f in \"$2\"*) printf '%s\\n' \"$f\";; esac; done", args, size, "", 0, 2000);
         asked_at = a; asked_changes = Editor::changes;
         return true;
     }
@@ -184,7 +184,7 @@ module Files : Sources(90) {
         if (asking == null || !(try Run::over(asking))) { return; }
         nall = try asking.n;
         try Bytes::move(all, 0, asking.said, 0, nall);
-        delete asking;
+        try free asking; asking = null;
         if (asked_changes != Editor::changes || App::focus != FOCUS_PROMPT || Prompt::mode != MODE_INSERT) { return; }
         try resize(starts, 0);
         for (int pass = 0; pass < 2; pass++) {              // directories first
@@ -198,7 +198,7 @@ module Files : Sources(90) {
         }
         if (len(starts) > 0) { try Complete::files(asked_at, asked_at + ntoken, len(starts)); }
         else { try Editor::type("    ", 0, 4); }            // Tab, then, as anywhere else
-        App::redraw();
+        try App::redraw();
     }
 
     int name(int which, byte[] dst) {

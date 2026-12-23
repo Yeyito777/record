@@ -16,7 +16,7 @@ module Prompt {
 
     // ---- drawing ----
 
-    int try limit(int most) { int half = most / 2; return half < 1 ? 1 : half > 10 ? 10 : half; }
+    int limit(int most) { int half = most / 2; return half < 1 ? 1 : half > 10 ? 10 : half; }
 
     // Behind a line that fills its row the cursor has a row of its own.
     bool past(Spot s) { return s.col >= Rows::width; }
@@ -77,12 +77,18 @@ module Prompt {
 
     // The keyboard goes to the prompt, to type before the cursor or after what it is on.
     pub void focus(bool append) {
-        if (App::focus == FOCUS_HISTORY) { reacting = try Chat::chosen(); try Chat::leave(); }
-        App::focus = FOCUS_PROMPT;
+        if (Shortcuts::side_of_chat == FOCUS_HISTORY) {
+            if (!composing) { reacting = try Chat::chosen(); }
+            try Chat::leave();
+        }
+        App::focus = FOCUS_PROMPT; Shortcuts::side_of_chat = FOCUS_PROMPT;
         try Editor::insert_mode(append ? try Motions::over(Editor::at) : Editor::at);
         try Complete::look();
-        App::redraw();
+        try App::redraw();
     }
+
+    // It goes elsewhere.
+    pub void leave() { try Editor::leave_insert(); if (mode != MODE_NORMAL) { try Editor::leave_visual(); } }
 
     pub void key(Input e) {
         if (e.phase == KEY_UP) { return; }
@@ -93,9 +99,9 @@ module Prompt {
         } else {
             if (e.key == Keys::BACKSPACE && Editor::at == 0 && try back_out()) { return; }
             if (try Complete::key(e)) { return; }
-            Wish w = try Editor::key(e);
-            if (w == WISH_SEND) { try send(); return; }
-            if (w != WISH_NOTHING) { try Chat::scroll(3, w == WISH_TOP ? -1 : 1); return; }
+            Wants w = try Editor::key(e);
+            if (w == WANTS_SEND) { try send(); return; }
+            if (w != WANTS_NOTHING) { try Chat::scroll(3, w == WANTS_TOP ? -1 : 1); return; }
         }
         if (Editor::changes != changed || Editor::at != at || mode != before) { try Complete::look(); }
     }
@@ -188,9 +194,9 @@ module Prompt {
     // Reacts with the one emoji that is written there, or takes it back.
     pub void react_with(Message@ m, const byte[] words, int from, int n, bool on, bool from_prompt) {
         if (!(try sent(m, "Wait until the message is sent before reacting."))) { if (!alive(m)) { try App::tell("Select a message in history before reacting.", TONE_WARNING); } return; }
-        if (!(try Emojis::read(words, from, n))) { try App::tell("Choose one emoji (type :name then Tab).", TONE_WARNING); return; }
+        if (!(try EmojiText::read(words, from, n))) { try App::tell("Choose one emoji (type :name then Tab).", TONE_WARNING); return; }
         if (from_prompt && !(try stop_reacting())) { try clear(); }
-        try Discord::react(m, Emojis::id, Emojis::name, Emojis::nname, on);
+        try Discord::react(m, EmojiText::id, EmojiText::name, EmojiText::nname, on);
     }
 
     // Space in the history: twice at once on a message reacts to it.
@@ -204,7 +210,7 @@ module Prompt {
     pub void quick(Message@ m) {
         byte emoji[64];
         int n = try Config::text("quickReactionEmoji", emoji);
-        if (n == 0 || !(try Emojis::read(emoji, 0, n)) || Emojis::id != 0) { n = try Bytes::put(emoji, 0, "❤️"); }
+        if (n == 0 || !(try EmojiText::read(emoji, 0, n)) || EmojiText::id != 0) { n = try Bytes::put(emoji, 0, "❤️"); }
         try react_with(m, emoji, 0, n, true, false);
     }
 
@@ -229,7 +235,7 @@ module Prompt {
 
     void send() {
         try Complete::close();
-        int n = try Emojis::written(Editor::words, 0, Editor::n, out);
+        int n = try EmojiText::written(Editor::words, 0, Editor::n, out);
         int from = 0;
         while (from < n && try Slash::blank(try out[from])) { from++; }
         int end = n;

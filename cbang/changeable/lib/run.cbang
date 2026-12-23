@@ -19,10 +19,10 @@ struct Running {
 module Run {
     pub Running@ start(const byte[] script, const byte[] args, int nargs, const byte[] input, int ninput, int limit) {
         Running@ r = try new Running;
-        r.began = time_ms(); r.limit = limit; r.status = -1;
+        try r.began = time_ms(); try r.limit = limit; try r.status = -1;
         try Bytes::move(r.said, 0, input, 0, ninput);
-        r.nin = ninput;
-        r.pty = open("stty raw -echo; printf '\\1'; ", script, "", args, nargs) catch 0;
+        try r.nin = ninput;
+        try r.pty = open("stty raw -echo; printf '\\1'; ", script, "", args, nargs) catch 0;
         return r;
     }
 
@@ -56,22 +56,22 @@ module Run {
         while (true) {
             int n = pty_read(try r.pty, some) catch -1;
             if (n == 0) { break; }
-            if (n < 0) { r.status = pty_status(r.pty); try stop(r); return true; }
+            if (n < 0) { try r.status = pty_status(try r.pty); try stop(r); return true; }
             int from = 0;
-            if (!r.ready) {
+            if (!try r.ready) {
                 while (from < n && try some[from] != 1) { from++; }
                 if (from == n) { continue; }
-                from++; r.ready = true;
-                if (r.nin > 0) { try pty_write(r.pty, r.said, r.nin); }
+                from++; try r.ready = true;
+                if (try r.nin > 0) { try pty_write(r.pty, r.said, r.nin); }
             }
-            int m = n - from < len(r.said) - r.n ? n - from : len(r.said) - r.n;
+            int m = n - from < len(try r.said) - try r.n ? n - from : len(try r.said) - try r.n;
             try Bytes::move(r.said, r.n, some, from, m);
-            r.n += m;
+            try r.n += m;
         }
-        if (time_ms() - r.began < r.limit) { return false; }
+        if (time_ms() - try r.began < try r.limit) { return false; }
         try stop(r);
         return true;
     }
 
-    pub void stop(Running@ r) { if (try r.pty != 0) { pty_close(r.pty) catch { } r.pty = 0; } }
+    pub void stop(Running@ r) { if (try r.pty != 0) { pty_close(r.pty) catch { } try r.pty = 0; } }
 }

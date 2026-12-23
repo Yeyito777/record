@@ -31,6 +31,13 @@ module Side {
         if (e.key == Keys::ENTER && chosen < len(rows)) { try App::go(try rows[chosen]); App::focus = FOCUS_PROMPT; }
     }
 
+    pub void scroll(int how, int by) { }        // 0 lines, 1 half pages, 2 pages, 3 to an end, 4 an eighth; by: -1 up, 1 down
+    pub void notice(int by) { }                 // to the next one with a notification
+    pub void unread(int by) { }                 // opens the next channel with one
+    pub bool busy() { return false; }           // a command is half typed, something is selected or searched for
+    pub bool typing() { return false; }         // a name or what to search for is: it gets every key
+    pub void changed() { }                      // the settings of the sidebar
+
     pub void mouse(Input e, Hit h) {
         if (e.act == MOUSE_PRESS && e.button == 0) { try App::go(try Model::channel(h.id)); try App::redraw(); }
     }

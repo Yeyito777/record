@@ -190,7 +190,7 @@ module Mentions : Sources(10) {
         try Complete::over(a - 1, Editor::at);
         return true;
     }
-    int name(int which, byte[] dst) { dst[0] = '@'; int n = try list[which].ntoken; try Bytes::move(dst, 1, list[which].token, 0, n); return n + 1; }
+    int name(int which, byte[] dst) { try dst[0] = '@'; int n = try list[which].ntoken; try Bytes::move(dst, 1, list[which].token, 0, n); return n + 1; }
     int about(int which, byte[] dst) {
         int kind = try list[which].kind; int text = try list[which].about;
         if (kind == 0 && text != 0) { return try Store::get(text, dst, 0, 200); }
@@ -243,7 +243,7 @@ module ChannelNames : Sources(15) {
         try Complete::over(a - 1, Editor::at);
         return len(rows) > 0;
     }
-    int name(int which, byte[] dst) { dst[0] = '#'; Channel@ c = try rows[which]; return alive(c) ? try Store::get(try c.name, dst, 1, 200) : 1; }
+    int name(int which, byte[] dst) { try dst[0] = '#'; Channel@ c = try rows[which]; return alive(c) ? try Store::get(try c.name, dst, 1, 200) : 1; }
     int about(int which, byte[] dst) { Channel@ c = try rows[which]; return try Bytes::put(dst, 0, alive(c) && try c.sort == SORT_THREAD ? "thread" : alive(c) && try c.sort == SORT_FORUM ? "forum" : "channel"); }
     int insert(int which, byte[] dst) { return try name(which, dst); }
     int color(int which) { return Theme::text; }

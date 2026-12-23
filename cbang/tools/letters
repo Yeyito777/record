@@ -7,22 +7,28 @@ def word(c): return not 0xFE00 <= c <= 0xFE0F and (U.category(chr(c))[0] in "LN"
 edges, inside = [], False
 for c in range(128, 0x110000):
     if word(c) != inside: edges.append(c); inside = not inside
-rows, row = [], "       "
+rows, row = [], "           "
 for e in edges:
-    if len(row) + 9 > 150: rows.append(row); row = "       "
+    if len(row) + 9 > 150: rows.append(row); row = "           "
     row += f" {e:#x},"
 rows.append(row.rstrip(","))
 (here / "changeable/lib/letters.cbang").write_text("""// Written by tools/letters. The characters words are made of: letters, digits and their marks in any script, and _.
 module Letters {
-    // Where a stretch of them begins, where it ends, where the next begins, and so on.
-    const int EDGES[] = {
+    int edges[*];                                       // where a stretch of them begins, where it ends, where the next begins, and so on
+
+    void fill_in() {
+        int all[] = {
 """ + "\n".join(rows) + """
-    };
+        };
+        try resize(edges, len(all));
+        for (int i = 0; i < len(all); i++) { try edges[i] = try all[i]; }
+    }
 
     pub bool is(int c) {
         if (c < 128) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
-        int low = 0; int high = len(EDGES);             // how many edges are at or before c
-        while (low < high) { int mid = (low + high) / 2; if (try EDGES[mid] <= c) { low = mid + 1; } else { high = mid; } }
+        if (len(edges) == 0) { try fill_in(); }
+        int low = 0; int high = len(edges);             // how many edges are at or before c
+        while (low < high) { int mid = (low + high) / 2; if (try edges[mid] <= c) { low = mid + 1; } else { high = mid; } }
         return (low & 1) == 1;
     }
 }

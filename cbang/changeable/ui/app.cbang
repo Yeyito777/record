@@ -74,15 +74,19 @@ module App {
                          27, '[', '0', ' ', 'q', 27, '[', '?', '2', '5', 'h' };
         if (term_ok()) { try term_at_end(leave, len(leave)); }
         // the other screen, keys the Kitty way (27: all of them, letting go too, with their text), the mouse, focus, pastes; and what is a cell's size?
-        try send("\e[?1049h\e[>27u\e[?1003h\e[?1006h\e[?1004h\e[?2004h\e[16t\e[?2032$p\e[?2033$p\e]12;#");
-        byte hex[8]; int c = Theme::cursor;
-        for (int i = 5; i >= 0; i--) { int d = c & 15; try hex[i] = (byte)(d < 10 ? '0' + d : 'a' + d - 10); c = c >> 4; }
-        try send(hex);
-        try send("\e\\");
+        try send("\e[?1049h\e[>27u\e[?1003h\e[?1006h\e[?1004h\e[?2004h\e[16t\e[?2032$p\e[?2033$p");
+        try color_cursor();
         for (int i = 0; i < Works::count; i++) { try Works::begin(i); }
         if (try Config::number("test.port", 0) > 0) { try Config::text("test.host", Wire::via); Wire::port = try Config::number("test.port", 0); }      // ./demo
         if (try Config::there("token")) { try Config::text("token", Wire::token); }
         if (Wire::token[0] != 0) { try Live::start(); }
+    }
+
+    // Gives the terminal's cursor the colour of the theme.
+    pub void color_cursor() {
+        byte hex[8]; int c = Theme::cursor;
+        for (int i = 5; i >= 0; i--) { int d = c & 15; try hex[i] = (byte)(d < 10 ? '0' + d : 'a' + d - 10); c = c >> 4; }
+        try send("\e]12;#"); try send(hex); try send("\e\\");
     }
 
     // Codes for the terminal that belong to no frame.
@@ -104,10 +108,10 @@ module App {
         if (Discord::notices != heard) { heard = Discord::notices; try tell(Discord::notice, TONE_BAD); }
         for (int i = 0; i < Works::count; i++) { Works::step(i) catch (e) { try failed("a background job", e); } }
         try Keys::poll();
-        Input e = try Keys::next();
-        while (e.kind != IN_NONE) {
+        while (!(try Clipboard::busy())) {               // until p has its text, what was typed after it waits
+            Input e = try Keys::next();
+            if (e.kind == IN_NONE) { break; }
             input(e) catch (wrong) { try failed("a key", wrong); }
-            e = try Keys::next();
         }
         int now = time_ms();
         if (notice[0] != 0 && now - notice_until >= 0) { fill(notice, 0); dirty = true; }
@@ -136,6 +140,7 @@ module App {
             if (e.key == 2033 && (e.text == 1 || e.text == 3)) { Glide::clips = true; dirty = true; }
         }
         if (e.kind == IN_CELL) { cell_h = e.key; cell_w = e.text; dirty = true; return; }
+        if (e.kind == IN_KEY && e.key == 'c' && e.mods == Keys::CTRL && e.phase != KEY_UP) { quit(); return; }
         for (int i = 0; i < Overlays::count; i++) {
             if (!(try Overlays::open(i))) { continue; }
             if (e.kind == IN_MOUSE) { try Overlays::mouse(i, e, try Hits::at(e.row, e.col)); return; }
@@ -143,6 +148,11 @@ module App {
         }
         if (e.kind == IN_MOUSE) { try mouse(e); return; }
         if (e.kind != IN_KEY && e.kind != IN_PASTE) { return; }
+        try pane_input(e);
+    }
+
+    // A key or a paste, with nothing over the panes that takes it.
+    pub void pane_input(Input e) {
         if (e.phase != KEY_UP) { dirty = true; }
         if (try Shortcuts::key(e)) { return; }
         switch (focus) {
@@ -153,7 +163,8 @@ module App {
         }
     }
 
-    void mouse(Input e) {
+    pub void mouse(Input e) {
+        if (e.act != MOUSE_MOVE) { try Prompt::no_space(); }
         Hit h = try Hits::at(e.row, e.col);
         int shape = h.hand ? 1 : h.kind == HIT_CHAT || h.kind == HIT_PROMPT ? 2 : 0;
         if (shape != hand) { hand = shape; try send(shape == 1 ? "\e]777;mouseshape;hand\e\\" : shape == 2 ? "\e]777;mouseshape;text\e\\" : "\e]777;mouseshape;pointer\e\\"); }

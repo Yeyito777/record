@@ -75,7 +75,7 @@ module Slash {
 
     // ---- searching ----
 
-    bool blank(int c) { return c == ' ' || c == '\t' || c == '\n'; }
+    pub bool blank(int c) { return c == ' ' || c == '\t' || c == '\n'; }
 
     // The words of raw from here on.
     void split(int from) {
@@ -174,7 +174,7 @@ module Slash {
 
     pub int shown(int which, byte[] dst) {
         Way w = try ways[which]; int at = 0;
-        if (w.from == 0) { dst[0] = '/'; at = 1; }
+        if (w.from == 0) { try dst[0] = '/'; at = 1; }
         int n = try paths[w.path].n - w.from;
         try Bytes::move(dst, at, paths[w.path].text, w.from, n);
         return at + n;

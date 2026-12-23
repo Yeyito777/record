@@ -1,0 +1,9 @@
+// The slash commands of a server's apps: /@app command --option=value.
+module ServerCommands {
+    pub int look(int first, bool some) { return 0; }
+    pub int name(int which, byte[] dst) { return 0; }
+    pub int about(int which, byte[] dst) { return 0; }
+    pub int insert(int which, byte[] dst) { return 0; }
+    pub int known(const byte[] src, int a, int b) { return a; }
+    pub bool run(const byte[] src, int a, int b) { return false; }
+}

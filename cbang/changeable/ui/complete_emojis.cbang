@@ -93,7 +93,7 @@ module EmojiNames : Sources(20) {
             try ids[customs] = try Json::id(parts, src, try Json::get(parts, src, e, "id"));
             try moves[customs] = try Json::yes(parts, try Json::get(parts, src, e, "animated"));
             try homes[customs] = g;
-            try Emojis::of(try ids[customs], try moves[customs], called, 0, k);
+            try EmojiText::of(try ids[customs], try moves[customs], called, 0, k);
             customs++;
         }
     }
@@ -119,9 +119,9 @@ module EmojiNames : Sources(20) {
         return n;
     }
     int about(int which, byte[] dst) {
-        dst[0] = ':';
+        try dst[0] = ':';
         if (which >= 100000) {
-            int n = try Emojis::called(try ids[which - 100000], dst, 1);
+            int n = try EmojiText::called(try ids[which - 100000], dst, 1);
             n = try Bytes::put(dst, n, ": · ");
             return try Store::get(try homes[which - 100000].name, dst, n, n + 100);
         }

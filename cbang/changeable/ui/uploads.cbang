@@ -1,0 +1,14 @@
+// Pictures and files that go with the next message, in the row above the prompt's text.
+module Uploads {
+    pub int count;
+    pub int height() { return 0; }                              // rows it takes there
+    pub void draw(int row, int col, int w) { }
+    pub void paste() { try App::tell("Pictures cannot be pasted yet", TONE_WARNING); }          // Ctrl-V: the picture in the clipboard
+    pub void add(const byte[] path, int from, int n) { try App::tell("Files cannot be sent yet", TONE_WARNING); }
+    pub bool drop() { return false; }                           // the last one goes; whether there was one
+    pub void clear() { }
+    pub void send(Channel@ c, const byte[] words, int n, Message@ to, bool ping) { }
+    pub void put_away() { }                                     // while the prompt is lent to a reaction
+    pub void bring_back() { }
+    pub bool pasted(const byte[] words, int n) { return false; }        // whether the paste was a file's name, and it is taken
+}

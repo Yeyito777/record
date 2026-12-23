@@ -10,7 +10,7 @@ registry Commands {
 module Typed {
     byte line[Editor::SIZE]; byte first[64];
 
-    int word_end(const byte[] src, int a, int b) { while (a < b && !(try Slash::blank(try src[a]))) { a++; } return a; }
+    pub int word_end(const byte[] src, int a, int b) { while (a < b && !(try Slash::blank(try src[a]))) { a++; } return a; }
 
     // The command of that name, or -1.
     int which(const byte[] src, int a, int b) {
@@ -115,11 +115,11 @@ module QuickReactCommand : Commands(61) {
             try App::tell(note, TONE_MUTED);
             return;
         }
-        if (!(try Emojis::read(rest, 0, n)) || Emojis::id != 0) { try Typed::usage("Usage: /quickreact <standard emoji> (e.g. /quickreact :heart:)"); return; }
-        try Config::keep_text("quickReactionEmoji", Emojis::name, Emojis::nname);
+        if (!(try EmojiText::read(rest, 0, n)) || EmojiText::id != 0) { try Typed::usage("Usage: /quickreact <standard emoji> (e.g. /quickreact :heart:)"); return; }
+        try Config::keep_text("quickReactionEmoji", EmojiText::name, EmojiText::nname);
         int at = try Bytes::put(note, 0, "Double-Space reaction set to ");
-        try Bytes::move(note, at, Emojis::name, 0, Emojis::nname);
-        try Bytes::put(note, at + Emojis::nname, ".");
+        try Bytes::move(note, at, EmojiText::name, 0, EmojiText::nname);
+        try Bytes::put(note, at + EmojiText::nname, ".");
         try App::tell(note, TONE_GOOD);
     }
 }

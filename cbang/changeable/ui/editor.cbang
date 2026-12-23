@@ -1,6 +1,6 @@
 // The vim editor of the prompt: its text, the cursor, undo, and what each key does to them.
 //
-//     Wish w = try Editor::key(e);            // what is left to do for the one who has the editor
+//     Wants w = try Editor::key(e);            // what is left to do for the one who has the editor
 //     try Editor::set(text, 0, n);            // other text, the old one undo away
 //     Editor::words[0..Editor::n)             // the text; Editor::at is the cursor in it
 //
@@ -9,7 +9,7 @@
 // is drawn on top of it, and the cursor of normal mode stands on glyphs.
 
 enum Mode { MODE_INSERT, MODE_NORMAL, MODE_VISUAL, MODE_LINES }
-enum Wish { WISH_NOTHING, WISH_SEND, WISH_TOP, WISH_END }
+enum Wants { WANTS_NOTHING, WANTS_SEND, WANTS_TOP, WANTS_END }
 
 struct Before { int text; int at; }             // what an undo goes back to; text is the Store's
 struct Span { int from; int to; }
@@ -176,8 +176,8 @@ module Editor {
             else if (c == '\t') { i++; try Bytes::put(clean, nclean, "    "); nclean += 4; continue; }
             else if ((c < 32 && c != '\n') || c == 127) { i++; continue; }
             else if (c == '<') {
-                int size = try Emojis::token(src, i, m);
-                if (size > 0) { nclean = try Width::put(clean, nclean, Emojis::found); i += size; continue; }
+                int size = try EmojiText::token(src, i, m);
+                if (size > 0) { nclean = try Width::put(clean, nclean, EmojiText::found); i += size; continue; }
                 i++;
             } else { i++; }
             try clean[nclean] = (byte)c; nclean++;
@@ -215,7 +215,7 @@ module Editor {
 
     // ---- keys ----
 
-    pub Wish key(Input e) {
+    pub Wants key(Input e) {
         if (Prompt::mode == MODE_INSERT) { return try insert_key(e); }
         int c = (e.mods & ~Keys::SHIFT) == 0 ? e.text : 0;
         if (find == 0 && !replacing) {                              // arrows are h j k l 0 $
@@ -228,11 +228,11 @@ module Editor {
                 case Keys::END: c = '$';
             }
         }
-        if (Prompt::mode != MODE_NORMAL) { try visual_key(c, e.key); return WISH_NOTHING; }
+        if (Prompt::mode != MODE_NORMAL) { try visual_key(c, e.key); return WANTS_NOTHING; }
         return try normal_key(c, e);
     }
 
-    Wish insert_key(Input e) {
+    Wants insert_key(Input e) {
         int sign = 0;
         switch (e.key) {                                            // st sends ctrl with 1, 2, 3, 9, 0 and - as these
             case Keys::F1 + 13: sign = 0x2190;
@@ -242,14 +242,14 @@ module Editor {
             case Keys::F1 + 22: sign = 0x2713;
             case Keys::F1 + 23: sign = 0x2014;
         }
-        if (sign != 0) { try type_char(sign); return WISH_NOTHING; }
-        if (e.text != 0 && (e.mods & ~Keys::SHIFT) == 0) { try type_char(e.text); return WISH_NOTHING; }
-        if (e.key == 'l' && e.mods == Keys::CTRL) { try type("\n", 0, 1); return WISH_NOTHING; }
+        if (sign != 0) { try type_char(sign); return WANTS_NOTHING; }
+        if (e.text != 0 && (e.mods & ~Keys::SHIFT) == 0) { try type_char(e.text); return WANTS_NOTHING; }
+        if (e.key == 'l' && e.mods == Keys::CTRL) { try type("\n", 0, 1); return WANTS_NOTHING; }
         switch (e.key) {
             case Keys::ENTER:
-                if ((e.mods & Keys::SHIFT) != 0) { try type("\n", 0, 1); return WISH_NOTHING; }
-                return WISH_SEND;
-            case Keys::ESCAPE: try leave_insert(); return WISH_NOTHING;
+                if ((e.mods & Keys::SHIFT) != 0) { try type("\n", 0, 1); return WANTS_NOTHING; }
+                return WANTS_SEND;
+            case Keys::ESCAPE: try leave_insert(); return WANTS_NOTHING;
             case Keys::TAB: try type("    ", 0, 4);
             case Keys::BACKSPACE:
                 int from = at >= 4 && try blanks(at - 4) ? at - 4 : try Motions::glyph_before(at);
@@ -265,7 +265,7 @@ module Editor {
             case Keys::UP: try Rows::move(-1, 1, false);
             case Keys::DOWN: try Rows::move(1, 1, false);
         }
-        return WISH_NOTHING;
+        return WANTS_NOTHING;
     }
     bool blanks(int from) { return try Bytes::same(words, from, "    ", 0, 4); }
 
@@ -348,42 +348,42 @@ module Editor {
         if (to != at) { try operate(does, to < at ? to : at, to < at ? at : to); }
     }
 
-    Wish normal_key(int c, Input e) {
-        if (e.key == 'r' && e.mods == Keys::CTRL) { try swap_with(false); return WISH_NOTHING; }
+    Wants normal_key(int c, Input e) {
+        if (e.key == 'r' && e.mods == Keys::CTRL) { try swap_with(false); return WANTS_NOTHING; }
         if (e.key == Keys::ENTER) {
             bool half = try pending(); bool splits = replacing && at < n && try words[at] != '\n';
             try cancel();
             if (splits) { try begin(); try replace(at, try Motions::over(at), "\n", 0, 1); try finish(at + 1); }
-            return half ? WISH_NOTHING : WISH_SEND;
+            return half ? WANTS_NOTHING : WANTS_SEND;
         }
         if (c == 0) {
             bool half = try pending();
             try cancel();
-            if (half) { return WISH_NOTHING; }
+            if (half) { return WANTS_NOTHING; }
             if (e.key == Keys::BACKSPACE && at > 0) { int from = try Motions::glyph_before(at); try operate('d', from, at); }
             if (e.key == Keys::DELETE && at < n) { try operate('d', at, try Motions::over(at)); }
-            return WISH_NOTHING;
+            return WANTS_NOTHING;
         }
-        if ((prefix == '<' || prefix == '>') && c != prefix) { try cancel(); return WISH_NOTHING; }
+        if ((prefix == '<' || prefix == '>') && c != prefix) { try cancel(); return WANTS_NOTHING; }
         if (replacing) {
             try cancel();
             if (at < n && try words[at] != '\n') { byte one[4]; int m = try Width::put(one, 0, c); try begin(); try replace(at, try Motions::over(at), one, 0, m); try finish(at); }
-            return WISH_NOTHING;
+            return WANTS_NOTHING;
         }
-        if (find == 0 && try counts(c)) { return WISH_NOTHING; }
-        if (find == 0 && c == 'r' && op == 0) { replacing = true; return WISH_NOTHING; }
-        if (try finds(c)) { return WISH_NOTHING; }
-        if (op != 0) { try after_operator(c); return WISH_NOTHING; }
-        if (prefix == 'g') { try cancel(); return c == 'g' ? WISH_TOP : WISH_NOTHING; }
-        if (try Motions::is(c)) { try move(c, true); return WISH_NOTHING; }
-        if (c == 'd' || c == 'c' || c == 'y') { op = c; op_count = count; count = 0; return WISH_NOTHING; }
+        if (find == 0 && try counts(c)) { return WANTS_NOTHING; }
+        if (find == 0 && c == 'r' && op == 0) { replacing = true; return WANTS_NOTHING; }
+        if (try finds(c)) { return WANTS_NOTHING; }
+        if (op != 0) { try after_operator(c); return WANTS_NOTHING; }
+        if (prefix == 'g') { try cancel(); return c == 'g' ? WANTS_TOP : WANTS_NOTHING; }
+        if (try Motions::is(c)) { try move(c, true); return WANTS_NOTHING; }
+        if (c == 'd' || c == 'c' || c == 'y') { op = c; op_count = count; count = 0; return WANTS_NOTHING; }
         int many = try times();
-        if ((c == '<' || c == '>') && prefix == 0) { prefix = c; return WISH_NOTHING; }
-        if (c == 'g') { prefix = c; return WISH_NOTHING; }
+        if ((c == '<' || c == '>') && prefix == 0) { prefix = c; return WANTS_NOTHING; }
+        if (c == 'g') { prefix = c; return WANTS_NOTHING; }
         try cancel();
-        if (c == 'G') { return WISH_END; }
+        if (c == 'G') { return WANTS_END; }
         try command(c, many);
-        return WISH_NOTHING;
+        return WANTS_NOTHING;
     }
 
     // What follows d, c or y.
@@ -503,7 +503,7 @@ module Editor {
         } else { s.from = try Motions::glyph_start(s.from); s.to = try Motions::over(s.to); }
         return s;
     }
-    void leave_visual() { Prompt::mode = MODE_NORMAL; try cancel(); at = try Motions::settle(at); }
+    pub void leave_visual() { Prompt::mode = MODE_NORMAL; try cancel(); at = try Motions::settle(at); }
 
     void visual_key(int c, int k) {
         bool lines = Prompt::mode == MODE_LINES;

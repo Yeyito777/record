@@ -32,5 +32,29 @@ module Chat {
         if (e.text == 'j' && up > 0) { up--; try Glide::intend(); }
     }
 
+    // ---- for the prompt, its commands and its keys ----
+
+    pub Message@ chosen() { return null; }                      // the message the cursor is on
+    pub void enter(int how) { }                                 // the keyboard comes: 0 by Ctrl-N, 1 by Shift-K; App::focus is set already
+    pub void leave() { }                                        // it goes
+    pub void scroll(int how, int by) { if (how == 3) { up = by < 0 ? 1000000 : 0; } else { up -= by * (how == 0 ? 1 : 10); if (up < 0) { up = 0; } } try App::redraw(); }       // 0 lines, 1 half pages, 2 pages, 3 to an end; by: -1 up, 1 down
+    pub bool cancel() { return false; }                         // Ctrl-Q; whether there was anything to cancel
+    pub bool busy() { return false; }                           // a command is half typed, or something is selected
+    pub void say(const byte[] what, int n, Tone tone) { try App::tell(what, tone); }        // a line among the messages that only we see
+    pub void pinned() { }                                       // shows the pinned ones, or all again
+    pub void details() { }                                      // Ctrl-O
+    pub void pictures(bool show) { }                            // whether they are open from the start
+
+    // What was written in a message, as Discord has it. Returns the length.
+    pub int content(Message@ m, byte[] dst) {
+        if (reader == null) { reader = try new JsonReader; }
+        int n = try Store::get(try m.raw, raw, 0, len(raw));
+        try Json::begin(reader, 0, n);
+        if (!(try Json::parse(reader, raw, parts, len(parts)))) { return 0; }
+        return try Json::text(parts, raw, try Json::get(parts, raw, 1, "content"), dst, 0, len(dst));
+    }
+    // The same in a line, with what is attached.
+    pub int brief(Message@ m, byte[] dst) { return try content(m, dst); }
+
     pub void mouse(Input e, Hit h) { if (e.act == MOUSE_WHEEL) { try Glide::intend(); up -= 3 * e.button; if (up < 0) { up = 0; } try App::redraw(); } }
 }

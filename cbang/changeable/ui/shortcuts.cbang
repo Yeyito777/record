@@ -1,32 +1,104 @@
-// Keys that mean the same wherever the keyboard is.
+// Which pane has the keyboard, and the keys that mean the same in all of them.
+//
+// A key goes to the first of these that takes it: Ctrl-C; an open overlay; Escape, when the prompt is
+// lent to a reaction; the sidebar while something is typed there; the shortcuts here; the pane that has the keyboard.
 module Shortcuts {
+    pub Focus side_of_chat;                         // the prompt or the history: which of the two had the keyboard last
+
+    // Gives the keyboard to a pane. The prompt then takes text; the others are in normal mode.
+    pub void to(Focus pane) {
+        if (pane == FOCUS_PROMPT) { try Prompt::focus(false); return; }
+        try Prompt::leave();
+        if (pane == FOCUS_HISTORY) { side_of_chat = pane; if (!Prompt::composing) { Prompt::reacting = null; } }
+        if (pane == FOCUS_SIDE) { App::side_open = true; }
+        if (pane == FOCUS_MEMBERS) { App::members_open = true; }
+        App::focus = pane;
+        try Complete::look();
+        try App::redraw();
+    }
+    // To the chat, in the state it was left in.
+    void back() { App::focus = side_of_chat; try Complete::look(); }
+
     // Whether it was one of them.
     pub bool key(Input e) {
-        if (e.kind != IN_KEY || e.phase == KEY_UP || e.mods != Keys::CTRL) { return false; }
-        switch (e.key) {
-            case 'c': quit(); return true;
-            case 'j': try cycle(1); return true;
-            case 'k': try cycle(-1); return true;
-            case 'm', 's':
-                App::side_open = !App::side_open;
-                App::focus = App::side_open ? FOCUS_SIDE : FOCUS_PROMPT;
-                return true;
-            case ';':
-                App::members_open = !App::members_open;
-                App::focus = App::members_open ? FOCUS_MEMBERS : FOCUS_PROMPT;
-                return true;
-            case 'n': App::focus = App::focus == FOCUS_HISTORY ? FOCUS_PROMPT : FOCUS_HISTORY; return true;
+        if (e.kind != IN_KEY || e.phase == KEY_UP) { return false; }
+        bool chat = App::focus == FOCUS_PROMPT || App::focus == FOCUS_HISTORY;
+        if (App::focus != FOCUS_HISTORY || e.text != ' ') { try Prompt::no_space(); }
+        if (e.key == Keys::ESCAPE && chat && Prompt::mode == MODE_NORMAL && try Prompt::stop_reacting()) { return true; }
+        if (App::focus == FOCUS_SIDE && try Side::typing()) { return false; }
+        if (e.mods == Keys::CTRL) { return try with_ctrl(e.key); }
+        if ((e.mods & ~Keys::SHIFT) != 0) { return false; }
+        if (e.text == 'J' || e.text == 'K') { return try eighth(e.text == 'J' ? 1 : -1); }
+        if ((e.text == 't' || e.text == 'T') && Prompt::mode == MODE_NORMAL && !(try busy())) { try Chat::cancel(); try Side::unread(e.text == 't' ? 1 : -1); return true; }
+        return false;
+    }
+
+    // Whether the pane waits for the rest of a command.
+    bool busy() {
+        switch (App::focus) {
+            case FOCUS_PROMPT: return try Editor::pending();
+            case FOCUS_HISTORY: return try Chat::busy();
+            case FOCUS_SIDE: return try Side::busy();
+            case FOCUS_MEMBERS: return try Members::busy();
         }
         return false;
     }
 
-    // Side, chat, members, and around.
+    bool with_ctrl(int k) {
+        if (k == 'q') { try Prompt::cancel(); return true; }
+        switch (k) {
+            case 'b': try scroll(2, -1);
+            case 'f': try scroll(2, 1);
+            case 'u': try scroll(1, -1);
+            case 'd': try scroll(1, 1);
+            case 'y': try scroll(0, -1);
+            case 'e': try scroll(0, 1);
+            case 'j': try cycle(1);
+            case 'k': try cycle(-1);
+            case 'm', 's': if (App::side_open) { App::side_open = false; try back(); } else { try to(FOCUS_SIDE); }
+            case ';':
+                App::members_open = !App::members_open;
+                if (!App::members_open && App::focus == FOCUS_MEMBERS) { if (App::side_open) { try to(FOCUS_SIDE); } else { try back(); } }
+            case 'n': if (App::focus == FOCUS_HISTORY) { try to(FOCUS_PROMPT); } else { try to(FOCUS_HISTORY); try Chat::enter(0); }
+            case '[', ']': try to(FOCUS_SIDE); try Side::notice(k == ']' ? 1 : -1);
+            case 'o': try Chat::details();
+            case 'v': try Uploads::paste();
+            case 'r':
+                if (App::focus == FOCUS_PROMPT && Prompt::mode != MODE_INSERT) { return false; }        // redo
+                if (App::focus != FOCUS_HISTORY) { try App::tell("Focus history and select a message to reply.", TONE_MUTED); return true; }
+                try Prompt::reply(try Chat::chosen(), true);
+            default: return false;
+        }
+        try Chat::cancel();                         // a deletion that was asked for once
+        return true;
+    }
+
+    void scroll(int how, int by) {
+        if (App::focus == FOCUS_SIDE) { try Side::scroll(how, by); }
+        else if (App::focus == FOCUS_MEMBERS) { try Members::scroll(how, by); }
+        else { try Chat::scroll(how, by); }
+    }
+
+    // Shift+J and Shift+K.
+    bool eighth(int by) {
+        if (App::focus == FOCUS_HISTORY) { return false; }
+        if (App::focus == FOCUS_PROMPT) {
+            if (Prompt::mode == MODE_INSERT || try Editor::pending()) { return false; }
+            if (by < 0) { try to(FOCUS_HISTORY); try Chat::enter(1); }
+            return true;
+        }
+        try scroll(4, by);
+        return true;
+    }
+
+    // The chat, the member list, the sidebar, and around.
     void cycle(int by) {
-        int at = App::focus == FOCUS_SIDE ? 0 : App::focus == FOCUS_MEMBERS ? 2 : 1;
+        int at = App::focus == FOCUS_MEMBERS ? 1 : App::focus == FOCUS_SIDE ? 2 : 0;
         for (int i = 0; i < 3; i++) {
             at = (at + by + 3) % 3;
-            if (at == 1 || (at == 0 && App::side_open) || (at == 2 && App::members_open)) { break; }
+            if (at == 0) { try back(); return; }
+            if (at == 1 && App::members_rect.w > 0) { try to(FOCUS_MEMBERS); return; }
+            if (at == 2 && App::side_rect.w > 0) { try to(FOCUS_SIDE); return; }
         }
-        App::focus = at == 0 ? FOCUS_SIDE : at == 2 ? FOCUS_MEMBERS : FOCUS_PROMPT;
     }
 }

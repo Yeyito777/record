@@ -2,8 +2,8 @@
 module Motions {
     // ---- characters and glyphs ----
 
-    int after(int p) { return p >= Editor::n ? Editor::n : p + (try Width::read(Editor::words, p, Editor::n) >> 24); }
-    int before(int p) {
+    pub int after(int p) { return p >= Editor::n ? Editor::n : p + (try Width::read(Editor::words, p, Editor::n) >> 24); }
+    pub int before(int p) {
         if (p <= 0) { return 0; }
         p--;
         while (p > 0 && (try Editor::words[p] & 0xc0) == 0x80) { p--; }

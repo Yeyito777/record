@@ -9,11 +9,11 @@ module Clipboard {
     Running@ reading; Running@ writing;
 
     pub void copy(const byte[] src, int from, int n, bool whole) {
-        nmine = try Emojis::written(src, from, n, mine);
+        nmine = try EmojiText::written(src, from, n, mine);
         lines = whole;
         if (whole && nmine < len(mine)) { try mine[nmine] = '\n'; nmine++; }
         if (!term_ok() || nmine > Editor::SIZE) { return; }     // a test leaves the user's alone
-        if (writing != null) { try Run::stop(writing); delete writing; }
+        if (writing != null) { try Run::stop(writing); try free writing; writing = null; }
         byte size[16]; int k = try Bytes::put_number(size, 0, nmine);
         writing = try Run::start("exec 2>/dev/null; trap '' HUP; if command -v pbcopy >&2; then set -- \"$1\" pbcopy; elif [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-copy >&2; then set -- \"$1\" wl-copy; elif command -v xclip >&2; then set -- \"$1\" xclip -selection clipboard; else exit 1; fi; n=$1; shift; head -c \"$n\" | \"$@\" >/dev/null", size, k, mine, nmine, 3000);
     }
@@ -27,12 +27,12 @@ module Clipboard {
     }
 
     pub void look() {
-        if (writing != null && try Run::over(writing)) { delete writing; }
+        if (writing != null && try Run::over(writing)) { try free writing; writing = null; }
         if (reading == null || !(try Run::over(reading))) { return; }
         bool there = try reading.status == 0; int n = try reading.n;
         if (there) { try Bytes::move(both, 0, reading.said, 0, n); }
-        delete reading;
-        App::redraw();
+        try free reading; reading = null;
+        try App::redraw();
         if (!there) { try Editor::put_now(mine, nmine, lines); return; }
         // still the lines copied here? wl-paste leaves out the last line break
         bool ours = lines && (n == nmine || n + 1 == nmine) && try Bytes::same(both, 0, mine, 0, n);

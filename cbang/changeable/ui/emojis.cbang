@@ -2,16 +2,16 @@
 // Discord and other programs get it as <:name:id>, or <a:name:id> if it moves.
 struct Named_emoji { long id; int name; bool moves; }       // name: in the Store
 
-module Emojis {
+module EmojiText {
     Named_emoji known[*];
     pub int found;                                          // the character token() found
 
-    int spot(long id) { for (int i = 0; i < len(known); i++) { if (try known[i].id == id) { return i; } } return -1; }
+    int spot(long which) { for (int i = 0; i < len(known); i++) { if (try known[i].id == which) { return i; } } return -1; }
 
     // The character for an emoji, whose name is remembered.
-    pub int of(long id, bool moves, const byte[] name, int at, int n) {
-        if (try spot(id) < 0) { Named_emoji e; e.id = id; e.moves = moves; e.name = try Store::put(name, at, n); try push(known, e); }
-        return try Pictures::emoji(id, moves);
+    pub int of(long which, bool moves, const byte[] word, int at, int n) {
+        if (try spot(which) < 0) { Named_emoji e; e.id = which; e.moves = moves; e.name = try Store::put(word, at, n); try push(known, e); }
+        return try Pictures::emoji(which, moves);
     }
 
     // How long the <:name:id> at `at` is, or 0 if there is none; its character is `found`.
@@ -25,14 +25,14 @@ module Emojis {
         int upto = i;
         if (i == from || i >= end || try src[i] != ':') { return 0; }
         i++;
-        long id = 0; int digits = 0;
-        while (i < end && digits < 19 && try src[i] >= '0' && try src[i] <= '9') { id = id * 10 + try src[i] - '0'; i++; digits++; }
+        long which = 0; int digits = 0;
+        while (i < end && digits < 19 && try src[i] >= '0' && try src[i] <= '9') { which = which * 10 + try src[i] - '0'; i++; digits++; }
         if (digits == 0 || i >= end || try src[i] != '>') { return 0; }
-        found = try of(id, moves, src, from, upto - from);
+        found = try of(which, moves, src, from, upto - from);
         return i + 1 - at;
     }
 
-    pub int called(long id, byte[] dst, int at) { int i = try spot(id); return i < 0 ? at : try Store::get(try known[i].name, dst, at, len(dst)); }
+    pub int called(long which, byte[] dst, int at) { int i = try spot(which); return i < 0 ? at : try Store::get(try known[i].name, dst, at, len(dst)); }
 
     // One emoji: a custom one, :name:, or an ordinary one with whatever belongs to it. It is told in id and name.
     pub long id; pub byte name[128]; pub int nname;
@@ -74,14 +74,14 @@ module Emojis {
             int c = try src[from];
             if (c < 0xee) { try dst[at] = (byte)c; at++; from++; continue; }
             int g = try Width::read(src, from, end);
-            long id = try Pictures::emoji_id(g & 0xffffff);
-            int i = id == 0 ? -1 : try spot(id);
+            long which = try Pictures::emoji_id(g & 0xffffff);
+            int i = which == 0 ? -1 : try spot(which);
             if (i < 0) { int m = g >> 24; try Bytes::move(dst, at, src, from, m); at += m; }
             else {
                 at = try Bytes::put(dst, at, try known[i].moves ? "<a:" : "<:");
                 at = try Store::get(try known[i].name, dst, at, len(dst));
                 try dst[at] = ':';
-                at = try Bytes::put_number(dst, at + 1, id);
+                at = try Bytes::put_number(dst, at + 1, which);
                 try dst[at] = '>'; at++;
             }
             from += g >> 24;
