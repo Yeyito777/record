@@ -1,0 +1,16 @@
+#!/usr/bin/env bun
+// Writes changeable/assets/emojis.txt: the ordinary emojis the prompt completes, one in each line with its names,
+// in the order they are offered. They are those of ../src/emojis.ts.
+import { readFileSync, writeFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+const top = import.meta.dir + "/..";
+const data = createRequire(import.meta.dir + "/../../src/emojis.ts").resolve("discord-emoji");
+const code = readFileSync(top + "/../src/emojis.ts", "utf8")
+  .replace(/^import .*"\.\/.*;$/gm, "").replace('"discord-emoji"', JSON.stringify(data)) + "\nexport { EMOJI_CANDIDATES };\n";
+const file = `/tmp/dc-emojis-${process.pid}.ts`;
+writeFileSync(file, code);
+const { EMOJI_CANDIDATES } = await import(file);
+rmSync(file);
+const text = EMOJI_CANDIDATES.map((e: any) => [e.emoji, e.name, ...(e.aliases ?? [])].join(" ") + "\n").join("");
+writeFileSync(top + "/changeable/assets/emojis.txt", text);
+console.error(`${EMOJI_CANDIDATES.length} emojis, ${Buffer.byteLength(text)} bytes`);

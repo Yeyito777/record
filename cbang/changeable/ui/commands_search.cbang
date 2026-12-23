@@ -1,0 +1,293 @@
+// Finding a command by parts of its words: "/stat idle" is "/status idle", "/noise on" is "/noise-suppression on".
+//
+// Every way a command can go on is a path: "status", "status idle", "channels show-hidden on". Each word that
+// is typed has to be somewhere in the path, a later word in a later part of it or right behind the one before.
+// Shorter paths come first, then those the words fit better; the first is what Enter takes.
+struct Path {
+    byte text[96]; int n;                   // without the slash, in small letters
+    int parts;
+    int whole;                              // from this part on everything must be typed in full for Enter to take it; 9: nothing must
+    bool macro; bool open;                  // open: more can follow
+    byte about[128];
+}
+struct Way { int path; int from; int score; int a[4]; int b[4]; int words; }    // from: where in the path the search began
+
+module Slash {
+    Path paths[*]; pub Way ways[*];
+    byte raw[4096]; int nraw;               // what is searched for, in small letters
+    byte said[4096];                        // the same as it was typed
+    int typed;                              // how much of it stands before what the ways replace
+    int wa[4]; int wb[4]; int nwords; bool blank_end;       // its words
+    byte lines[8192];
+
+    // ---- the paths ----
+
+    void path(const byte[] name_of, int n, const byte[] what, int from, int to, int whole, bool macro) {
+        Path p;
+        for (int i = 0; i < n && i < 95; i++) { try p.text[i] = (byte)(try Bytes::lower(try name_of[i])); p.n = i + 1; if (try name_of[i] == ' ') { p.parts++; } }
+        p.parts++; p.whole = whole; p.macro = macro;
+        if (to - from > 127) { to = from + 127; }
+        try Bytes::move(p.about, 0, what, from, to - from);
+        int k = len(paths);
+        try push(paths, p);
+        for (int i = k - 1; i >= 0; i--) {                  // the one this belongs to
+            if (try paths[i].parts < p.parts && try Bytes::same(p.text, 0, paths[i].text, 0, try paths[i].n) && try p.text[try paths[i].n] == ' ') { try paths[i].open = true; break; }
+        }
+    }
+
+    // Lines of "word word<tab>what it does", each a way the command `first` can go on; ! before one that has to be typed in full.
+    void rest(const byte[] first, int n, int upto, bool macro) {
+        byte whole[160];
+        int at = 0;
+        while (at < upto) {
+            int end = at; int tab = -1;
+            while (end < upto && try lines[end] != '\n') { if (try lines[end] == '\t') { tab = end; } end++; }
+            if (tab > at) {
+                bool full = try lines[at] == '!';
+                if (full) { at++; }
+                fill(whole, 0);
+                try Bytes::move(whole, 0, first, 0, n);
+                try whole[n] = ' ';
+                int m = tab - at < 90 ? tab - at : 90;
+                try Bytes::move(whole, n + 1, lines, at, m);
+                try path(whole, n + 1 + m, lines, tab + 1, end, full ? 1 : 9, macro);
+            }
+            at = end + 1;
+        }
+    }
+
+    void collect(bool macros) {
+        try resize(paths, 0);
+        byte first[64]; byte what[128];
+        for (int i = 0; i < Commands::count && !macros; i++) {
+            fill(first, 0); fill(what, 0); fill(lines, 0);
+            try Commands::name(i, first); try Commands::about(i, what);
+            int n = try Bytes::length(first);
+            if (try Bytes::is(first, 0, n, "exit")) { continue; }
+            bool full = try Bytes::is(first, 0, n, "quit") || try Bytes::is(first, 0, n, "login") || try Bytes::is(first, 0, n, "logout");
+            try path(first, n, what, 0, try Bytes::length(what), full ? 0 : 9, false);
+            try rest(first, n, try Commands::words(i, lines), false);
+        }
+        fill(lines, 0);
+        try path("kao", 3, "Kaomoji", 0, 7, 9, true);
+        try rest("kao", 3, try Macros::words(lines), true);
+    }
+
+    // ---- searching ----
+
+    bool blank(int c) { return c == ' ' || c == '\t' || c == '\n'; }
+
+    // The words of raw from here on.
+    void split(int from) {
+        nwords = 0; blank_end = from < nraw && try blank(try raw[nraw - 1]);
+        while (from < nraw && nwords < 4) {
+            while (from < nraw && try blank(try raw[from])) { from++; }
+            if (from >= nraw) { break; }
+            try wa[nwords] = from;
+            while (from < nraw && !(try blank(try raw[from]))) { from++; }
+            try wb[nwords] = from; nwords++;
+        }
+        if (from < nraw && nwords == 4 && !blank_end) { nwords = 5; }           // more words than any command has
+    }
+
+    int part_of(Path p, int at) { int k = 0; for (int i = 0; i < at; i++) { if (try p.text[i] == ' ') { k++; } } return k; }
+
+    // Where in the path a word may stand; -1 if nowhere. The score is 0 for a whole part, then 1 for the start of
+    // one, 2 for the start of a word in it, 3 for the middle, added up.
+    Way found; bool ok;
+    int place(Path p, int from, int w, int before_end, int before_part, bool root) {
+        int size = try wb[w] - try wa[w];
+        for (int at = before_end; at + size <= p.n; at++) {
+            if (!(try Bytes::same(p.text, at, raw, try wa[w], size))) { continue; }
+            int part = try part_of(p, at);
+            if (w == 0) { if (root && part != 0) { continue; } }
+            else if (part <= before_part && !(at == before_end + 1 && try p.text[before_end] == ' ')) { continue; }
+            int end = at + size;
+            bool starts = at == from || try p.text[at - 1] == ' ';
+            int score = starts ? (end == p.n || try p.text[end] == ' ' ? 0 : 1) : try Letters::is(try p.text[at - 1]) && try p.text[at - 1] != '_' ? 3 : 2;
+            if (w == nwords - 1) {
+                bool lands = blank_end ? end + 1 < p.n && try p.text[end] == ' ' && try part_of(p, end + 1) == p.parts - 1 : part == p.parts - 1;
+                if (!lands) { continue; }
+            } else {
+                int more = try place(p, from, w + 1, end, part, root);
+                if (more < 0) { continue; }
+                score += more;
+            }
+            try found.a[w] = at; try found.b[w] = end;
+            return score;
+        }
+        return -1;
+    }
+
+    void consider(int i, int from, bool root) {
+        Path p = try paths[i];
+        if (nwords > 4) { return; }
+        int score = try place(p, from, 0, from, 0, root);
+        if (score < 0) { return; }
+        found.path = i; found.from = from; found.score = score; found.words = nwords;
+        int k = len(ways);
+        try push(ways, found);
+        while (k > 0) {
+            Way w = try ways[k - 1]; int d = try paths[w.path].parts;
+            if (d < p.parts || (d == p.parts && w.score <= score)) { break; }
+            try ways[k] = w; k--;
+        }
+        try ways[k] = found;
+    }
+
+    // Fills `ways` with what the text words[a..b) can mean, which begins with a slash.
+    pub void search(const byte[] words, int a, int b, bool macros) {
+        try resize(ways, 0);
+        typed = 0;
+        if (b - a > 4000) { return; }
+        nraw = b - a;
+        for (int i = 0; i < nraw; i++) { try said[i] = try words[a + i]; try raw[i] = (byte)(try Bytes::lower(try said[i])); }
+        try collect(macros);
+        int best = -1;                                      // the longest path that is typed out with a blank behind it
+        for (int i = 0; i < len(paths); i++) {
+            Path p = try paths[i];
+            if (p.open && p.n + 1 < nraw && try blank(try raw[p.n + 1]) && try Bytes::same(raw, 1, p.text, 0, p.n) && (best < 0 || p.n > try paths[best].n)) { best = i; }
+        }
+        if (best >= 0) {
+            Path key = try paths[best];
+            typed = key.n + 1;
+            while (typed < nraw && try blank(try raw[typed])) { typed++; }
+            try split(typed);
+            for (int i = 0; i < len(paths); i++) {
+                Path p = try paths[i];
+                if (p.n <= key.n + 1 || try p.text[key.n] != ' ' || !(try Bytes::same(p.text, 0, key.text, 0, key.n))) { continue; }
+                if (nwords > 0) { try consider(i, key.n + 1, false); }
+                else if (p.parts == key.parts + 1) { Way w; w.path = i; w.from = key.n + 1; try push(ways, w); }
+            }
+            return;
+        }
+        if (nraw > 1 && try blank(try raw[1])) { return; }
+        try split(1);
+        for (int i = 0; i < len(paths); i++) {
+            int parts = try paths[i].parts;
+            if (nwords == 0) { if (parts == 1) { Way w; w.path = i; try push(ways, w); } }
+            else if (parts == 1 || nwords > 1 || blank_end) { try consider(i, 0, true); }
+        }
+    }
+
+    // ---- what was found ----
+
+    pub int shown(int which, byte[] dst) {
+        Way w = try ways[which]; int at = 0;
+        if (w.from == 0) { dst[0] = '/'; at = 1; }
+        int n = try paths[w.path].n - w.from;
+        try Bytes::move(dst, at, paths[w.path].text, w.from, n);
+        return at + n;
+    }
+    pub int about(int which, byte[] dst) { return try Bytes::put(dst, 0, paths[try ways[which].path].about); }
+    // The whole line, or word and what follows it, that it stands for.
+    pub int full(int which, byte[] dst) {
+        try Bytes::move(dst, 0, said, 0, typed);
+        byte end[128]; int n = try shown(which, end);
+        try Bytes::move(dst, typed, end, 0, n);
+        return typed + n;
+    }
+    pub bool hit(int which, int at) {
+        Way w = try ways[which];
+        at += w.from == 0 ? -1 : w.from;
+        for (int i = 0; i < w.words; i++) { if (at >= try w.a[i] && at < try w.b[i]) { return true; } }
+        return false;
+    }
+
+    // Whether the parts that have to be typed in full are.
+    bool in_full(int which) {
+        Way w = try ways[which]; Path p = try paths[w.path];
+        int part = 0; int at = 0;
+        while (at < p.n) {
+            int end = at;
+            while (end < p.n && try p.text[end] != ' ') { end++; }
+            if (part >= p.whole && at >= w.from) {
+                bool there = false;
+                for (int i = 0; i < nwords && i < 4; i++) {
+                    if (try wb[i] - try wa[i] == end - at && try Bytes::same(raw, try wa[i], p.text, at, end - at)) { there = true; }
+                }
+                if (!there) { return false; }
+            }
+            at = end + 1; part++;
+        }
+        return true;
+    }
+
+    // What Enter makes of a line that is no command yet but finds one. Its length, or -1 if it stays as it is.
+    pub int resolve(const byte[] words, int a, int b, byte[] dst) {
+        while (a < b && try blank(try words[a])) { a++; }
+        while (b > a && try blank(try words[b - 1])) { b--; }
+        if (b - a < 2 || b - a > 4000 || try words[a] != '/' || try words[a + 1] == '@' || b - (a + 1) == try Width::read(words, a + 1, b) >> 24) { return -1; }
+        for (int i = a; i < b; i++) { if (try words[i] == '\n') { return -1; } }
+        try search(words, a, b, false);
+        if (len(ways) == 0 || !(try in_full(0))) { return -1; }
+        int n = try full(0, dst);
+        return n == b - a && try Bytes::same(dst, 0, words, a, n) ? -1 : n;
+    }
+
+    byte other[4300];
+    pub bool finds(const byte[] words, int a, int b) { return try resolve(words, a, b, other) >= 0; }
+
+    // How much of the text from the slash at `a` on is a command that is known: its end, or `a` if it is none.
+    pub int known(const byte[] words, int a, int b) {
+        int end = a;
+        int stop = a + 1;
+        while (stop < b && !(try blank(try words[stop]))) { stop++; }
+        while (true) {
+            bool there = false;
+            for (int i = 0; i < len(paths); i++) { Path p = try paths[i]; if (p.n == stop - a - 1 && try Bytes::same(p.text, 0, words, a + 1, p.n)) { there = true; break; } }
+            if (!there) { return end; }
+            end = stop;
+            if (stop >= b || try words[stop] != ' ') { return end; }
+            stop++;
+            while (stop < b && !(try blank(try words[stop]))) { stop++; }
+            if (stop == end + 1) { return end; }
+        }
+        return end;
+    }
+    pub void ready() { try collect(false); }
+}
+
+module CommandNames : Sources(30) {
+    int first; int ours;
+    bool look() {
+        first = 0;
+        while (first < Editor::n && try Slash::blank(try Editor::words[first])) { first++; }
+        if (first >= Editor::n || try Editor::words[first] != '/') { return false; }
+        for (int i = first; i < Editor::n; i++) { if (try Editor::words[i] == '\n') { return false; } }
+        ours = 0;
+        if (first + 1 >= Editor::n || try Editor::words[first + 1] != '@') {
+            try Slash::search(Editor::words, first, Editor::n, false);
+            ours = len(Slash::ways);
+        }
+        for (int i = 0; i < ours; i++) { try Complete::add(i); }
+        int others = try ServerCommands::look(first, ours > 0);
+        for (int i = 0; i < others; i++) { try Complete::add(ours + i); }
+        try Complete::over(0, Editor::n);
+        return true;
+    }
+    int name(int which, byte[] dst) { return which < ours ? try Slash::shown(which, dst) : try ServerCommands::name(which - ours, dst); }
+    int about(int which, byte[] dst) { return which < ours ? try Slash::about(which, dst) : try ServerCommands::about(which - ours, dst); }
+    int insert(int which, byte[] dst) { return which < ours ? try Slash::full(which, dst) : try ServerCommands::insert(which - ours, dst); }
+    int color(int which) { return Theme::text; }
+    bool hit(int which, int at) { return which < ours && try Slash::hit(which, at); }
+}
+
+// /kao in the middle of a message.
+module MacroNames : Sources(40) {
+    int first;
+    bool look() {
+        first = Editor::at - 1;
+        while (first >= 0 && try Editor::words[first] != '\n' && !(try Editor::words[first] == '/' && (first == 0 || try Slash::blank(try Editor::words[first - 1])))) { first--; }
+        if (first < 0 || try Editor::words[first] != '/') { return false; }
+        try Slash::search(Editor::words, first, Editor::at, true);
+        for (int i = 0; i < len(Slash::ways); i++) { try Complete::add(i); }
+        try Complete::over(first, Editor::at);
+        return true;
+    }
+    int name(int which, byte[] dst) { return try Slash::shown(which, dst); }
+    int about(int which, byte[] dst) { return try Slash::about(which, dst); }
+    int insert(int which, byte[] dst) { return try Slash::full(which, dst); }
+    int color(int which) { return Theme::text; }
+    bool hit(int which, int at) { return try Slash::hit(which, at); }
+}

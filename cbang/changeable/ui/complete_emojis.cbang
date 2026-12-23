@@ -1,0 +1,137 @@
+// Emojis after a colon. The ordinary ones and their names are assets/emojis.txt (tools/emojis), offered in its order;
+// those of the servers come before them.
+module EmojiNames : Sources(20) {
+    byte all[65536]; int nall; int lines[2048]; int nlines;     // each line: the emoji, then its names, best first
+    byte key[64]; int nkey;
+    long ids[128]; bool moves[128]; Guild@ homes[128]; int names[128]; int customs;     // of servers, as offered now: rows 100000 and on
+    byte src[262144]; Json1 parts[20000]; JsonReader@ reader;
+
+    void read() {
+        if (nall > 0) { return; }
+        nall = try asset_read("emojis.txt", all);
+        for (int i = 0; i < nall; i++) { if (i == 0 || try all[i - 1] == '\n') { try lines[nlines] = i; nlines++; } }
+    }
+
+    bool sign(int c) { return c == '_' || c == '+' || c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'); }
+
+    // How well the names in a line fit the key: 0 its first name is that, 1 another is, 2 the first begins so, 3 another does, 4 none.
+    // `best` is where the name begins that is shown for it.
+    int best;
+    int fits(int line) {
+        int at = try lines[line];
+        while (try all[at] != ' ') { at++; }
+        best = at + 1;
+        int rank = 4; bool first = true; bool shown = false; bool just = false;
+        while (try all[at] == ' ') {
+            at++;
+            int begin = at; int k = 0;
+            while (try all[at] != ' ' && try all[at] != '\n') { if (at - begin == k && k < nkey && try all[at] == try key[k]) { k++; } at++; }
+            if (k == nkey && nkey > 0) {
+                bool whole = at - begin == nkey;
+                int r = whole ? (first ? 0 : 1) : first ? 2 : 3;
+                if (r < rank) { rank = r; }
+                if (!shown || (whole && !just)) { best = begin; shown = true; just = whole; }
+            }
+            first = false;
+        }
+        return nkey == 0 ? 0 : rank;
+    }
+
+    bool look() {
+        int a = try Complete::word_after(':', "+-");
+        if (a < 0) { return false; }
+        try find(Editor::words, a, Editor::at);
+        try Complete::over(a - 1, Editor::at);
+        return true;
+    }
+
+    void find(const byte[] from, int a, int b) {
+        try read();
+        nkey = 0;
+        for (int i = a; i < b && nkey < len(key); i++) { try key[nkey] = (byte)(try Bytes::lower(try from[i])); nkey++; }
+        try find_custom();
+        for (int i = 0; i < customs; i++) { try Complete::add(100000 + i); }
+        byte ranks[2048];
+        for (int i = 0; i < nlines; i++) { try ranks[i] = (byte)(try fits(i)); }
+        for (int r = 0; r < 4; r++) { for (int i = 0; i < nlines; i++) { if (try ranks[i] == r) { try Complete::add(i); } } }
+    }
+
+    // The emoji called exactly so, or an empty text. For :name: where one emoji is wanted.
+    pub int named(const byte[] from, int a, int b, byte[] dst) {
+        try read();
+        nkey = 0;
+        for (int i = a; i < b && nkey < len(key); i++) { try key[nkey] = (byte)(try Bytes::lower(try from[i])); nkey++; }
+        for (int r = 0; r < 2; r++) { for (int i = 0; i < nlines; i++) { if (nkey > 0 && try fits(i) == r) { return try name(i, dst); } } }
+        return 0;
+    }
+
+    // ---- of servers ----
+
+    void find_custom() {
+        customs = 0;
+        Guild@ here = alive(App::chat) ? try App::chat.guild : null;
+        try from_guild(here, true); try from_guild(here, false);
+        if (Model::premium == 0) { return; }                          // others may only use those of the server they write in
+        for (int pass = 0; pass < 2; pass++) { for (Guild@ g in Guild) { if (g != here) { try from_guild(g, pass == 0); } } }
+    }
+
+    // Those that are called just so, or those that begin so.
+    void from_guild(Guild@ g, bool exactly) {
+        if (!alive(g) || try g.emojis == 0) { return; }
+        int n = try Store::get(try g.emojis, src, 0, len(src));
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        if (!(try Json::parse(reader, src, parts, len(parts)))) { return; }
+        byte called[128];
+        for (int e = try Json::first(parts, 1); e != 0 && customs < 100; e = try Json::next(parts, e)) {
+            int k = try Json::text(parts, src, try Json::get(parts, src, e, "name"), called, 0, len(called));
+            int same = 0;
+            while (same < k && same < nkey && try Bytes::lower(try called[same]) == try key[same]) { same++; }
+            if (same < nkey || (k == nkey) != exactly || !(try allowed(g, e))) { continue; }
+            int v = try Json::get(parts, src, e, "available");
+            if (v != 0 && !(try Json::yes(parts, v))) { continue; }
+            try ids[customs] = try Json::id(parts, src, try Json::get(parts, src, e, "id"));
+            try moves[customs] = try Json::yes(parts, try Json::get(parts, src, e, "animated"));
+            try homes[customs] = g;
+            try Emojis::of(try ids[customs], try moves[customs], called, 0, k);
+            customs++;
+        }
+    }
+    // Some are only for those who have a role.
+    bool allowed(Guild@ g, int e) {
+        int r = try Json::first(parts, try Json::get(parts, src, e, "roles"));
+        if (r == 0) { return true; }
+        while (r != 0) {
+            Named found = try Ids::get(try Json::id(parts, src, r));
+            if (alive(found.role) && try found.role.mine) { return true; }
+            r = try Json::next(parts, r);
+        }
+        return false;
+    }
+
+    // ---- rows ----
+
+    int name(int which, byte[] dst) {
+        if (which >= 100000) { return try Width::put(dst, 0, try Pictures::emoji(try ids[which - 100000], try moves[which - 100000])); }
+        int at = try lines[which]; int n = 0;
+        while (try all[at + n] != ' ') { n++; }
+        try Bytes::move(dst, 0, all, at, n);
+        return n;
+    }
+    int about(int which, byte[] dst) {
+        dst[0] = ':';
+        if (which >= 100000) {
+            int n = try Emojis::called(try ids[which - 100000], dst, 1);
+            n = try Bytes::put(dst, n, ": · ");
+            return try Store::get(try homes[which - 100000].name, dst, n, n + 100);
+        }
+        try fits(which);
+        int n = 1;
+        while (try all[best + n - 1] != ' ' && try all[best + n - 1] != '\n') { try dst[n] = try all[best + n - 1]; n++; }
+        try dst[n] = ':';
+        return n + 1;
+    }
+    int insert(int which, byte[] dst) { return try name(which, dst); }
+    int color(int which) { return Theme::text; }
+    bool hit(int which, int at) { return false; }
+}

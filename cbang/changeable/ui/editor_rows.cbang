@@ -1,5 +1,5 @@
 // How the prompt's text falls into rows: cut where the row is full, not between words. j and k go by them.
-struct Cell { int row; int col; }
+struct Spot { int row; int col; }
 
 module Rows {
     pub const int FAR = 1000000;
@@ -29,9 +29,9 @@ module Rows {
     }
 
     // Where a position is. At the end of a row that goes on below it is the start of that one; behind a full line the column is the width.
-    pub Cell of(int p) {
+    pub Spot of(int p) {
         try lay();
-        Cell c;
+        Spot c;
         int low = 0; int high = len(from) - 1;                      // the last row that begins at or before p
         while (low < high) { int mid = (low + high + 1) / 2; if (try from[mid] <= p) { low = mid; } else { high = mid - 1; } }
         c.row = low;
@@ -41,7 +41,7 @@ module Rows {
 
     // j and k. In normal mode the cursor stays on the last character of a row.
     pub void move(int by, int many, bool normal) {
-        Cell c = try of(Editor::at);
+        Spot c = try of(Editor::at);
         bool past = c.col >= width;                                 // drawn alone in a row below
         if (want < 0) { want = past ? 0 : c.col; }
         bool back = past && by < 0;

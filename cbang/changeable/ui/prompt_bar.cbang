@@ -1,0 +1,90 @@
+// What stands in the line above the prompt: whom it answers, what it edits, what it reacts to.
+module PromptBar {
+    byte line[8192]; int n; byte words[65536];
+    int starts[64]; int inks[64]; int pieces;               // from where on in the line which colour is used
+
+    void ink(int which) { if (pieces < len(starts)) { try starts[pieces] = n; try inks[pieces] = which; pieces++; } }
+    void add(const byte[] what) { n = try Bytes::put(line, n, what); }
+
+    // How the author is called in the channel's server.
+    void name(Message@ m) {
+        User@ u = try m.author;
+        if (!alive(u)) { return; }
+        Guild@ g = try m.channel.guild;
+        try ink(alive(g) || u == Model::me ? Theme::accent : try Theme::person(try u.id));
+        n = try Mentions::called(g, u, line, n, n + 200);
+        try add(": ");
+    }
+
+    // The message in at most 40 columns, those it mentions in their colours.
+    void message(Message@ m) {
+        try ink(Theme::text);
+        int from = n;
+        int k = try Chat::brief(m, words);
+        if (k > 1200) { k = 1200; }
+        for (int i = 0; i < k; ) {
+            int c = try words[i];
+            if (c == '<') {
+                int size = try mention(m, i, k);
+                if (size > 0) { i += size; continue; }
+            }
+            if (c == '\n' || c == '\t') { c = ' '; }
+            if (c != ' ' || (n > from && try line[n - 1] != ' ')) { try line[n] = (byte)c; n++; }
+            i++;
+        }
+        while (n > from && try line[n - 1] == ' ') { n--; }
+        if (try Width::of(line, from, n) > 40) { n = try Width::fit(line, from, n, 39); n = try Bytes::put(line, n, "…"); }
+    }
+
+    // <@id>, <@!id> or <@&id> as a name. Returns how long it is, 0 if it is none of them.
+    int mention(Message@ m, int at, int end) {
+        int i = at + 1;
+        if (i >= end || try words[i] != '@') { return 0; }
+        i++;
+        bool role = i < end && try words[i] == '&';
+        if (role || (i < end && try words[i] == '!')) { i++; }
+        long id = 0; int from = i;
+        while (i < end && try words[i] >= '0' && try words[i] <= '9' && i - from < 20) { id = id * 10 + try words[i] - '0'; i++; }
+        if (i == from || i >= end || try words[i] != '>') { return 0; }
+        Guild@ g = try m.channel.guild;
+        if (role) {
+            Named found = try Ids::get(id);
+            if (!alive(found.role)) { return 0; }
+            try ink(try found.role.color > 0 ? try found.role.color : Theme::accent);
+            try add("@");
+            n = try Store::get(try found.role.name, line, n, n + 100);
+        } else {
+            User@ u = try Model::person(id);
+            if (!alive(u)) { return 0; }
+            try ink(try Mentions::paint(g, u));
+            try add("@");
+            n = try Mentions::called(g, u, line, n, n + 100);
+        }
+        try ink(Theme::text);
+        return i + 1 - at;
+    }
+
+    // Four dashes are left of it, and at least one right of it.
+    pub void draw(int row, int col, int w) {
+        n = 0; pieces = 0;
+        try ink(Theme::muted);
+        if (alive(Prompt::reacting) && (Prompt::composing || (try Typed::now("react") && try Prompt::reacting.channel == App::chat))) {
+            try add(" Reacting: "); try name(Prompt::reacting); try inks[1] = Theme::accent; try message(Prompt::reacting);
+        } else if (alive(Prompt::editing)) { try add("✎ Editing: "); try name(Prompt::editing); try message(Prompt::editing); }
+        else if (alive(Prompt::reply_to)) {
+            try add("↩ Replying: ");
+            if (!Prompt::ping) { try ink(Theme::accent); try add("NO-PING "); }
+            try name(Prompt::reply_to); try message(Prompt::reply_to);
+        } else { return; }
+        int room = w - 5;
+        bool cut = try Width::of(line, 0, n) > room;
+        int end = cut ? try Width::fit(line, 0, n, room - 1) : n;
+        int at = col + 4;
+        for (int i = 0; i < pieces; i++) {
+            int from = try starts[i]; int to = i + 1 < pieces ? try starts[i + 1] : n;
+            if (from >= end) { break; }
+            at = try Screen::text(row, at, line, from, to < end ? to : end, try Theme::ink(try inks[i]));
+        }
+        if (cut) { try Screen::cell(row, at, 0x2026, 1, try Theme::ink(Theme::text)); }
+    }
+}

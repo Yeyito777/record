@@ -1,23 +1,277 @@
-// Where messages are written.
+// Where messages are written: what is answered, edited or reacted to, and sending.
+//
+//     try Prompt::reply(m, true);         // from the history's keys; also edit(m), react(m), quote(words, from, n)
+//     try Prompt::focus(false);           // the keyboard goes to the prompt
+//
+// The text is the Editor's. The line above the prompt says what will become of it: prompt_bar.cbang.
 module Prompt {
-    byte words[8192]; int n;
+    pub Mode mode;                                  // of the history too: its letter stands before the prompt
+    pub Message@ reply_to; pub bool ping; pub Message@ editing;
+    pub Message@ reacting;                          // the one /react means: chosen in the history when it was left
+    pub bool composing;                             // what is typed is a reaction to it, and the draft is put away
+    Message@ was_reply; bool was_ping; Message@ was_editing;
+    int scroll;                                     // rows of the text that are above what is seen
+    byte out[Editor::SIZE]; int nout; byte full[Editor::SIZE]; byte old[65536];
+    Message@ spaced; int spaced_at;                 // Space was pressed once on it
+
+    // ---- drawing ----
+
+    int try limit(int most) { int half = most / 2; return half < 1 ? 1 : half > 10 ? 10 : half; }
+
+    // Behind a line that fills its row the cursor has a row of its own.
+    bool past(Spot s) { return s.col >= Rows::width; }
 
     // How many rows it wants, of at most this many.
-    pub int height(int w, int most) { return 1; }
+    pub int height(int w, int most) {
+        Rows::width = w > 5 ? w - 4 : 1;
+        int above = try Uploads::height();
+        int rows = try Rows::count() + (try past(try Rows::of(Editor::at)) ? 1 : 0);
+        int top = try limit(most - above);
+        return above + (rows < top ? rows : top);
+    }
 
     pub void draw(Rect r, bool active) {
-        int col = try Screen::say(r.row, r.col, "I", try Theme::ink(Theme::insert));
-        col = try Screen::say(r.row, col, " > ", try Theme::ink(active ? Theme::accent : Theme::muted));
-        col = try Screen::text(r.row, col, words, 0, n, try Theme::ink(Theme::text));
-        if (active) { try Screen::cursor(r.row, col, Screen::BAR); }
+        Hit h; h.kind = HIT_PROMPT;
+        Pen blank = try Theme::ink(Theme::text); blank.tag = try Hits::tag(h);
+        try Screen::block(r.row, r.col, r.h, r.w, blank);
+        try PromptBar::draw(r.row - 1, r.col, r.w);
+        int above = try Uploads::height();
+        if (above > 0) { try Uploads::draw(r.row, r.col, r.w); }
+        int top = r.row + above; int seen = r.h - above;
+        Spot s = try Rows::of(Editor::at);
+        bool extra = try past(s); int rows = try Rows::count() + (extra ? 1 : 0);
+        if (extra) { s.row++; s.col = 0; }
+        if (scroll > rows - seen) { scroll = rows - seen; }
+        if (scroll < 0) { scroll = 0; }
+        if (s.row < scroll) { scroll = s.row; }
+        if (s.row >= scroll + seen) { scroll = s.row - seen + 1; }
+
+        bool picking = active && (mode == MODE_VISUAL || mode == MODE_LINES);
+        Span chosen;
+        if (picking) { chosen = try Editor::selected(); } else { try Paint::look(); }
+        Pen sign = blank; sign.fg = active ? Theme::accent : Theme::muted;
+        for (int i = 0; i < seen; i++) {
+            int at = scroll + i; int row = top + i;
+            bool own = extra && at == s.row;
+            if (extra && at > s.row) { at--; }
+            int from = own ? 0 : try Rows::from[at]; int to = own ? 0 : try Rows::to[at];
+            bool first = i == 0 && (own || from == 0 || try Editor::words[from - 1] != '\n');
+            if (first) {
+                Pen letter = blank; letter.fg = mode == MODE_INSERT ? Theme::insert : mode == MODE_NORMAL ? Theme::normal : Theme::visual;
+                try Screen::cell(row, r.col, mode == MODE_INSERT ? 'I' : mode == MODE_NORMAL ? 'N' : 'V', 1, letter);
+            }
+            try Screen::cell(row, r.col + 2, first ? '>' : '+', 1, sign);
+            if (own) { continue; }
+            if (!picking) { try Paint::draw(row, r.col + 4, from, to, blank); continue; }
+            int a = chosen.from < from ? from : chosen.from > to ? to : chosen.from;
+            int b = chosen.to < a ? a : chosen.to > to ? to : chosen.to;
+            int col = try Screen::text(row, r.col + 4, Editor::words, from, a, blank);
+            Pen p = blank; p.bg = Theme::selected;
+            col = try Screen::text(row, col, Editor::words, a, b, p);
+            try Screen::text(row, col, Editor::words, b, to, blank);
+        }
+        if (active) { try Screen::cursor(top + s.row - scroll, r.col + 4 + s.col, mode == MODE_INSERT ? Screen::BAR : try Editor::waits() ? Screen::LINE : Screen::BLOCK); }
+    }
+
+    // ---- the keyboard ----
+
+    // The keyboard goes to the prompt, to type before the cursor or after what it is on.
+    pub void focus(bool append) {
+        if (App::focus == FOCUS_HISTORY) { reacting = try Chat::chosen(); try Chat::leave(); }
+        App::focus = FOCUS_PROMPT;
+        try Editor::insert_mode(append ? try Motions::over(Editor::at) : Editor::at);
+        try Complete::look();
+        App::redraw();
     }
 
     pub void key(Input e) {
         if (e.phase == KEY_UP) { return; }
-        if (e.text != 0 && n + 4 < len(words)) { n = try Width::put(words, n, e.text); return; }
-        if (e.key == Keys::BACKSPACE && n > 0) { n--; while (n > 0 && (try words[n] & 0xc0) == 0x80) { n--; } }
-        if (e.key == Keys::ENTER && n > 0 && alive(App::chat)) { try Discord::send(App::chat, words, n, null, true); n = 0; }
+        int changed = Editor::changes; int at = Editor::at; Mode before = mode;
+        if (e.kind == IN_PASTE) {
+            if (try Uploads::pasted(Keys::paste, Keys::npaste)) { return; }
+            try Editor::paste(Keys::paste, Keys::npaste);
+        } else {
+            if (e.key == Keys::BACKSPACE && Editor::at == 0 && try back_out()) { return; }
+            if (try Complete::key(e)) { return; }
+            Wish w = try Editor::key(e);
+            if (w == WISH_SEND) { try send(); return; }
+            if (w != WISH_NOTHING) { try Chat::scroll(3, w == WISH_TOP ? -1 : 1); return; }
+        }
+        if (Editor::changes != changed || Editor::at != at || mode != before) { try Complete::look(); }
     }
 
-    pub void mouse(Input e, Hit h) { if (e.act == MOUSE_PRESS) { App::focus = FOCUS_PROMPT; try App::redraw(); } }
+    pub void mouse(Input e, Hit h) {
+        if (e.act == MOUSE_PRESS && (App::focus != FOCUS_PROMPT || mode != MODE_INSERT)) { try Shortcuts::to(FOCUS_PROMPT); }
+    }
+
+    // Backspace before the text takes away what stands above it: a picture, then what it is for.
+    bool back_out() {
+        if (try Uploads::drop()) { return true; }
+        if (try stop_reacting()) { return true; }
+        if (alive(reply_to)) { reply_to = null; return true; }
+        if (alive(editing)) { editing = null; return true; }
+        return false;
+    }
+
+    // Ctrl-Q in the prompt: the same, all pictures at once.
+    pub void cancel() {
+        if (try stop_reacting()) { return; }
+        if (alive(reacting) && try Typed::now("react")) { reacting = null; try Editor::clear(); try Complete::close(); return; }
+        if (try Chat::cancel()) { return; }
+        if (Uploads::count > 0) { try Uploads::clear(); return; }
+        if (alive(reply_to)) { reply_to = null; return; }
+        if (alive(editing)) { editing = null; return; }
+        try Complete::close();
+    }
+
+    // Another channel is open: what was to be answered or edited is not there.
+    pub void moved() {
+        if (alive(reply_to) && try reply_to.channel != App::chat) { reply_to = null; }
+        if (alive(editing) && try editing.channel != App::chat) { editing = null; }
+    }
+
+    // ---- from the history ----
+
+    bool sent(Message@ m, const byte[] or_else) {
+        if (!alive(m)) { return false; }
+        if (try m.state == MESSAGE_SENT) { return true; }
+        try App::tell(or_else, TONE_WARNING);
+        return false;
+    }
+    bool mine(Message@ m) { return alive(Model::me) && try m.author == Model::me; }
+
+    pub void reply(Message@ m, bool pings) {
+        if (!alive(m)) { try App::tell("Select a message to reply.", TONE_MUTED); return; }
+        if (!(try sent(m, "Wait until the message is sent before replying to it."))) { return; }
+        try stop_reacting();
+        reply_to = m; ping = pings && !(try mine(m));
+        try focus(false);
+    }
+
+    pub void edit(Message@ m) {
+        if (!alive(m) || try m.state != MESSAGE_SENT || !(try mine(m))) { return; }
+        try stop_reacting();
+        editing = m; reply_to = null;
+        try Uploads::clear();
+        int n = try Chat::content(m, old);
+        try Editor::cleaned(old, 0, n);
+        try Editor::set(Editor::clean, 0, Editor::nclean);          // what was there is an undo away
+        try focus(false);
+    }
+
+    // Borrows the prompt for a reaction.
+    pub void react(Message@ m) {
+        if (!alive(m) || try m.state != MESSAGE_SENT) { try App::tell("Select a sent message to react to.", TONE_WARNING); return; }
+        if (!composing) {
+            was_reply = reply_to; was_ping = ping; was_editing = editing;
+            try Uploads::put_away(); try Editor::put_away();
+        }
+        composing = true; reply_to = null; editing = null;
+        try Editor::clear();
+        try Editor::type(":", 0, 1);
+        try focus(false);
+        reacting = m;
+        try Complete::look();
+    }
+
+    // The draft comes back. Whether there was a reaction to stop.
+    pub bool stop_reacting() {
+        if (!composing) { return false; }
+        composing = false; reacting = null;
+        reply_to = was_reply; ping = was_ping; editing = was_editing;
+        try moved();
+        try Uploads::bring_back(); try Editor::bring_back();
+        try Complete::close();
+        return true;
+    }
+
+    // Reacts with the one emoji that is written there, or takes it back.
+    pub void react_with(Message@ m, const byte[] words, int from, int n, bool on, bool from_prompt) {
+        if (!(try sent(m, "Wait until the message is sent before reacting."))) { if (!alive(m)) { try App::tell("Select a message in history before reacting.", TONE_WARNING); } return; }
+        if (!(try Emojis::read(words, from, n))) { try App::tell("Choose one emoji (type :name then Tab).", TONE_WARNING); return; }
+        if (from_prompt && !(try stop_reacting())) { try clear(); }
+        try Discord::react(m, Emojis::id, Emojis::name, Emojis::nname, on);
+    }
+
+    // Space in the history: twice at once on a message reacts to it.
+    pub void space(Input e, Message@ m) {
+        if (e.phase == KEY_AGAIN || !alive(m) || try m.state != MESSAGE_SENT) { spaced = null; return; }
+        if (spaced == null || !alive(spaced) || spaced != m || time_ms() - spaced_at > 400) { spaced = m; spaced_at = time_ms(); return; }
+        spaced = null;
+        try quick(m);
+    }
+    pub void no_space() { spaced = null; }                          // another key came between
+    pub void quick(Message@ m) {
+        byte emoji[64];
+        int n = try Config::text("quickReactionEmoji", emoji);
+        if (n == 0 || !(try Emojis::read(emoji, 0, n)) || Emojis::id != 0) { n = try Bytes::put(emoji, 0, "❤️"); }
+        try react_with(m, emoji, 0, n, true, false);
+    }
+
+    // What was selected in the history is put below the draft, between """ and """.
+    pub void quote(const byte[] words, int from, int n) {
+        byte mark[] = { '"', '"', '"', '\n' };
+        try Editor::cleaned(words, from, from + n);
+        if (Editor::nclean == 0) { return; }
+        try Editor::at_end();
+        if (Editor::n > 0 && try Editor::words[Editor::n - 1] != '\n') { try Editor::type("\n", 0, 1); }
+        try Editor::type(mark, 0, 4);
+        try Editor::type(Editor::clean, 0, Editor::nclean);
+        try Editor::type("\n", 0, 1);
+        try Editor::type(mark, 0, 4);
+        try focus(false);
+    }
+
+    // ---- sending ----
+
+    // As after sending: no text, and nothing above it.
+    pub void clear() { try Editor::clear(); try Complete::close(); }
+
+    void send() {
+        try Complete::close();
+        int n = try Emojis::written(Editor::words, 0, Editor::n, out);
+        int from = 0;
+        while (from < n && try Slash::blank(try out[from])) { from++; }
+        int end = n;
+        while (end > from && try Slash::blank(try out[end - 1])) { end--; }
+        // a token must never become a message, whatever else the prompt is for
+        if (try Typed::login(out, from, end)) { try Typed::run(out, from, end); return; }
+        if (composing) {
+            if (Uploads::count > 0) { try App::tell("Remove attached images before sending a reaction.", TONE_WARNING); return; }
+            try react_with(reacting, out, from, end - from, true, true);
+            return;
+        }
+        if (alive(editing)) { try send_edit(n); return; }
+        if (from == end && Uploads::count == 0) { return; }
+        int meant = try Slash::resolve(out, from, end, full);
+        if (meant >= 0) { try Bytes::move(out, 0, full, 0, meant); from = 0; end = meant; }
+        if (Uploads::count == 0 && end > from && try Typed::run(out, from, end)) { return; }
+        nout = try Macros::expand(out, from, end, full);
+        if (!(try may_send())) { return; }
+        n = try Mentions::written(full, nout, out);
+        if (Uploads::count > 0) { try Uploads::send(App::chat, out, n, reply_to, ping); }
+        else { try Discord::send(App::chat, out, n, reply_to, ping); }
+        reply_to = null;
+        try clear();
+        try Chat::scroll(3, 1);
+    }
+
+    bool may_send() {
+        if (Wire::token[0] == 0) { try App::tell("Login first with /login <token|username>.", TONE_WARNING); return false; }
+        if (!alive(App::chat)) { try App::tell("Open a channel before sending a message.", TONE_WARNING); return false; }
+        int long = 0;                                               // counted as Discord does, where most emojis are two
+        for (int i = 0; i < nout; i++) { int c = try full[i]; if ((c & 0xc0) != 0x80) { long += c >= 0xf0 ? 2 : 1; } }
+        if (long > 2000) { try App::tell("Discord messages cannot exceed 2000 characters.", TONE_WARNING); return false; }
+        return true;
+    }
+
+    void send_edit(int n) {
+        nout = try Macros::expand(out, 0, n, full);
+        if (!(try may_send())) { return; }
+        int m = try Chat::content(editing, old);
+        if (m != nout || !(try Bytes::same(old, 0, full, 0, m))) { n = try Mentions::written(full, nout, out); try Discord::edit(editing, out, n); }
+        editing = null;
+        try Uploads::clear();
+        try clear();
+    }
 }

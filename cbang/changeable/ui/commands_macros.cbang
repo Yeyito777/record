@@ -1,0 +1,45 @@
+// What stands for other text and becomes it when the message is sent: /kao happy. It can be anywhere in a message.
+module Macros {
+    // The faces, as the ways /kao can go on: see Slash::rest.
+    pub int words(byte[] dst) {
+        return try Bytes::put(dst, 0, "happy\tヽ(o＾▽＾o)ノ\nsad\t(╥﹏╥)\nworried\t(´-﹏-；)\nangry\t(╬ Ò﹏Ó)\nflustered\t(⁄ ⁄>⁄ ▽ ⁄<⁄ ⁄)\nembarassed\t(⁄ ⁄•⁄ω⁄•⁄ ⁄)\nwhat\t(・・ ) ?\nwave\t(｡･ω･)ﾉﾞ\nsleepy\t(－ω－)\n");
+    }
+    byte lines[2048];
+
+    bool part(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-'; }
+
+    // Copies src[from..end) with its macros written out, and returns the length.
+    pub int expand(const byte[] src, int from, int end, byte[] dst) {
+        int at = 0; int i = from;
+        while (i < end) {
+            bool opens = i == from || try src[i - 1] == ' ' || try src[i - 1] == '\n' || try src[i - 1] == '\t';
+            if (try src[i] != '/' || !opens || i + 4 > end || !(try Bytes::same(src, i, "/kao", 0, 4)) || (i + 4 < end && try part(try src[i + 4]))) { try dst[at] = try src[i]; at++; i++; continue; }
+            i += 4;
+            int a = i;
+            while (a < end && (try src[a] == ' ' || try src[a] == '\t')) { a++; }
+            int b = a;
+            while (b < end && try part(try src[b])) { b++; }
+            int size = b > a && a > i ? try face(src, a, b, dst, at) : 0;
+            if (size > 0) { at += size; i = b; } else { at = try Bytes::put(dst, at, "(・∀・)"); }
+        }
+        return at;
+    }
+
+    // Writes the face of that name, and returns how long it is: 0 if there is none.
+    int face(const byte[] src, int a, int b, byte[] dst, int at) {
+        int n = try words(lines); int from = 0;
+        bool two = try Bytes::is(src, a, b - a, "embarrassed");         // both ways of writing it
+        while (from < n) {
+            int tab = from;
+            while (try lines[tab] != '\t') { tab++; }
+            int end = tab;
+            while (try lines[end] != '\n') { end++; }
+            if ((tab - from == b - a && try Bytes::same(lines, from, src, a, b - a)) || (two && try Bytes::is(lines, from, tab - from, "embarassed"))) {
+                try Bytes::move(dst, at, lines, tab + 1, end - tab - 1);
+                return end - tab - 1;
+            }
+            from = end + 1;
+        }
+        return 0;
+    }
+}

@@ -1,17 +1,245 @@
-// What can be typed after a slash. Each command is a module that joins this list, in whichever file it belongs to.
+// What can be typed after a slash. Each command is a module that joins this list, in whichever file it belongs to;
+// the number behind it is its place in the list that comes up.
 registry Commands {
     void name(byte[] dst);                      // "theme"; dst is all zeros
-    void about(byte[] dst);                     // "Change the colours", for the list that comes up while typing
-    void run(const byte[] rest, int n);         // what was typed after the name
+    void about(byte[] dst);                     // "Set/show the active theme", for the list that comes up while typing
+    int words(byte[] dst);                      // how it can go on, as lines of "show-hidden on<tab>what that does"; ! before what must be typed in full. Returns the length
+    void run(const byte[] rest, int n);         // what was typed after the name, without blanks around it; the prompt is empty by then
 }
 
-module ThemeCommand : Commands {
-    void name(byte[] dst) { copy(dst, "theme"); }
-    void about(byte[] dst) { copy(dst, "Change the colours: whale or cerberus"); }
+module Typed {
+    byte line[Editor::SIZE]; byte first[64];
+
+    int word_end(const byte[] src, int a, int b) { while (a < b && !(try Slash::blank(try src[a]))) { a++; } return a; }
+
+    // The command of that name, or -1.
+    int which(const byte[] src, int a, int b) {
+        for (int i = 0; i < Commands::count; i++) {
+            fill(first, 0);
+            try Commands::name(i, first);
+            int n = try Bytes::length(first);
+            if (n == b - a && try Bytes::same(first, 0, src, a, n)) { return i; }
+        }
+        return -1;
+    }
+
+    // Runs src[a..b) if it is a command.
+    pub bool run(const byte[] src, int a, int b) {
+        if (b - a < 2 || try src[a] != '/') { return false; }
+        if (try src[a + 1] == '@') { return try ServerCommands::run(src, a, b); }
+        int end = try word_end(src, a, b);
+        int i = try which(src, a + 1, end);
+        if (i < 0) { return try ServerCommands::run(src, a, b); }
+        while (end < b && try Slash::blank(try src[end])) { end++; }
+        try Bytes::move(line, 0, src, end, b - end);
+        if (!(try Bytes::is(first, 0, try Bytes::length(first), "react"))) { try Prompt::clear(); }     // a reaction that was not understood stays
+        try Commands::run(i, line, b - end);
+        return true;
+    }
+
+    pub bool login(const byte[] src, int a, int b) { return b - a >= 6 && try Bytes::same(src, a, "/login", 0, 6) && try word_end(src, a, b) == a + 6; }
+
+    // Whether the prompt has this command in it, whatever follows.
+    pub bool now(const byte[] name_of) {
+        int n = try Bytes::length(name_of);
+        return Editor::n > n && try Editor::words[0] == '/' && try Bytes::same(Editor::words, 1, name_of, 0, n) && try word_end(Editor::words, 0, Editor::n) == n + 1;
+    }
+
+    // ---- for the commands ----
+
+    pub void usage(const byte[] what) { try App::tell(what, TONE_WARNING); }
+    pub void say(const byte[] what) { try Chat::say(what, try Bytes::length(what), TONE_MUTED); }
+    // Says two texts as one, in the conversation or below it.
+    pub void say_both(const byte[] a, const byte[] b) { byte both[1024]; try Bytes::put(both, try Bytes::put(both, 0, a), b); try say(both); }
+    pub void tell_both(const byte[] a, const byte[] b, Tone tone) { byte both[512]; try Bytes::put(both, try Bytes::put(both, 0, a), b); try App::tell(both, tone); }
+    // 1 on, 0 off, -1 neither.
+    pub int on_off(const byte[] src, int a, int b) {
+        if (try Bytes::is(src, a, b - a, "on") || try Bytes::is(src, a, b - a, "true") || try Bytes::is(src, a, b - a, "1")) { return 1; }
+        return try Bytes::is(src, a, b - a, "off") || try Bytes::is(src, a, b - a, "false") || try Bytes::is(src, a, b - a, "0") ? 0 : -1;
+    }
+}
+
+module HelpCommand : Commands(10) {
+    byte all[8192];
+    void name(byte[] dst) { copy(dst, "help"); }
+    void about(byte[] dst) { copy(dst, "Show available commands"); }
+    int words(byte[] dst) { return 0; }
     void run(const byte[] rest, int n) {
+        int at = 0; byte called[64]; byte what[128];
+        for (int i = 0; i < Commands::count; i++) {
+            fill(called, 0); fill(what, 0);
+            try Commands::name(i, called); try Commands::about(i, what);
+            if (try Bytes::is(called, 0, 4, "exit")) { continue; }
+            if (at > 0) { at = try Bytes::put(all, at, "\n"); }
+            at = try Bytes::put(all, at, "/"); at = try Bytes::put(all, at, called); at = try Bytes::put(all, at, "  "); at = try Bytes::put(all, at, what);
+        }
+        try Chat::say(all, at, TONE_MUTED);
+    }
+}
+
+module QuitCommand : Commands(20) {
+    void name(byte[] dst) { copy(dst, "quit"); }
+    void about(byte[] dst) { copy(dst, "Exit record"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) { quit(); }
+}
+module ExitCommand : Commands(21) {
+    void name(byte[] dst) { copy(dst, "exit"); }
+    void about(byte[] dst) { copy(dst, "Exit record"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) { quit(); }
+}
+
+module ReactCommand : Commands(60) {
+    void name(byte[] dst) { copy(dst, "react"); }
+    void about(byte[] dst) { copy(dst, "React to the selected message with an emoji"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) {
+        if (n == 0) { try Prompt::clear(); try Typed::usage("Usage: /react <emoji> (type :name then Tab)"); return; }
+        try Prompt::react_with(Prompt::reacting, rest, 0, n, true, true);
+    }
+}
+
+module QuickReactCommand : Commands(61) {
+    void name(byte[] dst) { copy(dst, "quickreact"); }
+    void about(byte[] dst) { copy(dst, "Show/set the double-Space reaction emoji"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) {
+        byte note[256];
+        if (n == 0) {
+            byte emoji[64];
+            if (try Config::text("quickReactionEmoji", emoji) == 0) { copy(emoji, "❤️"); }
+            int at = try Bytes::put(note, 0, "Double-Space reaction: ");
+            at = try Bytes::put(note, at, emoji);
+            try Bytes::put(note, at, ". Change with /quickreact <emoji>.");
+            try App::tell(note, TONE_MUTED);
+            return;
+        }
+        if (!(try Emojis::read(rest, 0, n)) || Emojis::id != 0) { try Typed::usage("Usage: /quickreact <standard emoji> (e.g. /quickreact :heart:)"); return; }
+        try Config::keep_text("quickReactionEmoji", Emojis::name, Emojis::nname);
+        int at = try Bytes::put(note, 0, "Double-Space reaction set to ");
+        try Bytes::move(note, at, Emojis::name, 0, Emojis::nname);
+        try Bytes::put(note, at + Emojis::nname, ".");
+        try App::tell(note, TONE_GOOD);
+    }
+}
+
+module UnreactCommand : Commands(62) {
+    void name(byte[] dst) { copy(dst, "unreact"); }
+    void about(byte[] dst) { copy(dst, "Remove your emoji reaction from the selected message"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) { try Prompt::react_with(Prompt::reacting, rest, 0, n, false, true); }
+}
+
+module PinnedCommand : Commands(70) {
+    void name(byte[] dst) { copy(dst, "pinned"); }
+    void about(byte[] dst) { copy(dst, "Show only pinned messages in the current channel"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) { if (n > 0) { try Typed::usage("Usage: /pinned"); return; } try Chat::pinned(); }
+}
+
+module UploadCommand : Commands(90) {
+    void name(byte[] dst) { copy(dst, "upload"); }
+    void about(byte[] dst) { copy(dst, "Upload a local file to the current channel"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) { if (n == 0) { try Typed::usage("Usage: /upload <file-path>"); return; } try Uploads::add(rest, 0, n); }
+}
+
+// ---- how things are shown ----
+
+module ChannelsCommand : Commands(200) {
+    void name(byte[] dst) { copy(dst, "channels"); }
+    void about(byte[] dst) { copy(dst, "Configure channel display options"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "show-hidden\ttoggle inaccessible channel rows\nshow-hidden on\tShow inaccessible channel rows\nshow-hidden off\tHide inaccessible channel rows\n"); }
+    void run(const byte[] rest, int n) {
+        int end = try Typed::word_end(rest, 0, n); int next = end;
+        while (next < n && try Slash::blank(try rest[next])) { next++; }
+        int on = next == n ? (try Config::yes("channels.showHidden", false) ? 0 : 1) : try Typed::on_off(rest, next, n);
+        if (!(end == 11 && try Bytes::same(rest, 0, "show-hidden", 0, 11)) || on < 0) { try Typed::usage("Usage: /channels show-hidden [on|off]"); return; }
+        try Config::keep_yes("channels.showHidden", on == 1);
+        try Side::changed();
+        try App::tell(on == 1 ? "Hidden channels shown." : "Hidden channels hidden.", TONE_MUTED);
+    }
+}
+
+module ImagesCommand : Commands(210) {
+    void name(byte[] dst) { copy(dst, "images"); }
+    void about(byte[] dst) { copy(dst, "Set whether image attachments expand automatically"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "show\tExpand visible image attachments automatically\nhide\tKeep images collapsed until Enter is pressed\n"); }
+    void run(const byte[] rest, int n) {
+        bool show = try Bytes::is(rest, 0, n, "show");
+        if (n == 0) { try Typed::say(try Config::is("images.mode", "show") ? "Images: show" : "Images: hide"); return; }
+        if (!show && !(try Bytes::is(rest, 0, n, "hide"))) { try Typed::say("Usage: /images hide|show"); return; }
+        try Config::keep_text("images.mode", show ? "show" : "hide", 4);
+        try Chat::pictures(show);
+        try Typed::say(show ? "Images will expand automatically." : "Images will stay collapsed until opened with Enter.");
+    }
+}
+
+module FoldersCommand : Commands(220) {
+    void name(byte[] dst) { copy(dst, "folders"); }
+    void about(byte[] dst) { copy(dst, "Set how sidebar folders open (saved)"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "tree\tExpand folders in place\nnavigate\tOpen folders as their own list\n"); }
+    void run(const byte[] rest, int n) {
+        bool tree = try Bytes::is(rest, 0, n, "tree");
+        if (n == 0) { try Typed::say_both(try Config::is("sidebar.folders", "navigate") ? "Folders: navigate (opening a folder shows only its contents)." : "Folders: tree (folders expand in place).", "\n\nUsage: /folders tree|navigate"); return; }
+        if (!tree && !(try Bytes::is(rest, 0, n, "navigate"))) { try Typed::say("Usage: /folders tree|navigate"); return; }
+        try Config::keep_text("sidebar.folders", tree ? "tree" : "navigate", tree ? 4 : 8);
+        try Side::changed();
+        try Typed::say(tree ? "Folders: tree (folders expand in place)." : "Folders: navigate (opening a folder shows only its contents).");
+    }
+}
+
+module DmsCommand : Commands(230) {
+    void name(byte[] dst) { copy(dst, "dms"); }
+    void about(byte[] dst) { copy(dst, "Set how many recent DMs the sidebar lists (saved)"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "10\tList this many unpinned DMs\nall\tList every DM\n"); }
+    void run(const byte[] rest, int n) {
+        if (n > 0) {
+            bool all = try Bytes::is(rest, 0, n, "all"); int many = 0;
+            for (int i = 0; i < n && !all; i++) { int c = try rest[i]; if (c < '0' || c > '9' || i > 5) { many = 0; break; } many = many * 10 + c - '0'; }
+            if (!all && many < 1) { try Typed::say("Usage: /dms <count>|all"); return; }
+            if (all) { try Config::keep_text("sidebar.recentChats", "all", 3); } else { try Config::keep_number("sidebar.recentChats", many); }
+            try Side::changed();
+        }
+        byte note[64]; int now = try Config::number("sidebar.recentChats", 0);
+        if (try Config::is("sidebar.recentChats", "all")) { copy(note, "all"); } else { try Bytes::put_number(note, 0, now > 0 ? now : 10); }
+        try Typed::say_both("Recent DMs listed: ", note);
+    }
+}
+
+module ArrowsCommand : Commands(240) {
+    void name(byte[] dst) { copy(dst, "arrows"); }
+    void about(byte[] dst) { copy(dst, "Show or hide the sidebar's ▸/▾ arrows (saved)"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "show\tShow ▸/▾ arrows on servers, categories and the cursor\nhide\tHide the arrows and give their columns to the names\n"); }
+    void run(const byte[] rest, int n) {
+        bool show = try Bytes::is(rest, 0, n, "show");
+        if (n == 0) { try Typed::say(try Config::is("sidebar.arrows", "show") ? "Sidebar arrows: show" : "Sidebar arrows: hide"); return; }
+        if (!show && !(try Bytes::is(rest, 0, n, "hide"))) { try Typed::say("Usage: /arrows hide|show"); return; }
+        try Config::keep_text("sidebar.arrows", show ? "show" : "hide", 4);
+        try Side::changed();
+        try Typed::say(show ? "Sidebar arrows shown." : "Sidebar arrows hidden.");
+    }
+}
+
+module ThemeCommand : Commands(250) {
+    void name(byte[] dst) { copy(dst, "theme"); }
+    void about(byte[] dst) { copy(dst, "Set/show the active theme"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "whale\twhale theme\ncerberus\tcerberus theme\n"); }
+    void run(const byte[] rest, int n) {
+        if (n == 0) { try Typed::tell_both("Theme: ", Theme::name, TONE_MUTED); return; }
         bool red = try Bytes::is(rest, 0, n, "cerberus");
-        if (!red && !(try Bytes::is(rest, 0, n, "whale"))) { try App::tell("Usage: /theme whale|cerberus", TONE_WARNING); return; }
+        if (!red && !(try Bytes::is(rest, 0, n, "whale"))) {
+            byte note[256]; int at = try Bytes::put(note, 0, "Unknown theme: ");
+            if (n > 100) { n = 100; }
+            try Bytes::move(note, at, rest, 0, n);
+            try Bytes::put(note, at + n, ". Available: whale, cerberus");
+            try Typed::usage(note);
+            return;
+        }
         try Theme::use(red ? "cerberus" : "whale");
-        try Config::keep_text("theme", rest, n);
+        try App::color_cursor();
+        try Config::keep_text("theme", red ? "cerberus" : "whale", red ? 8 : 5);
+        try App::tell(red ? "Theme set to cerberus." : "Theme set to whale.", TONE_GOOD);
     }
 }

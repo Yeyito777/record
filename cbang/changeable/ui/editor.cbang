@@ -19,7 +19,8 @@ module Editor {
     pub byte words[SIZE]; pub int n; pub int at;
     pub int changes;                            // goes up when the text does not stay as it is
     pub int anchor;                             // the other end of what is selected
-    byte clean[SIZE]; int nclean; byte other[SIZE];
+    pub byte clean[SIZE]; pub int nclean;       // what cleaned() made
+    byte other[SIZE];
 
     // ---- a command that is half typed ----
     int count;                                  // 0: none typed
@@ -57,7 +58,7 @@ module Editor {
         changes++;
     }
     void cut(int a, int b) { if (b > a) { try replace(a, b, "", 0, 0); } }
-    void type(const byte[] src, int from, int m) { at = at > n ? n : at; try replace(at, at, src, from, m); at += m; Rows::want = -1; }
+    pub void type(const byte[] src, int from, int m) { at = at > n ? n : at; try replace(at, at, src, from, m); at += m; Rows::want = -1; }
     void type_char(int c) { byte one[4]; int m = try Width::put(one, 0, c); try type(one, 0, m); }
 
     // ---- undo ----
@@ -138,7 +139,8 @@ module Editor {
         try forget_redo();
         try cut(0, n);
         last_find = 0;
-        try insert_mode(0);
+        at = 0; Rows::want = -1; try cancel();
+        if (Prompt::mode == MODE_INSERT) { try mark(); }
     }
 
     // The text makes room for another for a while, and comes back with its undos.
@@ -154,16 +156,18 @@ module Editor {
         is_away = false; kept_undos = 0;
         try go_to(away);
         away.text = 0;
-        try insert_mode(at);
+        if (Prompt::mode == MODE_INSERT) { try insert_mode(at); } else { at = try Motions::settle(at); }
     }
 
     // Puts text in place of a stretch while typing, as completion does.
     pub void complete(int a, int b, const byte[] src, int from, int m) { try replace(a, b, src, from, m); at = a + m; Rows::want = -1; }
 
-    // Text from a clipboard, without anything a terminal would obey.
-    void cleaned(const byte[] src, int m) {
+    // More text at the end, as a step of its own.
+    pub void at_end() { try commit(); try remember(try now_as()); at = n; try mark(); }
+
+    // src[i..m) without anything a terminal would obey, and with its custom emojis as characters.
+    pub void cleaned(const byte[] src, int i, int m) {
         nclean = 0;
-        int i = 0;
         while (i < m && nclean + 4 <= SIZE) {
             int c = try src[i];
             if (c == 27) { i = try past_escape(src, i, m); continue; }
@@ -199,7 +203,7 @@ module Editor {
 
     // A paste is a step of its own.
     pub void paste(const byte[] src, int m) {
-        try cleaned(src, m);
+        try cleaned(src, 0, m);
         if (nclean == 0) { return; }
         try commit();
         try remember(try now_as());
@@ -466,7 +470,7 @@ module Editor {
 
     // Here it is. Lines go below or above the cursor's, anything else after or before the cursor.
     pub void put_now(const byte[] src, int m, bool lines) {
-        try cleaned(src, m);
+        try cleaned(src, 0, m);
         if (nclean == 0) { return; }
         if (lines && try clean[nclean - 1] != '\n') { try clean[nclean] = '\n'; nclean++; }
         if ((long)n + (long)nclean * (long)put_times >= (long)SIZE) { try App::tell("That is too long for a message.", TONE_WARNING); return; }

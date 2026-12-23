@@ -32,6 +32,41 @@ module Emojis {
         return i + 1 - at;
     }
 
+    pub int called(long id, byte[] dst, int at) { int i = try spot(id); return i < 0 ? at : try Store::get(try known[i].name, dst, at, len(dst)); }
+
+    // One emoji: a custom one, :name:, or an ordinary one with whatever belongs to it. It is told in id and name.
+    pub long id; pub byte name[128]; pub int nname;
+    pub bool read(const byte[] src, int from, int n) {
+        id = 0; nname = 0;
+        byte one[256]; int end = from + n;
+        while (from < end && try src[from] == ' ') { from++; }
+        while (end > from && try src[end - 1] == ' ') { end--; }
+        if (end == from || end - from > 120) { return false; }
+        n = try written(src, from, end - from, one);
+        if (one[0] == '<') {
+            if (try token(one, 0, n) != n) { return false; }
+            id = try Pictures::emoji_id(found);
+            nname = try called(id, name, 0);
+            return true;
+        }
+        if (one[0] == ':' && n > 2 && try one[n - 1] == ':') { nname = try EmojiNames::named(one, 1, n - 1, name); return nname > 0; }
+        // one glyph, parts joined by U+200D and hands with their colour being one
+        int at = 0; bool joined = true; bool pictured = false;
+        while (at < n) {
+            Glyph g = try Width::next(one, at, n);
+            int c = try Width::read(one, at, n) & 0xffffff;
+            if (!joined && !(c >= 0x1f3fb && c <= 0x1f3ff)) { return false; }
+            at += g.n;
+            int last = at >= 3 ? try Width::read(one, at - 3, n) & 0xffffff : 0;
+            joined = last == 0x200d;
+            pictured = pictured || last == 0x20e3 || (c >= 0x203c && !(try Letters::is(c)) && c != 0xfffd);
+        }
+        if (!pictured) { return false; }
+        nname = n;
+        try Bytes::move(name, 0, one, 0, n);
+        return true;
+    }
+
     // Copies text into dst with its emojis written out, and returns its length.
     pub int written(const byte[] src, int from, int n, byte[] dst) {
         int at = 0; int end = from + n;

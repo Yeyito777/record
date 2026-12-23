@@ -3,8 +3,11 @@
 // as JSON. One that is refused for coming too fast is sent again when Discord
 // says it may be; one that is cut off is tried again if asking twice does no harm.
 
-enum CallKind { CALL_GATEWAY, CALL_NEWEST, CALL_OLDER, CALL_NEWER, CALL_AROUND, CALL_PINS, CALL_SEND, CALL_EDIT, CALL_DELETE, CALL_REACT, CALL_READ, CALL_TYPING, CALL_OTHER }
+enum CallKind { CALL_GATEWAY, CALL_NEWEST, CALL_OLDER, CALL_NEWER, CALL_AROUND, CALL_PINS, CALL_SEND, CALL_EDIT, CALL_DELETE, CALL_REACT, CALL_READ, CALL_TYPING, CALL_ASKED, CALL_OTHER }
 enum CallState { CALL_WAITING, CALL_ASKING }
+
+// Who asks for something with CALL_ASKED gets the answer here: it knows the Call by its number. status is 0 when none came.
+registry Answers { bool answered(long number, int status, const Json1[] list, const byte[] src); }     // whether it was its own
 
 struct Call {
     long number;                    // they are sent in this order

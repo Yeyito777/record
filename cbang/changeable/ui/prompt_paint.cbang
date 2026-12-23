@@ -1,0 +1,64 @@
+// The colours of the prompt's text: commands that are known, and people who are.
+module Paint {
+    int from[*]; int to[*]; int ink[*];
+    int text_seen; int model_seen; int ink_seen;
+
+    void add(int a, int b, int which) { try push(from, a); try push(to, b); try push(ink, which); }
+
+    // Finds them anew if anything changed.
+    pub void look() {
+        if (text_seen == Editor::changes + 1 && model_seen == Model::changed && ink_seen == Theme::accent) { return; }
+        text_seen = Editor::changes + 1; model_seen = Model::changed; ink_seen = Theme::accent;
+        try resize(from, 0); try resize(to, 0); try resize(ink, 0);
+        bool slash = false; bool sign = false;
+        for (int i = 0; i < Editor::n; i++) { int c = try Editor::words[i]; if (c == '/') { slash = true; } if (c == '@' || c == '#') { sign = true; } }
+        if (slash) { try commands(); }
+        if (!sign) { return; }
+        int at = 0; int k = 0; int commands_found = len(from);
+        while (try Mentions::next(Editor::words, at, Editor::n)) {
+            at = Mentions::found_to;
+            bool covered = false;
+            for (k = 0; k < commands_found; k++) { if (Mentions::found_from < try to[k] && at > try from[k]) { covered = true; } }
+            if (!covered) { try insert(Mentions::found_from, at, Mentions::found_color); }
+        }
+    }
+
+    void insert(int a, int b, int which) {
+        int k = len(from);
+        try add(a, b, which);
+        while (k > 0 && try from[k - 1] > a) { try from[k] = try from[k - 1]; try to[k] = try to[k - 1]; try ink[k] = try ink[k - 1]; k--; }
+        try from[k] = a; try to[k] = b; try ink[k] = which;
+    }
+
+    void commands() {
+        int end = Editor::n;
+        while (end > 0 && try Slash::blank(try Editor::words[end - 1])) { end--; }
+        int first = 0;
+        while (first < end && try Slash::blank(try Editor::words[first])) { first++; }
+        int typed = first < end && try Editor::words[first] == '/' && try Slash::finds(Editor::words, first, end) ? end : first;     // what Enter makes a command of
+        try Slash::ready();
+        for (int i = 0; i < Editor::n; i++) {
+            if (try Editor::words[i] != '/' || (i > 0 && !(try Slash::blank(try Editor::words[i - 1])))) { continue; }
+            int b = try Slash::known(Editor::words, i, Editor::n);
+            if (b == i) { b = try ServerCommands::known(Editor::words, i, Editor::n); }
+            if (i == first && typed > b) { b = typed; }
+            if (b > i) { try add(i, b, Theme::command); i = b - 1; }
+        }
+    }
+
+    // Draws the text of one row in its colours.
+    pub void draw(int row, int col, int a, int b, Pen p) {
+        Pen q = p;
+        for (int i = 0; i < len(from) && a < b; i++) {
+            int start = try from[i]; int end = try to[i];
+            if (end <= a) { continue; }
+            if (start >= b) { break; }
+            if (start > a) { col = try Screen::text(row, col, Editor::words, a, start, p); a = start; }
+            q.fg = try ink[i];
+            if (end > b) { end = b; }
+            col = try Screen::text(row, col, Editor::words, a, end, q);
+            a = end;
+        }
+        try Screen::text(row, col, Editor::words, a, b, p);
+    }
+}

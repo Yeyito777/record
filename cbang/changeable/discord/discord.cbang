@@ -349,6 +349,7 @@ module Discord {
         CallKind k = try a.kind;
         bool good = status >= 200 && status < 300;
         if (k == CALL_GATEWAY) { try Live::found(list, src, good); return; }
+        if (k == CALL_ASKED) { for (int i = 0; i < Answers::count; i++) { if (try Answers::answered(i, try a.number, status, list, src)) { return; } } return; }
         Channel@ c = try Model::channel(try a.about);
         Message@ m = try Model::message(try a.more);
         if (k == CALL_NEWEST || k == CALL_OLDER || k == CALL_NEWER || k == CALL_AROUND) {

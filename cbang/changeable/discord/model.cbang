@@ -72,7 +72,7 @@ struct Message {
 
 module Model {
     pub int changed;
-    pub User@ me;
+    pub User@ me; pub int premium;      // premium: which Nitro we have, 0 if none
     byte old[262144]; byte mixed[524288]; Json1 parts[20000];
     JsonReader@ reader;
 

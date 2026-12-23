@@ -1,0 +1,251 @@
+// People, roles, @here and @everyone, by the name one types for them; and the channels of the server after #.
+struct Someone {
+    long id; int kind; int color;           // kind: 0 a person, 1 everyone or here, 2 a role
+    byte token[48]; int ntoken;             // what stands after the @
+    byte nick[48]; byte user[48];           // their other names, as they are compared
+    long order;                             // the first letters of the token, as a number
+    int about;                              // what is shown beside it, in the Store; 0: "user"
+}
+
+module Mentions : Sources(10) {
+    Someone list[*]; int sorted[*]; int spare[*];
+    Channel@ of; int made_at; int made_from;
+    byte called_as[256]; byte plain[64]; byte key[64];
+
+    // How somebody is called in a server, or anywhere if it is null.
+    pub int called(Guild@ g, User@ u, byte[] dst, int at, int limit) {
+        if (alive(g)) { Member@ m = try Model::member(g, u); if (alive(m) && try m.nick != 0) { return try Store::get(try m.nick, dst, at, limit); } }
+        return try Model::user_name(u, dst, at, limit);
+    }
+    pub int paint(Guild@ g, User@ u) {
+        if (!alive(g)) { return u == Model::me ? Theme::accent : try Theme::person(try u.id); }
+        Member@ m = try Model::member(g, u);
+        return alive(m) && alive(try m.paint) && try m.paint.color > 0 ? try m.paint.color : Theme::accent;
+    }
+
+    // ---- the list ----
+
+    bool fits(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c == '-'; }
+
+    // In small letters, without what cannot be typed after an @. Zeros follow.
+    int compact(const byte[] src, int n, byte[] dst) {
+        fill(dst, 0);
+        int k = 0;
+        for (int i = 0; i < n && k + 1 < len(dst); i++) { int c = try Bytes::lower(try src[i]); if (try fits(c)) { try dst[k] = (byte)c; k++; } }
+        return k;
+    }
+    bool typeable(const byte[] src, int n) { for (int i = 0; i < n; i++) { if (!try fits(try src[i])) { return false; } } return n > 0 && n < 47; }
+
+    // The first of these names that can be typed as it is, or what is left of it.
+    void keep(Someone s, const byte[] first, int n, const byte[] second, int m) {
+        s.ntoken = 0;
+        if (try typeable(first, n)) { try Bytes::move(s.token, 0, first, 0, n); s.ntoken = n; }
+        else if (try typeable(second, m)) { try Bytes::move(s.token, 0, second, 0, m); s.ntoken = m; }
+        else { s.ntoken = try compact(first, n, s.token); }
+        if (s.ntoken == 0) { s.ntoken = try Bytes::put_number(s.token, 0, s.id); }
+        try compact(first, n, s.nick);
+        try compact(second, m, s.user);
+        s.order = 0;
+        for (int i = 0; i < 7; i++) { s.order = s.order * 256L + (long)(i < s.ntoken ? try Bytes::lower(try s.token[i]) : 0); }
+        s.order += (long)s.kind << 56;
+        try push(list, s);
+    }
+
+    void person(Guild@ g, User@ u) {
+        if (!alive(u) || u == Model::me) { return; }
+        Someone s; s.id = try u.id;
+        s.color = try paint(g, u);
+        int n = try called(g, u, called_as, 0, 200);
+        int m = try Store::get(try u.name, plain, 0, len(plain));
+        if (m != n || !(try Bytes::same(plain, 0, called_as, 0, n))) { s.about = try Store::put(called_as, 0, n); }
+        try keep(s, called_as, n, plain, m);
+    }
+
+    // Made anew when another channel is open, and after a while when anything has changed.
+    void make() {
+        Channel@ c = App::chat;
+        if (of == c && len(list) > 0 && (made_from == Model::changed || time_ms() - made_at < 3000)) { return; }
+        of = c; made_at = time_ms(); made_from = Model::changed;
+        for (int i = 0; i < len(list); i++) { try Store::drop(try list[i].about); }
+        try resize(list, 0);
+        if (!alive(c)) { return; }
+        Guild@ g = try c.guild;
+        if (alive(g)) {
+            for (Member@ m in Member) { if (try m.guild == g) { try person(g, try m.user); } }
+            Someone s; s.kind = 1; s.color = Theme::accent;
+            try keep(s, "here", 4, "", 0); try keep(s, "everyone", 8, "", 0);
+            s.kind = 2;
+            for (Role@ r in Role) {
+                if (try r.guild != g || try r.id == try g.id) { continue; }
+                s.id = try r.id; s.color = try r.color > 0 ? try r.color : Theme::accent;
+                try keep(s, called_as, try Store::get(try r.name, called_as, 0, 200), "", 0);
+            }
+        } else { for (int i = 0; i < try c.npeople; i++) { try person(null, try Model::person(try c.people[i])); } }
+        int before = len(list);
+        for (Message@ m = try c.newest; m != null; m = try m.older) {       // those who write here without being known as members
+            User@ u = try m.author; bool there = !alive(u);
+            for (int i = alive(g) ? before : 0; i < len(list) && !there; i++) { there = try list[i].id == try u.id; }
+            if (!there && !(alive(g) && try Model::member(g, u) != null)) { try person(g, u); }
+        }
+        try sort();
+    }
+
+    bool before(int a, int b) {
+        long x = try list[a].order; long y = try list[b].order;
+        if (x != y) { return x < y; }
+        for (int i = 7; i < 47; i++) {
+            int c = try Bytes::lower(try list[a].token[i]); int d = try Bytes::lower(try list[b].token[i]);
+            if (c != d) { return c < d; }
+            if (c == 0) { break; }
+        }
+        return a < b;
+    }
+    void sort() {
+        int n = len(list);
+        try resize(sorted, n); try resize(spare, n);
+        for (int i = 0; i < n; i++) { try sorted[i] = i; }
+        for (int run = 1; run < n; run = run * 2) {
+            for (int start = 0; start < n; start += 2 * run) {
+                int a = start; int mid = start + run < n ? start + run : n; int b = mid; int end = mid + run < n ? mid + run : n;
+                for (int k = start; k < end; k++) {
+                    if (a < mid && (b >= end || try before(try sorted[a], try sorted[b]))) { try spare[k] = try sorted[a]; a++; } else { try spare[k] = try sorted[b]; b++; }
+                }
+            }
+            for (int i = 0; i < n; i++) { try sorted[i] = try spare[i]; }
+        }
+    }
+
+    // Whether one of its names begins with the key, or is it.
+    bool begins(const byte[] name_of, int n, bool whole) {
+        for (int i = 0; i < n; i++) { if (try Bytes::lower(try name_of[i]) != try key[i]) { return false; } }
+        return !whole || try name_of[n] == 0;
+    }
+    bool is(int i, int n, bool whole) { return try begins(list[i].token, n, whole) || try begins(list[i].nick, n, whole) || try begins(list[i].user, n, whole); }
+
+    // Who is meant by the name at words[a..b), or -1.
+    int who(const byte[] words, int a, int b) {
+        if (b - a > 46) { return -1; }
+        fill(key, 0);
+        for (int i = a; i < b; i++) { try key[i - a] = (byte)(try Bytes::lower(try words[i])); }
+        for (int i = 0; i < len(sorted); i++) { int which = try sorted[i]; if (try is(which, b - a, true)) { return which; } }
+        return -1;
+    }
+
+    // ---- in the text ----
+
+    // The next @name of somebody we know, or #channel, from `at` on: found_from is its sign, found_to where it ends.
+    pub int found_from; pub int found_to; pub int found_color; int found; Channel@ found_channel;
+    pub bool next(const byte[] words, int at, int n) {
+        for (int i = at; i < n; i++) {
+            int c = try words[i];
+            if (c != '@' && c != '#') { continue; }
+            int d = i == 0 ? ' ' : try words[i - 1];
+            if (d != ' ' && d != '\n' && d != '\t' && d != '(' && d != '[' && d != '{') { continue; }
+            int end = i + 1;
+            found_from = i;
+            if (c == '@') {
+                while (end < n && try fits(try words[end])) { end++; }
+                if (end == i + 1) { continue; }
+                try make();
+                found = try who(words, i + 1, end);
+                if (found < 0) { continue; }
+                found_to = end; found_color = try list[found].color;
+                return true;
+            }
+            while (end < n && try words[end] > ' ') { end++; }
+            found_channel = try ChannelNames::called(words, i + 1, end);
+            if (found_channel == null) { continue; }
+            found_to = end; found_color = Theme::accent;
+            return true;
+        }
+        return false;
+    }
+
+    // The text as Discord wants it: <@id> for @name. Returns its length.
+    pub int written(const byte[] src, int n, byte[] dst) {
+        int at = 0; int from = 0;
+        while (try next(src, from, n)) {
+            try Bytes::move(dst, at, src, from, found_from - from);
+            at += found_from - from;
+            if (try src[found_from] == '#') { at = try Bytes::put(dst, at, "<#"); at = try Bytes::put_number(dst, at, try found_channel.id); at = try Bytes::put(dst, at, ">"); }
+            else if (try list[found].kind == 1) { at = try Bytes::put(dst, at, "@"); at = try Bytes::put(dst, at, list[found].token); }
+            else { at = try Bytes::put(dst, at, try list[found].kind == 2 ? "<@&" : "<@"); at = try Bytes::put_number(dst, at, try list[found].id); at = try Bytes::put(dst, at, ">"); }
+            from = found_to;
+        }
+        try Bytes::move(dst, at, src, from, n - from);
+        return at + n - from;
+    }
+
+    // ---- as a source of the list ----
+
+    bool look() {
+        int a = try Complete::word_after('@', ".-");
+        if (a < 0) { return false; }
+        try make();
+        fill(key, 0);
+        int n = Editor::at - a;
+        if (n > 46) { return false; }
+        for (int i = 0; i < n; i++) { try key[i] = (byte)(try Bytes::lower(try Editor::words[a + i])); }
+        for (int i = 0; i < len(sorted); i++) { int which = try sorted[i]; if (try is(which, n, false)) { try Complete::add(which); } }
+        try Complete::over(a - 1, Editor::at);
+        return true;
+    }
+    int name(int which, byte[] dst) { dst[0] = '@'; int n = try list[which].ntoken; try Bytes::move(dst, 1, list[which].token, 0, n); return n + 1; }
+    int about(int which, byte[] dst) {
+        int kind = try list[which].kind; int text = try list[which].about;
+        if (kind == 0 && text != 0) { return try Store::get(text, dst, 0, 200); }
+        return try Bytes::put(dst, 0, kind == 0 ? "user" : kind == 1 ? "broadcast" : "role");
+    }
+    int insert(int which, byte[] dst) { return try name(which, dst); }
+    int color(int which) { return try list[which].color; }
+    bool hit(int which, int at) { return false; }
+}
+
+module ChannelNames : Sources(15) {
+    Channel@ rows[*]; byte one[256];
+
+    bool fits(Channel@ c) {
+        ChannelSort s = try c.sort;
+        return try c.guild == try App::chat.guild && !(try c.hidden) && s != SORT_CATEGORY && s != SORT_VOICE && s != SORT_OTHER;
+    }
+
+    pub Channel@ called(const byte[] words, int a, int b) {
+        if (!alive(App::chat) || !alive(try App::chat.guild) || b == a || b - a > 200) { return null; }
+        for (Channel@ c in Channel) {
+            if (!(try fits(c)) || try Store::size(try c.name) != b - a) { continue; }
+            int n = try Store::get(try c.name, one, 0, len(one));
+            if (try Bytes::same(one, 0, words, a, n)) { return c; }
+        }
+        return null;
+    }
+
+    bool look() {
+        int a = Editor::at;
+        while (a > 0 && try Editor::words[a - 1] > ' ' && try Editor::words[a - 1] != '#') { a--; }
+        if (a == 0 || try Editor::words[a - 1] != '#' || !(try Complete::opens(a - 1))) { return false; }
+        if (!alive(App::chat) || !alive(try App::chat.guild)) { return false; }
+        try resize(rows, 0);
+        for (Channel@ c in Channel) {
+            if (!(try fits(c))) { continue; }
+            int n = try Store::get(try c.name, one, 0, len(one));
+            bool same = n >= Editor::at - a;
+            for (int i = 0; same && i < n; i++) {
+                if (try one[i] <= ' ') { same = false; }        // a thread's name can have blanks: it cannot be typed
+                if (a + i < Editor::at && try Bytes::lower(try one[i]) != try Bytes::lower(try Editor::words[a + i])) { same = false; }
+            }
+            if (!same) { continue; }
+            int k = len(rows);
+            try push(rows, c);
+            while (k > 0 && try c.position < try rows[k - 1].position) { try rows[k] = try rows[k - 1]; k--; }
+            try rows[k] = c;
+        }
+        for (int i = 0; i < len(rows); i++) { try Complete::add(i); }
+        try Complete::over(a - 1, Editor::at);
+        return len(rows) > 0;
+    }
+    int name(int which, byte[] dst) { dst[0] = '#'; Channel@ c = try rows[which]; return alive(c) ? try Store::get(try c.name, dst, 1, 200) : 1; }
+    int about(int which, byte[] dst) { Channel@ c = try rows[which]; return try Bytes::put(dst, 0, alive(c) && try c.sort == SORT_THREAD ? "thread" : alive(c) && try c.sort == SORT_FORUM ? "forum" : "channel"); }
+    int insert(int which, byte[] dst) { return try name(which, dst); }
+    int color(int which) { return Theme::text; }
+    bool hit(int which, int at) { return false; }
+}

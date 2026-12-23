@@ -17,7 +17,9 @@ module Ready {
         for (Channel@ c in Channel) { try c.seen = false; try c.stale = true; }
         for (Voice@ v in Voice) { try free v; }
         for (Typing@ t in Typing) { try free t; }
-        Model::me = try Model::user(list, src, try Json::get(list, src, d, "user"));
+        int me = try Json::get(list, src, d, "user");
+        Model::me = try Model::user(list, src, me);
+        Model::premium = try Json::number(list, src, try Json::get(list, src, me, "premium_type"));
         byte fresh[256];
         int n = try Json::text(list, src, try Json::get(list, src, d, "auth_token"), fresh, 0, 255);
         if (n > 0) { fill(Wire::token, 0); try Bytes::move(Wire::token, 0, fresh, 0, n); Discord::token_changed = true; }
