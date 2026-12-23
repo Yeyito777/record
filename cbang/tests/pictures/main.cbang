@@ -3,13 +3,13 @@
 struct Seen { int placed; int dropped; int data; int cut; }     // codes in the last frame that drew something
 
 module Gallery : Overlays {
-    byte words[4096]; int nwords; int lines[8]; bool read;
-    pub bool on; pub int down; pub bool covered; pub bool broken; pub Picture@ large; pub Picture@ icon; pub Rect r;
+    byte words[4096]; int nwords; int lines[24]; int nlines; bool read;
+    pub bool on; pub bool films; pub Picture@ film[3]; pub int down; pub bool covered; pub bool broken; pub Picture@ large; pub Picture@ icon; pub Rect r;
 
     void load() {
         nwords = try asset_read("pictures.txt", words);
-        int k = 1;
-        for (int i = 0; i < nwords && k < 8; i++) { if (try words[i] == '\n') { try lines[k] = i + 1; k++; } }
+        nlines = 1;
+        for (int i = 0; i < nwords && nlines < 24; i++) { if (try words[i] == '\n') { try lines[nlines] = i + 1; nlines++; } }
         read = true;
     }
     int number(int k) { return (int)(try long_number(k)); }
@@ -32,6 +32,16 @@ module Gallery : Overlays {
         n = try Bytes::put(text, n, " after");
         try Screen::text(28, 12, text, 0, n, try Theme::ink(Theme::text));
         try Screen::text(29, 12, text, 0, n, try Theme::on(Theme::text, Theme::selected));
+        for (int g = 0; g < 3 && films; g++) {
+            int k = 5 + 4 * g;
+            if (k + 4 >= nlines) { break; }
+            int gw = try number(k + 1); int gh = try number(k + 2);
+            Rect q = try Pictures::box(gw, gh, 24, 7);
+            Picture@ still = try Pictures::fitting(words, try lines[k], try lines[k + 1] - try lines[k] - 1, gw, gh, q);
+            try film[g] = still;
+            try Pictures::place(still, 20, 12 + 26 * g, q.h, q.w, false);
+            try Pictures::moving(still, words, try lines[k + 3], try lines[k + 4] - try lines[k + 3] - 1);
+        }
         if (covered) { try Screen::block(8, 20, 3, 10, try Theme::on(Theme::text, Theme::ping)); try Screen::say(9, 21, "over it", try Theme::ink(Theme::text)); }
         if (broken) { byte bad[] = { 'h', 't', 't', 'p', 's', ':', '/', '/', 'c', 'd', 'n', '.', 'd', 'i', 's', 'c', 'o', 'r', 'd', 'a', 'p', 'p', '.', 'c', 'o', 'm', '/', 'x' }; try gone_picture(bad); }
     }
@@ -112,6 +122,6 @@ module Test {
 void init() { try Look::begin("pictures:", 120, 40); }
 void tick() {
     try App::step();
-    if (term_ok()) { if (!Gallery::on && Live::state == LIVE_ON) { Gallery::on = true; try App::redraw(); } return; }
+    if (term_ok()) { if (!Gallery::on && Live::state == LIVE_ON) { Gallery::on = true; Gallery::films = true; try App::redraw(); } return; }
     if (try Look::ready()) { try Test::step(); }
 }

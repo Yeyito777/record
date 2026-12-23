@@ -1,0 +1,104 @@
+// What the terminal cannot read as it comes, made into what it can, by ffmpeg: JPEG, WebP and GIF into PNG,
+// and what moves into a small silent H.264 stream (see pictures_play.cbang).
+struct Change { Picture@ p; Running@ r; }
+
+module PictureChanges {
+    const int MOST = 2;
+    Change under_way[MOST]; Picture@ waiting[*]; Error problem;
+    byte script[2048]; int n; byte args[4096]; byte where[1024]; int nwhere;
+    pub int done;
+
+    // The full path of a file of the picture's in data/pictures, in `args` from `at` on. Returns where it ends.
+    int path(int at, Picture@ p, const byte[] ending) {
+        if (nwhere == 0) { nwhere = env_read("DC_DATA", where); }
+        try Bytes::move(args, at, where, 0, nwhere);
+        try args[at + nwhere] = '/';
+        at = try PictureFiles::put_name(args, at + nwhere + 1, try p.key);
+        return try Bytes::put(args, at, ending);
+    }
+
+    void remove(Picture@ p, const byte[] ending) {
+        byte file[64];
+        int at = try PictureFiles::put_name(file, 0, try p.key);
+        try Bytes::put(file, at, ending);
+        file_remove(file) catch { }
+    }
+
+    // The first n bytes of PictureFiles::whole are what came for the picture. False if nothing can be made of them.
+    pub bool ask(Picture@ p, int size) {
+        byte file[64];
+        if (size < 16) { return false; }
+        int at = try PictureFiles::put_name(file, 0, try p.key);
+        try Bytes::put(file, at, ".raw");
+        try p.photo = (PictureFiles::whole[0] == 0xff && PictureFiles::whole[1] == 0xd8) || try Bytes::same(PictureFiles::whole, 8, "WEBPVP8 ", 0, 8);
+        try p.apng = PictureFiles::whole[0] == 0x89 && try Bytes::has(PictureFiles::whole, size < 4096 ? size : 4096, "acTL");
+        try file_write(file, PictureFiles::whole, size);
+        try p.loading = true;
+        try push(waiting, p);
+        return true;
+    }
+
+    void put(const byte[] words) { n = try Bytes::put(script, n, words); }
+    void number(int v) { n = try Bytes::put_number(script, n, v); }
+
+    void start(int i, Picture@ p) {
+        int w = try p.most_w > 0 ? try p.most_w : 2048; int h = try p.most_h > 0 ? try p.most_h : 2048;
+        fill(script, 0); n = 0;
+        if (try p.film) {
+            w = w > 480 ? 480 : w; h = h > 480 ? 480 : h;
+            // faster ones go down to 15 frames a second, slower ones keep their own times; what is transparent lies on the page
+            try put(try p.apng ? "k='-f apng'; " : "k=; ");
+            try put("f=$(ffprobe -v error $k -select_streams v:0 -show_entries stream=avg_frame_rate -of csv=p=0 \"$1\"); f=${f%%[!0-9/]*}; a=${f%/*}; b=${f#*/}; ");
+            try put("[ $((${a:-0} * 2)) -gt $((${b:-1} * 31)) ] && r=fps=15, || r=; s=\"min(1,min(");
+            try number(w); try put("/iw,"); try number(h); try put("/ih))\"; ");
+            try put("ffmpeg -v error -nostdin -y -t 30 $k -i \"$1\" -filter_complex \"[0:v]${r}scale='max(2,floor(iw*$s/2)*2)':'max(2,floor(ih*$s/2)*2)':flags=lanczos,format=rgba,split[a][b];[a]drawbox=x=0:y=0:w=iw:h=ih:color=0x");
+            for (int s = 20; s >= 0; s -= 4) { int d = Theme::page >> s & 15; try script[n] = (byte)(d < 10 ? '0' + d : 'a' + d - 10); n++; }
+            try put("@1:t=fill[c];[c][b]overlay=format=auto,format=yuv420p[v]\" -map '[v]' -an -sn -dn -fps_mode passthrough -c:v libx264 -preset veryfast -tune animation -crf 30 ");
+            try put("-maxrate 60k -bufsize 60k -g 600 -keyint_min 600 -sc_threshold 0 -f mpegts \"$2\"");
+        } else {
+            try put("ffmpeg -v error -nostdin -y -i \"$1\" -map 0:v:0 -vf \"scale='min(iw,"); try number(w); try put(")':'min(ih,"); try number(h);
+            try put(")':force_original_aspect_ratio=decrease");
+            // a photo in the chat takes half as much in 256 colours, and looks the same at that size
+            if (try p.photo && h <= 16 * try Pictures::cell_h()) { try put(",split[a][b];[a]palettegen=max_colors=256[p];[b][p]paletteuse=dither=sierra2_4a"); }
+            try put("\" -frames:v 1 -update 1 -f image2 -c:v png \"$2\"");
+        }
+        fill(args, 0);
+        int at = try path(0, p, ".raw");
+        at = try path(at + 1, p, ".new");
+        try under_way[i].p = p;
+        try under_way[i].r = try Run::start(script, args, at, "", 0, 60000);
+    }
+
+    pub bool busy() { return len(waiting) > 0 || alive(under_way[0].r) || alive(under_way[1].r); }
+
+    pub void step() {
+        for (int i = 0; i < MOST; i++) {
+            Change c = try under_way[i];
+            if (alive(c.r)) {
+                if (!(try Run::over(c.r))) { continue; }
+                bool well = try c.r.status == 0;
+                if (!well && try c.r.n > 0 && done < 1000) { byte line[200]; try copy(line, c.r.said); try line[199] = 0; print("ffmpeg:", line); }
+                try free c.r;
+                done++;
+                if (alive(c.p)) { finish(c.p, well) catch (e) { try PictureLoads::gave_up(c.p, true); if (e == OutOfBudget) { fail e; } } }
+            }
+            if (len(waiting) == 0) { continue; }
+            Picture@ p = try waiting[0];
+            for (int k = 1; k < len(waiting); k++) { try waiting[k - 1] = try waiting[k]; }
+            try resize(waiting, len(waiting) - 1);
+            if (alive(p)) { try start(i, p); }
+        }
+    }
+
+    void finish(Picture@ p, bool well) {
+        try remove(p, ".raw");
+        try p.loading = false;
+        byte file[64];
+        int at = try PictureFiles::put_name(file, 0, try p.key);
+        try Bytes::put(file, at, ".new");
+        int size = 0;
+        if (well) { size = file_read(file, PictureFiles::whole) catch 0; }
+        try remove(p, ".new");
+        if (size == 0) { try PictureLoads::gave_up(p, true); } else { try PictureLoads::made(p, size); }
+    }
+}

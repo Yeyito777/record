@@ -38,6 +38,7 @@ module App {
     pub bool window_focused = true;
     bool dirty = true; int drawn; int draw_at; bool drawing_later; Error last_error;
     pub int hand;                               // what the mouse looks like: 0 pointer, 1 hand, 2 text
+    pub int touched;                            // when a key, a click or the wheel last came
     pub int frames; pub int cell_w; pub int cell_h;     // a cell in pixels, 0 if not known
 
     // ---- asked by the parts ----

@@ -7,8 +7,9 @@
 // those cells must not change afterwards, and a placement that differs in anything gets a new number.
 struct Wish { Picture@ p; int row; int col; int h; int w; bool selected; int bg; }
 
+// image: its number in the terminal, or that of the film playing in its place. id: the placement's.
 // Part of a picture that was to take whole_h x whole_w cells: the h x w ones from (down, over) on.
-struct Placed { Picture@ p; int id; int row; int col; int h; int w; int down; int over; int whole_h; int whole_w; bool selected; int bg; }
+struct Placed { Picture@ p; int image; int id; int row; int col; int h; int w; int down; int over; int whole_h; int whole_w; bool selected; int bg; }
 
 module PictureLayer : Layers(10) {
     const int FIRST = Width::PICTURES_END;      // the first stand-in for a wish
@@ -33,6 +34,13 @@ module PictureLayer : Layers(10) {
         for (int i = 0; i < len(now) && edge > 0; i++) {
             Placed q = try now[i];
             if (q.row + q.h == edge && q.row >= Screen::pane.top && q.down + q.h < q.whole_h) { try now[i].h = q.whole_h - q.down; }
+        }
+        for (int i = 0; i < len(now); i++) {
+            Picture@ p = try now[i].p;
+            try now[i].image = try PictureFilms::instead(p);
+            if (try p.seen_in != App::frames) { try p.seen_in = App::frames; try p.rows = 0; }
+            int low = try now[i].row + try now[i].h;
+            try p.rows += (edge > 0 && low > edge ? edge : low) - try now[i].row;
         }
         try resize(wishes, 0);
     }
@@ -84,7 +92,7 @@ module PictureLayer : Layers(10) {
     }
 
     bool same(Placed a, Placed b) {
-        return a.p == b.p && a.row == b.row && a.col == b.col && a.h == b.h && a.w == b.w && a.down == b.down && a.over == b.over
+        return a.p == b.p && a.image == b.image && a.row == b.row && a.col == b.col && a.h == b.h && a.w == b.w && a.down == b.down && a.over == b.over
             && a.whole_h == b.whole_h && a.whole_w == b.whole_w && a.selected == b.selected && a.bg == b.bg;
     }
 
@@ -117,8 +125,8 @@ module PictureLayer : Layers(10) {
         if (changes == 0) { return; }
         try PictureSender::settle();
         for (int i = 0; i < len(had); i++) {
-            if (try kept[i] || !alive(try had[i].p)) { continue; }
-            try Screen::code("\e_Ga=d,d=i,q=2,i="); try Screen::number(try had[i].p.id);
+            if (try kept[i]) { continue; }
+            try Screen::code("\e_Ga=d,d=i,q=2,i="); try Screen::number(try had[i].image);
             try Screen::code(",p="); try Screen::number(try had[i].id); try Screen::code("\e\\");
         }
         for (int i = 0; i < len(now); i++) { if (try now[i].id == 0) { numbers++; try now[i].id = numbers; try put(try now[i]); } }
@@ -128,7 +136,7 @@ module PictureLayer : Layers(10) {
 
     void put(Placed q) {
         try Screen::go(q.row, q.col);
-        try Screen::code("\e_Ga=p,q=1,C=1,z=1,i="); try Screen::number(try q.p.id); try Screen::code(",p="); try Screen::number(q.id);
+        try Screen::code("\e_Ga=p,q=1,C=1,z=1,i="); try Screen::number(q.image); try Screen::code(",p="); try Screen::number(q.id);
         try Screen::code(",c="); try Screen::number(q.w); try Screen::code(",r="); try Screen::number(q.h);
         if (q.h != q.whole_h || q.w != q.whole_w) {
             int x0 = try part(try q.p.w, q.over, q.whole_w); int x1 = try part(try q.p.w, q.over + q.w, q.whole_w);
@@ -160,7 +168,7 @@ module PictureSender {
         Picture@ best = null;
         for (int i = 0; i < len(Pictures::asked); i++) {
             Picture@ p = try Pictures::asked[i];
-            if (!alive(p) || try p.state != PICTURE_READY || try p.there) { continue; }
+            if (!alive(p) || try p.state != PICTURE_READY || try p.there || try p.film) { continue; }
             if (best == null || try p.far < try best.far) { best = p; }
         }
         return best;
@@ -237,6 +245,15 @@ module PictureSender {
 
 module PictureWork : Works(10) {
     pub void begin() { try App::send("\e_Ga=d,d=A,q=2\e\\"); }           // what a dc before this one left behind
-    pub void step() { try PictureLoads::step(); try PictureSender::step(); try PictureFiles::step(); }
-    pub int due() { int a = try PictureLoads::due(); int b = try PictureSender::due(); return a < 0 ? b : b < 0 || a < b ? a : b; }
+    // The terminal has said something about picture `id`: see Keys::said.
+    pub void answer(int id) {
+        if (id >= PictureFilms::FIRST) { try PictureFilms::answer(id); }
+        else if (try Bytes::has(Keys::said, Keys::nsaid, "ENOENT")) { try PictureSender::missing(id); }
+    }
+    pub void step() { try PictureLoads::step(); try PictureChanges::step(); try PictureSender::step(); try PictureFilms::step(); try PictureFiles::step(); }
+    pub int due() {
+        int a = try PictureLoads::due(); int b = try PictureSender::due(); int c = try PictureFilms::due();
+        a = a < 0 ? b : b < 0 || a < b ? a : b;
+        return a < 0 ? c : c < 0 || a < c ? a : c;
+    }
 }

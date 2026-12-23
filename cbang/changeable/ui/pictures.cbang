@@ -4,6 +4,7 @@
 //     Picture@ p = try Pictures::fitting(url, 0, n, wide, tall, r);   // the same, made to fill r, when its pixels are known
 //     Rect r = try Pictures::box(wide, tall, most_cols, most_rows);   // the cells a picture of so many pixels takes
 //     try Pictures::place(p, row, col, r.h, r.w, false);          // in every frame it is to be seen in
+//     try Pictures::moving(p, url, 0, n);                         // if p is the still of a GIF: where that is. It plays in its place
 //
 // All of it is asked anew in every frame: what no frame asks for any more is not loaded, and forgotten in
 // time. So one may ask for what is not in view yet, saying how many rows away it is with Pictures::far.
@@ -24,6 +25,9 @@ struct Picture {
     int frame;                      // the last one that asked for it
     int far;                        // rows it is away from what can be seen
     bool loading; int tries; int not_before;
+    bool film;                      // not a picture but a silent H.264 stream, for pictures_play.cbang
+    bool photo; bool apng;          // of what came, before it was made into what we want
+    Picture@ moves; int rows; int seen_in;       // the film of it, and in how many rows it could be seen in the frame seen_in
     int id; bool there;             // its number in the terminal, and whether that has all of it
 }
 
@@ -68,9 +72,9 @@ module Pictures {
         return n;
     }
 
-    Picture@ get(const byte[] url, int at, int n, int most_w, int most_h) {
+    Picture@ get(const byte[] url, int at, int n, int most_w, int most_h, bool film) {
         long key = try mix(0x4bf29ce484222325L, url, at, try named(url, at, n));
-        key = ((key ^ most_w) * 0x100000001b3L ^ most_h) * 0x100000001b3L;
+        key = (((key ^ most_w) * 0x100000001b3L ^ most_h) * 0x100000001b3L ^ (film ? 1 : 0)) * 0x100000001b3L;
         if (len(table) == 0 || used * 3 > len(table) * 2) { try tidy(); }
         int i = try spot(key);
         Picture@ p = try table[i];
@@ -78,10 +82,9 @@ module Pictures {
             p = try new Picture;
             try table[i] = p; used++;
             try p.key = key; try p.url = try Store::put(url, at, n);
-            try p.most_w = most_w; try p.most_h = most_h;
+            try p.most_w = most_w; try p.most_h = most_h; try p.film = film;
             try PictureFiles::known(p);
         }
-        try ask(p);
         return p;
     }
 
@@ -93,7 +96,12 @@ module Pictures {
         if (!(try p.there) && !(try p.state == PICTURE_FAILED && !(try PictureLoads::again(p)))) { try push(asked, p); }
     }
 
-    pub Picture@ of(const byte[] url, int at, int n) { return n <= 0 ? null : try get(url, at, n, 0, 0); }
+    pub Picture@ of(const byte[] url, int at, int n) {
+        if (n <= 0) { return null; }
+        Picture@ p = try get(url, at, n, 0, 0, false);
+        try ask(p);
+        return p;
+    }
 
     // Whether what the last frame drew asked for it.
     pub bool wanted(Picture@ p) { return App::frames - try p.frame <= 1; }
@@ -150,7 +158,8 @@ module Pictures {
         if (wide <= 0 || tall <= 0 || w <= 0 || h <= 0) { return try of(url, at, n); }
         float scale = try least(1.0, try least((float)w / (float)wide, (float)h / (float)tall));
         w = try within((int)floor((float)wide * scale + 0.5), 1, wide); h = try within((int)floor((float)tall * scale + 0.5), 1, tall);
-        Picture@ p = try get(url, at, n, w, h);
+        Picture@ p = try get(url, at, n, w, h, false);
+        try ask(p);
         if (try p.state == PICTURE_LOADING && try p.resized == 0 && try p.tries == 0) { try p.resized = try resizer(url, at, n, w, h); }
         return p;
     }
@@ -184,6 +193,15 @@ module Pictures {
         if (!alive(p) || h <= 0 || w <= 0) { return; }
         try ask(p);
         if (try p.there) { try PictureLayer::wish(p, row, col, h, w, selected); }
+    }
+
+    pub void moving(Picture@ p, const byte[] url, int at, int n) {
+        if (!alive(p) || n <= 0 || try p.state != PICTURE_READY || !PictureFilms::able) { return; }
+        if (!alive(try p.moves)) { try p.moves = try get(url, at, n, try p.w, try p.h, true); }
+        if (try PictureFilms::wants(p)) { try ask(try p.moves); }
+        try p.moves.far = 1;                        // after what stands still
+        try p.moves.frame = App::frames;
+        try PictureFilms::offer(p);
     }
 
     // ---- custom emoji ----

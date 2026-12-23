@@ -159,9 +159,15 @@ writeFileSync(`${dir}/truth.txt`, Object.entries({
   someone: other.id,
   left: world.guilds[1].id,
 }).map(([name, value]) => `${name} ${value}\n`).join(""));
-// addresses of pictures, one in a line: a large attachment and its size, a server's icon, an emoji's id
+// addresses of pictures, one in a line: a large attachment and its size, a server's icon, an emoji's id,
+// and then three of a GIF: its still, its size as width and height, and where it moves
 const pictures = channels.flatMap((channel: any) => (server as any).history(channel.id) ?? []).flatMap((m: any) => m.attachments ?? []).filter((a: any) => a.content_type === "image/png" && a.width > 700);
 const iconed = world.guilds.find((guild: any) => guild.icon);
-writeFileSync(`${dir}/pictures.txt`, [pictures[0].url, pictures[0].width, pictures[0].height, `https://cdn.discordapp.com/icons/${iconed.id}/${iconed.icon}.png?size=64`, [...world.emojisById.keys()][0]].join("\n") + "\n");
+const gifs = channels.filter((channel: any) => channel.name === "gifs").flatMap((channel: any) => (server as any).history(channel.id));
+const films = [
+  ...gifs.flatMap((m: any) => m.embeds ?? []).filter((e: any) => e.type === "gifv").slice(0, 1).map((e: any) => [e.thumbnail.proxy_url, e.thumbnail.width, e.thumbnail.height, e.video.proxy_url]),
+  ...gifs.flatMap((m: any) => m.attachments ?? []).filter((a: any) => /gif$/.test(a.filename)).slice(0, 2).map((a: any) => [a.url, a.width, a.height, a.url]),
+].flat();
+writeFileSync(`${dir}/pictures.txt`, [pictures[0].url, pictures[0].width, pictures[0].height, `https://cdn.discordapp.com/icons/${iconed.id}/${iconed.icon}.png?size=64`, [...world.emojisById.keys()][0], ...films].join("\n") + "\n");
 writeFileSync(`${dir}/token.txt`, DEMO_TOKEN);
 writeFileSync(`${dir}/ready`, "1");

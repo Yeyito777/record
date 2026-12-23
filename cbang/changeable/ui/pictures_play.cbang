@@ -1,0 +1,350 @@
+// GIFs that play by themselves in the chat, through st's video (docs/video.md in st): silent H.264, a
+// packet for each frame, which st decodes and shows wherever a picture of that number is placed.
+//
+// The three most in view play, as long as they fit one budget of bytes together; the others keep their
+// first frame. One out of view is paused, and closed when its place is wanted. The user comes first: while
+// keys, clicks or the wheel are going, nothing is sent, and what st has already keeps them playing.
+//
+// Packets go no more than two seconds ahead of what is playing, and no more than a window past what st says
+// it has dealt with. Going round is the same packets again with later times.
+enum FilmPhase { FILM_NONE, FILM_LOADING, FILM_OPEN, FILM_CLOSING }     // closing: its still is being put back
+
+struct FilmPacket { int at; int n; long time; bool whole; }     // whole: needs none before it
+
+struct Film {
+    FilmPhase phase; Picture@ still; int id;
+    bool paused; int npackets; int next; int rounds; long lasts;    // lasts: µs of one round
+    long pos; int shown;                                            // what st says: where it is, and frames shown so far
+    int sent; int dealt; int asked_at; int asked_sent;              // bytes, and when st was last asked how far it is
+    int seen_at; int cost;                                          // when it was last in view; bytes a second
+    int asks[4]; int ask_bytes[4]; int ask_times[4]; int nasks;     // questions without an answer yet
+}
+
+module PictureFilms {
+    const int MOST = 3; const int ROOM = 2097152; const int PACKETS = 2048;
+    pub const int FIRST = 0x6f000000; const int PROBE = 0x6ffffffd; const int VIDEO = 0x74000000;
+    const long AHEAD = 2000000L; const int WINDOW = 16384; const int BUDGET = 32768;      // bytes a second for all, and at once
+    const int GUESS = 10240;                                        // what one costs before that is known
+    pub bool able;                                                  // the terminal can do it
+    Film films[MOST]; FilmPacket packets[MOST][PACKETS]; byte bytes[MOST][ROOM];
+    Picture@ offered[*]; int offered_in; Picture@ wanted[MOST]; int nwanted;
+    int opened; int seq; float tokens; int tokens_at;
+    int acks[64]; int ack_times[64]; int nacks; int ack_total;      // what was dealt with lately, all together
+    byte code[262144]; int n; byte text[128];
+    pub int rounds;
+
+    pub void begin() { try App::send("\e_Ga=v,i=1879048189,k=c\e\\"); }       // PROBE
+
+    int find(Picture@ still) { for (int i = 0; i < MOST; i++) { if (try films[i].phase != FILM_NONE && try films[i].still == still) { return i; } } return -1; }
+
+    // What is to be placed for a picture: itself, or its film once that shows.
+    pub int instead(Picture@ p) {
+        if (!alive(try p.moves)) { return try p.id; }
+        int i = try find(p);
+        return i >= 0 && try films[i].phase == FILM_OPEN && try films[i].shown > 0 ? try films[i].id : try p.id;
+    }
+
+    pub void offer(Picture@ still) {
+        if (offered_in != App::frames) { offered_in = App::frames; try resize(offered, 0); }
+        try push(offered, still);
+    }
+
+    // Whether its stream is to be loaded now.
+    pub bool wants(Picture@ still) { int i = try find(still); return i >= 0 && try films[i].phase == FILM_LOADING; }
+
+    bool seen(Picture@ p) { return try p.seen_in == App::frames - 1 && try p.rows > 0; }
+
+    int cost_of(Picture@ still) { int i = try find(still); return i >= 0 ? try films[i].cost : try still.moves.h > 0 ? try still.moves.h : GUESS; }      // a stream keeps its cost where a picture has its height
+
+    // Picks those most in view; of two as much, the one that plays already.
+    void pick() {
+        nwanted = 0;
+        int cost = 0;
+        bool some = true;
+        while (some && nwanted < MOST) {
+            some = false;
+            Picture@ best = null; int best_rank = 0;
+            for (int k = 0; k < len(offered); k++) {
+                Picture@ p = try offered[k];
+                if (!alive(p) || !(try seen(p)) || try p.moves.state == PICTURE_FAILED || time_ms() - try p.moves.not_before < 0) { continue; }
+                bool had = false;
+                for (int j = 0; j < nwanted; j++) { if (try wanted[j] == p) { had = true; } }
+                if (had || (nwanted > 0 && cost + try cost_of(p) > BUDGET)) { continue; }
+                int i = try find(p);
+                int rank = (try p.rows) * 2 + (i >= 0 && !(try films[i].paused) ? 1 : 0);
+                if (best == null || rank > best_rank) { best = p; best_rank = rank; }
+            }
+            if (best != null) { try wanted[nwanted] = best; nwanted++; cost += try cost_of(best); some = true; }
+        }
+    }
+
+    bool is_wanted(Picture@ p) { for (int i = 0; i < nwanted; i++) { if (try wanted[i] == p) { return true; } } return false; }
+
+    pub void step() {
+        if (!able) { return; }
+        int time = time_ms();
+        if (try Glide::moving()) { App::touched = time; }
+        bool still_now = time - App::touched >= 600;
+        if (offered_in < App::frames - 1) { try resize(offered, 0); }
+        try pick();
+        for (int i = 0; i < MOST; i++) {
+            Film f = try films[i];
+            if (f.phase == FILM_NONE) { continue; }
+            if (f.phase == FILM_CLOSING) { try close(i); continue; }                // a frame without it has been drawn
+            if (!alive(f.still)) { try close(i); continue; }
+            if (try seen(f.still)) { try films[i].seen_at = time; }
+            bool on = try is_wanted(f.still);
+            if (f.phase == FILM_LOADING) {
+                Picture@ stream = try f.still.moves;
+                if (!on || try stream.state == PICTURE_FAILED) { try films[i].phase = FILM_NONE; }
+                else if (try stream.state == PICTURE_READY && !(try PictureSender::busy())) { open(i) catch (e) { if (e == OutOfBudget) { fail e; } try refuse(i, true); } }
+                continue;
+            }
+            if (on == f.paused) { try films[i].paused = !on; try set(f.id, on ? "pause=0" : "pause=1"); }
+            else if (f.paused && still_now && time - f.seen_at > 120000) { try leave(i); }
+        }
+        if (still_now) { for (int k = 0; k < nwanted; k++) { if (try find(try wanted[k]) < 0) { if (!(try take(try wanted[k]))) { break; } } } }
+        try pump();
+    }
+
+    // Finds a place for one and has its stream loaded.
+    bool take(Picture@ still) {
+        int free_one = -1; int oldest = -1;
+        for (int i = 0; i < MOST; i++) {
+            Film f = try films[i];
+            if (f.phase == FILM_CLOSING) { return false; }
+            if (f.phase == FILM_NONE) { free_one = i; }
+            else if (!(try is_wanted(f.still)) && (oldest < 0 || f.seen_at - try films[oldest].seen_at < 0)) { oldest = i; }
+        }
+        if (free_one < 0) { if (oldest >= 0) { try leave(oldest); } return false; }
+        Film made; made.phase = FILM_LOADING; made.still = still; made.cost = try cost_of(still); made.seen_at = time_ms();
+        try films[free_one] = made;
+        try App::redraw();                                          // the next frame asks for the stream
+        return true;
+    }
+
+    // Its still is put back first, so that its place is never empty.
+    void leave(int i) { if (try films[i].shown > 0) { try films[i].phase = FILM_CLOSING; try App::redraw(); } else { try close(i); } }
+
+    void close(int i) {
+        if (try films[i].id != 0) {
+            n = try Bytes::put(code, 0, "\e_Ga=d,d=I,q=2,i="); n = try Bytes::put_number(code, n, try films[i].id); n = try Bytes::put(code, n, "\e\\");
+            try write();
+        }
+        Film none;
+        try films[i] = none;
+    }
+
+    void refuse(int i, bool for_good) {
+        Picture@ stream = try films[i].still.moves;
+        if (alive(stream)) { if (for_good) { try stream.state = PICTURE_FAILED; try stream.tries = -1; } else { try stream.not_before = time_ms() + 30000; } }
+        try leave(i);
+    }
+
+    void write() { if (term_ok()) { try term_write(code, n); } n = 0; }
+
+    void command(int id, const byte[] what, const byte[] words, int nwords) {
+        n = try Bytes::put(code, 0, "\e_Ga=v,i="); n = try Bytes::put_number(code, n, id); n = try Bytes::put(code, n, what);
+        if (nwords > 0) { try code[n] = ';'; n = try Base64::encode(words, 0, nwords, code, n + 1); }
+        n = try Bytes::put(code, n, "\e\\");
+        try write();
+    }
+    void set(int id, const byte[] what) { try command(id, ",k=s,q=1", what, try Bytes::length(what)); }
+
+    void open(int i) {
+        Picture@ still = try films[i].still; Picture@ stream = try still.moves;
+        try films[i].npackets = try MpegTs::read(try PictureFiles::read(stream), bytes[i], packets[i]);
+        int many = try films[i].npackets;
+        if (many < 2 || !(try packets[i][0].whole)) { fail BadMessage; }
+        try films[i].lasts = try MpegTs::lasts(packets[i], many);
+        long cost = 0;
+        for (int k = 0; k < many; k++) { cost += (long)(((try packets[i][k].n) + 12) / 3 * 4 + 32); }
+        cost = try cost * 1000000L / films[i].lasts;
+        try films[i].cost = cost > 1000000L ? 1000000 : (int)cost; try stream.h = try films[i].cost;
+        opened++;
+        int id = VIDEO + opened;
+        try films[i].id = id; try films[i].phase = FILM_OPEN; try films[i].pos = -1; try films[i].asked_at = time_ms();
+        int t = try Bytes::put(text, 0, "video=h264 width="); t = try Bytes::put_number(text, t, try still.w);
+        t = try Bytes::put(text, t, " height="); t = try Bytes::put_number(text, t, try still.h); t = try Bytes::put(text, t, " prebuffer=100 volume=0");
+        try command(id, ",k=o,q=1", text, t);
+    }
+
+    int window(int time) {
+        int from = 0;
+        while (from < nacks - 1 && time - try ack_times[from] > 3000) { from++; }
+        if (from > 0) { for (int k = from; k < nacks; k++) { try acks[k - from] = try acks[k]; try ack_times[k - from] = try ack_times[k]; } nacks -= from; }
+        if (nacks < 2) { return WINDOW; }
+        int ms = try ack_times[nacks - 1] - ack_times[0];
+        return ms <= 500 ? WINDOW : WINDOW + try (int)((long)(try acks[nacks - 1] - acks[0]) * 300 / ms);
+    }
+
+    void pump() {
+        int time = time_ms();
+        tokens += (float)(time - tokens_at) * (float)BUDGET / 1000.0; tokens_at = time;
+        if (tokens > (float)BUDGET) { tokens = (float)BUDGET; }
+        if (time - App::touched < 300 || term_queued() > 16384 || try PictureSender::busy()) { return; }
+        int most = try window(time); int flying = 0; bool done[MOST];
+        for (int i = 0; i < MOST; i++) { flying += try films[i].sent - try films[i].dealt; }
+        for (int turn = 0; turn < MOST; turn++) {                   // the one furthest behind first
+            int i = -1; float least = 0.0;
+            for (int k = 0; k < MOST; k++) {
+                if (try done[k] || try films[k].phase != FILM_OPEN) { continue; }
+                float far = (float)(try films[k].rounds) + (float)(try films[k].next) / (float)(try films[k].npackets) catch 0.0;
+                if (i < 0 || far < least) { i = k; least = far; }
+            }
+            if (i < 0) { return; }
+            try done[i] = true;
+            while (!(try films[i].paused)) {
+                FilmPacket p = try packets[i][films[i].next];
+                long when = p.time + (long)(try films[i].rounds) * try films[i].lasts;
+                long playing = try films[i].pos < 0 ? 0L : try films[i].pos;
+                if (when - playing > AHEAD || flying >= most) { break; }
+                int size = (p.n + 12) / 3 * 4 + 40;
+                if ((float)size > tokens && tokens < (float)BUDGET) { break; }
+                tokens -= (float)size;
+                try send(i, p, when);
+                try films[i].sent += size; flying += size;
+                try films[i].next += 1;
+                if (try films[i].next >= try films[i].npackets) { try films[i].next = 0; try films[i].rounds += 1; rounds++; }
+                if (try films[i].sent - try films[i].asked_sent >= 32768) { try ask(i, time); }
+            }
+            while (try films[i].nasks > 0 && time - try films[i].ask_times[0] > 5000) { try forget(i, 1); }
+            int wait = try films[i].shown > 0 ? 250 : try films[i].nasks == 0 ? 0 : 80;
+            if ((!(try films[i].paused) || try films[i].shown == 0) && time - try films[i].asked_at >= wait) { try ask(i, time); }
+        }
+    }
+
+    // One packet: what it is of, whether it needs no other, its time, and then its bytes. In text, at most 16384 letters to a code.
+    byte packet[ROOM / 16 + 16];
+    void send(int i, FilmPacket p, long when) {
+        packet[0] = 0; packet[1] = (byte)(p.whole ? 1 : 0);
+        for (int k = 0; k < 8; k++) { try packet[2 + k] = (byte)(int)(when >> (56 - 8 * k)); }
+        try Bytes::move(packet, 10, bytes[i], p.at, p.n);
+        int size = p.n + 10; int at = 0;
+        n = try Bytes::put(code, 0, "\e_Ga=v,i="); n = try Bytes::put_number(code, n, try films[i].id); n = try Bytes::put(code, n, ",k=d,q=2");
+        while (at < size) {
+            int m = size - at < 12288 ? size - at : 12288;
+            if (at > 0) { n = try Bytes::put(code, n, at + m < size ? "\e_Gm=1;" : "\e_Gm=0;"); }
+            else { n = try Bytes::put(code, n, m < size ? ",m=1;" : ";"); }
+            n = try Base64::encode(packet, at, m, code, n);
+            n = try Bytes::put(code, n, "\e\\");
+            at += m;
+        }
+        try write();
+    }
+
+    void ask(int i, int time) {
+        int k = try films[i].nasks;
+        if (k >= 4) { return; }
+        seq++;
+        int t = try Bytes::put(text, 0, "seq="); t = try Bytes::put_number(text, t, seq);
+        try command(try films[i].id, ",k=q", text, t);
+        try films[i].asks[k] = seq; try films[i].ask_bytes[k] = films[i].sent; try films[i].ask_times[k] = time;
+        try films[i].nasks = k + 1; try films[i].asked_at = time; try films[i].asked_sent = films[i].sent;
+    }
+
+    void forget(int i, int many) {
+        int left = try films[i].nasks - many;
+        for (int k = 0; k < left; k++) { try films[i].asks[k] = films[i].asks[k + many]; try films[i].ask_bytes[k] = films[i].ask_bytes[k + many]; try films[i].ask_times[k] = films[i].ask_times[k + many]; }
+        try films[i].nasks = left;
+    }
+
+    // The number after a word such as "pos=" in what the terminal said, or -1.
+    pub long field(const byte[] name) {
+        for (int i = 0; i + len(name) < Keys::nsaid; i++) {
+            if (!(try Bytes::same(Keys::said, i, name, 0, len(name))) || (i > 0 && try Keys::said[i - 1] > ' ' && try Keys::said[i - 1] != ';')) { continue; }
+            long v = 0; int k = i + len(name);
+            if (try Keys::said[k] < '0' || try Keys::said[k] > '9') { return -1; }
+            while (k < Keys::nsaid && try Keys::said[k] >= '0' && try Keys::said[k] <= '9') { v = v * 10 + try Keys::said[k] - '0'; k++; }
+            return v;
+        }
+        return -1;
+    }
+
+    pub void answer(int id) {
+        if (id == PROBE) { try probed(); return; }
+        for (int i = 0; i < MOST; i++) {
+            if (try films[i].id != id || id == 0) { continue; }
+            if (!(try Bytes::has(Keys::said, Keys::nsaid, ";OK")) || try Bytes::has(Keys::said, Keys::nsaid, " error=")) { try refuse(i, !(try Bytes::has(Keys::said, Keys::nsaid, "ENOSPC"))); return; }
+            int which = (int)(try field("seq="));
+            for (int k = 0; k < try films[i].nasks; k++) {
+                if (try films[i].asks[k] != which) { continue; }
+                int through = try films[i].ask_bytes[k];
+                if (through > try films[i].dealt) {
+                    ack_total += through - try films[i].dealt;
+                    try films[i].dealt = through;
+                    if (nacks == len(acks)) { for (int j = 1; j < nacks; j++) { try acks[j - 1] = try acks[j]; try ack_times[j - 1] = try ack_times[j]; } nacks--; }
+                    try acks[nacks] = ack_total; try ack_times[nacks] = time_ms(); nacks++;
+                }
+                try forget(i, k + 1);
+                break;
+            }
+            long at = try field("pos=");
+            if (at >= 0) { try films[i].pos = at; }
+            int frames = (int)(try field("shown="));
+            if (frames >= 0) { if (try films[i].shown == 0 && frames > 0) { try App::redraw(); } try films[i].shown = frames; }
+            return;
+        }
+    }
+
+    // The answer to begin(): whether the terminal shows H.264.
+    void probed() { if (try Bytes::has(Keys::said, Keys::nsaid, ";OK") && try Bytes::has(Keys::said, Keys::nsaid, "h264")) { able = true; try App::redraw(); } }
+
+    pub int due() { for (int i = 0; i < MOST; i++) { if (try films[i].phase == FILM_OPEN && !(try films[i].paused)) { return 40; } } return -1; }
+}
+
+// The frames in an MPEG transport stream with one video in it, as ffmpeg writes it.
+module MpegTs {
+    // Takes the first n bytes of PictureFiles::whole apart, and returns how many packets there are.
+    pub int read(int n, byte[] into, FilmPacket[] list) {
+        int many = 0; int at = 0; int video = -1;
+        long first = 0;
+        for (int from = 0; from + 188 <= n; from += 188) {
+            if (try PictureFiles::whole[from] != 0x47) { continue; }
+            int pid = try Bytes::get16(PictureFiles::whole, from + 1) & 0x1fff; bool starts = (try PictureFiles::whole[from + 1] & 0x40) != 0;
+            int kind = try PictureFiles::whole[from + 3] >> 4 & 3;
+            int body = from + 4; int end = from + 188;
+            if (kind == 2 || kind == 0) { continue; }
+            if (kind == 3) { body += 1 + try PictureFiles::whole[body]; }
+            if (body >= end) { continue; }
+            if (starts && end - body >= 14 && try Bytes::get24(PictureFiles::whole, body) == 1 && (try PictureFiles::whole[body + 3] & 0xf0) == 0xe0) {
+                if (video < 0) { video = pid; }
+                if (pid != video) { continue; }
+                if (many >= len(list)) { return many; }
+                FilmPacket p;
+                p.at = at;
+                if ((try PictureFiles::whole[body + 7] & 0x80) != 0) {
+                    p.time = (long)(try PictureFiles::whole[body + 9] >> 1 & 7) << 30 | (long)(try Bytes::get16(PictureFiles::whole, body + 10) >> 1) << 15 | (long)(try Bytes::get16(PictureFiles::whole, body + 12) >> 1);
+                } else if (many > 0) { p.time = try list[many - 1].time; }
+                if (many == 0 || p.time < first) { first = p.time; }
+                try list[many] = p; many++;
+                body += 9 + try PictureFiles::whole[body + 8];
+            } else if (pid != video || many == 0) { continue; }
+            if (at + end - body > len(into)) { fail TooBig; }
+            if (body < end) { try Bytes::move(into, at, PictureFiles::whole, body, end - body); at += end - body; try list[many - 1].n += end - body; }
+        }
+        for (int i = 0; i < many; i++) {
+            FilmPacket p = try list[i];
+            p.time = (p.time - first) * 1000000L / 90000L;
+            for (int k = p.at; k + 3 < p.at + p.n; k++) { if (try into[k] == 0 && try into[k + 1] == 0 && try into[k + 2] == 1 && (try into[k + 3] & 0x1f) == 5) { p.whole = true; break; } }
+            try list[i] = p;
+        }
+        return many;
+    }
+
+    // How long it takes: to the last frame, and as long again as most frames stay.
+    int steps[2048];
+    pub long lasts(const FilmPacket[] list, int many) {
+        long last = 0; int n = 0;
+        for (int i = 0; i < many; i++) {
+            long here = try list[i].time; long after = -1;
+            if (here > last) { last = here; }
+            for (int k = 0; k < many; k++) { long t = try list[k].time; if (t > here && (after < 0 || t < after)) { after = t; } }
+            if (after < 0) { continue; }
+            int step = (int)(after - here); int at = n;
+            while (at > 0 && try steps[at - 1] > step) { try steps[at] = try steps[at - 1]; at--; }
+            try steps[at] = step; n++;
+        }
+        return last + (n > 0 ? try steps[n / 2] : 100000);
+    }
+}

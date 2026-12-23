@@ -21,11 +21,12 @@ module PictureFiles {
         return i;
     }
 
-    void name(long key) {
-        fill(path, 0);
-        int at = try Bytes::put(path, 0, "pictures/");
-        for (int s = 60; s >= 0; s -= 4) { int d = (int)(key >> s) & 15; try path[at] = (byte)(d < 10 ? '0' + d : 'a' + d - 10); at++; }
+    pub int put_name(byte[] dst, int at, long key) {
+        at = try Bytes::put(dst, at, "pictures/");
+        for (int s = 60; s >= 0; s -= 4) { int d = (int)(key >> s) & 15; try dst[at] = (byte)(d < 10 ? '0' + d : 'a' + d - 10); at++; }
+        return at;
     }
+    void name(long key) { fill(path, 0); try put_name(path, 0, key); }
 
     void put_long(int at, long v) { try put_int(table, at, (int)v); try put_int(table, at + 4, (int)(v >> 32)); }
     long get_long(int at) { return ((long)(try get_int(table, at)) & 0xffffffffL) | (long)(try get_int(table, at + 4)) << 32; }
@@ -264,12 +265,27 @@ module PictureLoads {
         else { try gave_up(p, status == 404 || status == 410 || status == 403 || status == 415); }
     }
 
-    // A picture has come, as the first n bytes of PictureFiles::whole.
+    // Something has come for the picture, as the first n bytes of PictureFiles::whole.
     void kept(Picture@ p, int n) {
+        if (!(try p.film) && try png(p, n)) {
+            int most = try p.most_w > 0 ? try p.most_w + 2 : 4096;
+            if (try p.w <= most && try p.h <= 8192) { try made(p, n); return; }
+        }
+        if (!(try PictureChanges::ask(p, n))) { try gave_up(p, true); }
+    }
+
+    // Reads the size of a PNG.
+    bool png(Picture@ p, int n) {
         byte head[] = { 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
-        if (n < 45 || !(try Bytes::same(PictureFiles::whole, 0, head, 0, 8))) { try gave_up(p, true); return; }
+        if (n < 45 || !(try Bytes::same(PictureFiles::whole, 0, head, 0, 8))) { return false; }
         try p.w = (try Bytes::get16(PictureFiles::whole, 16)) << 16 | try Bytes::get16(PictureFiles::whole, 18);
         try p.h = (try Bytes::get16(PictureFiles::whole, 20)) << 16 | try Bytes::get16(PictureFiles::whole, 22);
+        return true;
+    }
+
+    // It is there as it is to be kept.
+    pub void made(Picture@ p, int n) {
+        if (!(try p.film) && !(try png(p, n))) { try gave_up(p, true); return; }
         try PictureFiles::write(p, n);
         try p.state = PICTURE_READY; try p.tries = 0;
         done++;
@@ -277,7 +293,7 @@ module PictureLoads {
     }
 
     // It could not be had. What a server made smaller for us may still be there as it is.
-    void gave_up(Picture@ p, bool for_good) {
+    pub void gave_up(Picture@ p, bool for_good) {
         if (try p.resized != 0) { try Store::drop(try p.resized); try p.resized = 0; try p.tries = 1; return; }
         failed++;
         if (for_good) { try p.tries = -1; try p.state = PICTURE_FAILED; try App::redraw(); return; }
