@@ -2926,3 +2926,22 @@ describe("WhatsApp newer-messages footer", () => {
     }
   });
 });
+
+test("turning WhatsApp off closes it and clears its chats; turning it on again brings them back from disk", async () => {
+  const { state, backend, controller, jid, authDirectory } = raceFixture();
+  expect(state.timeline.channelId).toBe(whatsappChannelId(jid));
+  state.notifications.byChannelId[whatsappChannelId(jid)] = 3;
+  state.notifications.channelGuildIds[whatsappChannelId(jid)] = WHATSAPP_GUILD_ID;
+  await controller.turnOff();
+  expect(backend.shutdownCalled).toBe(true);
+  expect(state.timeline.channelId).toBeNull();
+  expect(state.channelList.guildId).toBeNull();
+  expect(state.sidebar.cachedChannelsByGuildId[WHATSAPP_GUILD_ID]).toEqual([]);
+  expect(state.notifications.byChannelId[whatsappChannelId(jid)] ?? 0).toBe(0);
+  expect(state.whatsapp.account).toBeNull();
+
+  const reopened = new WhatsAppController(state, () => {}, { authDirectory, backendFactory: () => new FakeBackend() });
+  try {
+    expect(await reopened.restoreCachedChannel(whatsappChannelId(jid))).toBe(true);
+  } finally { await reopened.shutdown(); }
+});

@@ -17,7 +17,7 @@ import { tryServerCommand } from "./servercommands";
 import type { AppState } from "./state";
 import { isCurrentAuthRequest, nextAuthRequestId, setLoadingNotice, setNotice } from "./state";
 import { normalizeToken } from "./token";
-import { INSTAGRAM_GUILD_ID, isWhatsAppChannelId, isInstagramChannelId } from "./chatproviders";
+import { INSTAGRAM_GUILD_ID, isWhatsAppChannelId, isInstagramChannelId, type ChatProvider } from "./chatproviders";
 import { pushTimelineSystemMessage } from "./timeline";
 import { reactToSelectedMessage, type ReactionEffects } from "./reactions";
 import type { InstagramLogin } from "./instagram/auth";
@@ -27,6 +27,7 @@ export interface AppEffects extends SessionEffects, ReactionEffects {
   applyThemeCursor: () => void;
   bootstrapSession: (token: string) => void;
   loginWhatsApp: () => void;
+  switchProvider?: (provider: ChatProvider, on: boolean) => void;
   loginInstagram?: (login: InstagramLogin) => void;
   logoutInstagram?: () => void;
   sendInstagramMessage?: (content: string) => boolean;
@@ -182,6 +183,9 @@ function handleCommandSubmit(state: AppState, text: string, effects: AppEffects)
       return true;
     case "login_whatsapp":
       effects.loginWhatsApp();
+      return true;
+    case "switch_provider":
+      effects.switchProvider?.(result.provider, result.on);
       return true;
     case "login_instagram":
       effects.loginInstagram?.(result.login);

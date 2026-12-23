@@ -70,7 +70,7 @@ import {
   type DiscordPresenceStatus,
   compareSnowflakesDesc,
 } from "./discord";
-import { isFixedTopLevelGuildId, isExternalChannel, isExternalChannelId, isInstagramChannelId, instagramGuild, INSTAGRAM_GUILD_ID, whatsappGuild, whatsappSidebarLayoutScope, WHATSAPP_GUILD_ID } from "./chatproviders";
+import { isFixedTopLevelGuildId, isExternalChannel, isExternalChannelId, isInstagramChannelId, instagramGuild, INSTAGRAM_GUILD_ID, whatsappGuild, whatsappSidebarLayoutScope, WHATSAPP_GUILD_ID, hiddenRootIdsWith, type ChatProvider } from "./chatproviders";
 import { instagramChannels, instagramTimelineMessages } from "./instagram/integration";
 import { whatsAppChannels, whatsAppTimelineMessages } from "./whatsapp/integration";
 import {
@@ -105,7 +105,7 @@ import {
   saveCachedNotifications,
   watchCachedGuildOrder,
 } from "./datacache";
-import { AppGatewayClient } from "./appgateway";
+import { AppGatewayClient, type ReadyDirectMessage } from "./appgateway";
 import { CallWidgetController, discordAvatarUrl, type CallWidgetParticipant } from "./callwidget";
 import {
   cachedChannelMessages,
@@ -181,6 +181,8 @@ import {
   sidebarFolderLayout,
   toggleSelectedPrivateConversationPinned,
   type SidebarVoiceMember,
+  sidebarVisibility,
+  withNewestMessage,
 } from "./sidebar";
 import {
   appendTimelineMessages,
@@ -541,10 +543,18 @@ function withDirectMessagesGuild(guilds: DiscordGuild[]): DiscordGuild[] {
 }
 
 function ensureDirectMessagesGuild(state: AppState): void {
-  if (state.sidebar.guilds.some((guild) => guild.id === DIRECT_MESSAGES_GUILD_ID)
-    && state.sidebar.guilds.some((guild) => guild.id === WHATSAPP_GUILD_ID)
-    && state.sidebar.guilds.some((guild) => guild.id === INSTAGRAM_GUILD_ID)) return;
-  state.sidebar.guilds = withDirectMessagesGuild(state.sidebar.guilds);
+  const shown = (guild: DiscordGuild): boolean => !state.sidebar.hiddenRootIds.has(guild.id);
+  const roots = withDirectMessagesGuild([]).filter(shown);
+  if (roots.every((root) => state.sidebar.guilds.some((guild) => guild.id === root.id))) return;
+  state.sidebar.guilds = withDirectMessagesGuild(state.sidebar.guilds).filter(shown);
+}
+
+/** Show or hide a service's sidebar root; connecting and disconnecting is the caller's part. */
+export function setProviderOn(state: AppState, provider: ChatProvider, on: boolean): void {
+  preservingSidebarSelection(state.sidebar, state.channelList.channels, () => {
+    state.sidebar.hiddenRootIds = hiddenRootIdsWith(state.sidebar.hiddenRootIds, provider, on);
+    setSidebarGuilds(state.sidebar, withDirectMessagesGuild(state.sidebar.guilds));
+  }, sidebarVisibility(state));
 }
 
 function activeTimelineWasPinned(state: AppState): boolean {
@@ -1169,10 +1179,7 @@ export function adjustVoiceMemberVolume(state: AppState, effects: SessionEffects
 }
 
 export function adjustSelectedVoiceMemberVolume(state: AppState, effects: SessionEffects, deltaPercent: number): boolean {
-  const entry = getSelectedSidebarEntry(state.sidebar, state.channelList.channels, {
-    showHiddenChannels: state.showHiddenChannels,
-    currentUserId: state.auth.user?.id ?? null,
-  });
+  const entry = getSelectedSidebarEntry(state.sidebar, state.channelList.channels, sidebarVisibility(state));
   if (entry.kind !== "voice-member" || !entry.userId || entry.userId === state.auth.user?.id) return false;
   adjustVoiceMemberVolume(state, effects, entry.userId, deltaPercent);
   return true;
@@ -1918,6 +1925,9 @@ function upsertGuildChannelArray(channels: readonly DiscordChannel[], channel: D
         ? { thread: { ...existing.thread, ...channel.thread, joined: channel.thread.joined ?? existing.thread.joined } }
         : {}),
     };
+    // A DM update need not name its last message; losing it would drop the DM
+    // to the day it was opened.
+    if (channel.guildId === DIRECT_MESSAGES_GUILD_ID) next[index] = withNewestMessage(next[index]!, existing);
   } else {
     next.push(channel);
   }
@@ -2981,7 +2991,7 @@ export function removeSessionGuild(state: AppState, guildId: string): boolean {
   // jumped the selection into an expanded server's channels.
   preservingSidebarSelection(state.sidebar, state.channelList.channels, () => {
     setSidebarGuilds(state.sidebar, withCurrentDirectMessagesGuild(state, nextGuilds));
-  }, { showHiddenChannels: state.showHiddenChannels, currentUserId: state.auth.user?.id ?? null });
+  }, sidebarVisibility(state));
   persistSidebarGuilds(state);
   clearGuildNotifications(state.notifications, guildId);
   persistNotifications(state);
@@ -3294,6 +3304,51 @@ function ensureWatchStreamService(state: AppState, effects: SessionEffects): Wat
  * Record was disconnected never arrived as events: refetch the open channel
  * and treat every other cached channel as stale until it is opened again.
  */
+/**
+ * READY names every private channel's last message. A new session (after sleep,
+ * or an invalidated one) never replays what was missed, so without this those
+ * DMs kept their old place until the next restart.
+ */
+export function applyReadyDirectMessages(
+  state: AppState,
+  effects: SessionEffects,
+  ready: readonly ReadyDirectMessage[],
+  sessionReset: boolean,
+): void {
+  const known = sidebarChannelsForGuild(state.sidebar, state.channelList.channels, DIRECT_MESSAGES_GUILD_ID);
+  // The first list is still loading; it comes with its own last messages.
+  if (known.length === 0) return;
+  const readyById = new Map(ready.map((channel) => [channel.id, channel]));
+  setDirectMessages(state, known.map((channel) => withNewestMessage(channel, readyById.get(channel.id))));
+  effects.scheduleRender();
+  // DMs opened or closed elsewhere while disconnected.
+  const sameChannels = known.length === readyById.size && known.every((channel) => readyById.has(channel.id));
+  if (sessionReset && !sameChannels) void refreshDirectMessages(state, effects);
+}
+
+function setDirectMessages(state: AppState, channels: DiscordChannel[]): void {
+  setSidebarCachedChannels(state.sidebar, DIRECT_MESSAGES_GUILD_ID, sortDirectMessageChannels(channels));
+  const next = state.sidebar.cachedChannelsByGuildId[DIRECT_MESSAGES_GUILD_ID] ?? [];
+  if (state.channelList.guildId === DIRECT_MESSAGES_GUILD_ID) setChannelList(state.channelList, DIRECT_MESSAGES_GUILD_ID, next);
+  const accountId = currentAccountId(state);
+  if (accountId) saveCachedDirectMessages(accountId, next);
+}
+
+async function refreshDirectMessages(state: AppState, effects: SessionEffects): Promise<void> {
+  const token = state.auth.savedToken;
+  const accountId = currentAccountId(state);
+  if (!token || !accountId) return;
+  try {
+    const channels = withChannelMuteSettings(state, await fetchDirectMessages(token));
+    if (currentAccountId(state) !== accountId) return;
+    // The open list would otherwise add its closed DMs back.
+    setDirectMessages(state, channels);
+    effects.scheduleRender();
+  } catch (error) {
+    debugLog("direct_messages.refresh_failed", { error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
 function handleGatewaySessionReset(state: AppState, effects: SessionEffects): void {
   for (const entry of Object.values(state.messageCacheByChannelId)) {
     if (entry.latestFetchedAt !== null) entry.latestFetchedAt = 0;
@@ -3360,6 +3415,7 @@ function startAppGateway(state: AppState, token: string, effects: SessionEffects
     onGuildMemberListUpdate: (data) => memberListGateway?.handleDispatch(data),
     // READY and GUILD_CREATE carry every server's roles for user accounts, and
     // GUILD_ROLE_* keeps them current: no REST role fetch per server at start.
+    onReadyDirectMessages: (channels, sessionReset) => applyReadyDirectMessages(state, effects, channels, sessionReset),
     onReadyGuilds: (guilds) => {
       const rolesChanged = applyGatewayGuildRoles(state, guilds);
       if (mergeGatewayGuilds(state, guilds.map(withoutGatewayRoles)) || rolesChanged) effects.scheduleRender();
@@ -4272,10 +4328,7 @@ export function createCurrentChannelThread(
   void createThread.then(async (thread) => {
     handleGatewayChannelCreateOrUpdate(state, effects, thread);
     if (state.timeline.channelId !== parentId) return;
-    revealSidebarChannel(state.sidebar, state.channelList.channels, thread.guildId, thread.id, {
-      showHiddenChannels: state.showHiddenChannels,
-      currentUserId: state.auth.user?.id ?? null,
-    });
+    revealSidebarChannel(state.sidebar, state.channelList.channels, thread.guildId, thread.id, sidebarVisibility(state));
     await loadChannelMessages(state, token, thread.id, effects);
     if (!replyTarget && state.timeline.channelId === thread.id && state.timeline.messages.length === 0) {
       pushTimelineSystemMessage(state.timeline, `Created thread “${thread.name}”. Send the first message below.`);
@@ -4325,10 +4378,7 @@ export async function focusThreadChannel(
   if (!state.channelList.channels.some((channel) => channel.id === thread.id)) {
     upsertChannel(state.channelList, thread);
   }
-  revealSidebarChannel(state.sidebar, state.channelList.channels, thread.guildId, thread.id, {
-    showHiddenChannels: state.showHiddenChannels,
-    currentUserId: state.auth.user?.id ?? null,
-  });
+  revealSidebarChannel(state.sidebar, state.channelList.channels, thread.guildId, thread.id, sidebarVisibility(state));
   await loadChannelMessages(state, token, thread.id, effects);
   return state.timeline.channelId === thread.id;
 }
@@ -5306,10 +5356,7 @@ export function sendCurrentChannelVoiceMessage(
 }
 
 function selectedGuildVoiceChannel(state: AppState): DiscordChannel | null {
-  const entry = getSelectedSidebarEntry(state.sidebar, state.channelList.channels, {
-    showHiddenChannels: state.showHiddenChannels,
-    currentUserId: state.auth.user?.id ?? null,
-  });
+  const entry = getSelectedSidebarEntry(state.sidebar, state.channelList.channels, sidebarVisibility(state));
   if (entry.kind !== "channel") return null;
   const channel = state.channelList.channels.find((candidate) => candidate.id === entry.id)
     ?? state.sidebar.cachedChannelsByGuildId[entry.guildId]?.find((candidate) => candidate.id === entry.id)
@@ -5750,11 +5797,8 @@ export function setLocalNoiseSuppression(state: AppState, effects: SessionEffect
 }
 
 export function toggleSelectedGuildMute(state: AppState, effects: SessionEffects): void {
-  const entry = getSelectedSidebarEntry(state.sidebar, state.channelList.channels, {
-    showHiddenChannels: state.showHiddenChannels,
-    currentUserId: state.auth.user?.id ?? null,
-  });
-  if (entry.guildId === INSTAGRAM_GUILD_ID || entry.guildId === WHATSAPP_GUILD_ID) return;
+  const entry = getSelectedSidebarEntry(state.sidebar, state.channelList.channels, sidebarVisibility(state));
+  if (entry.kind === "more" || entry.guildId === INSTAGRAM_GUILD_ID || entry.guildId === WHATSAPP_GUILD_ID) return;
   if (toggleSelectedVoiceMemberMute(state, effects, entry)) return;
 
   const token = state.auth.savedToken;
@@ -5897,15 +5941,9 @@ export function toggleSelectedGuildMute(state: AppState, effects: SessionEffects
 }
 
 export function moveSelectedGuildOrder(state: AppState, effects: SessionEffects, direction: "up" | "down" | "top"): void {
-  const selected = getSelectedSidebarEntry(state.sidebar, state.channelList.channels, {
-    showHiddenChannels: state.showHiddenChannels,
-    currentUserId: state.auth.user?.id ?? null,
-  });
+  const selected = getSelectedSidebarEntry(state.sidebar, state.channelList.channels, sidebarVisibility(state));
   if (selected.kind === "channel" && isFixedTopLevelGuildId(selected.guildId)) {
-    if (selectedPrivateConversationPinned(state.sidebar, state.channelList.channels, {
-      showHiddenChannels: state.showHiddenChannels,
-      currentUserId: state.auth.user?.id ?? null,
-    }) === false) {
+    if (selectedPrivateConversationPinned(state.sidebar, state.channelList.channels, sidebarVisibility(state)) === false) {
       setNotice(state, "Unpinned chats follow recent activity; pin one with p to arrange it.", "muted", { statusLine: true, chat: false });
       effects.scheduleRender();
       return;
@@ -5914,7 +5952,7 @@ export function moveSelectedGuildOrder(state: AppState, effects: SessionEffects,
       state.sidebar,
       state.channelList.channels,
       direction,
-      { showHiddenChannels: state.showHiddenChannels, currentUserId: state.auth.user?.id ?? null },
+      sidebarVisibility(state),
     );
     if (movedGuildId) persistPrivateConversationLayout(state, movedGuildId);
     effects.scheduleRender();
@@ -5927,10 +5965,7 @@ export function moveSelectedGuildOrder(state: AppState, effects: SessionEffects,
     return;
   }
 
-  const moved = moveSelectedSidebarItem(state.sidebar, state.channelList.channels, direction, {
-    showHiddenChannels: state.showHiddenChannels,
-    currentUserId: state.auth.user?.id ?? null,
-  });
+  const moved = moveSelectedSidebarItem(state.sidebar, state.channelList.channels, direction, sidebarVisibility(state));
   if (!moved) {
     setNotice(state, "Select a server or folder row that can move.", "muted");
     effects.scheduleRender();
@@ -5946,7 +5981,7 @@ export function toggleSelectedPrivateConversationPin(state: AppState, effects: S
   const guildId = toggleSelectedPrivateConversationPinned(
     state.sidebar,
     state.channelList.channels,
-    { showHiddenChannels: state.showHiddenChannels, currentUserId: state.auth.user?.id ?? null },
+    sidebarVisibility(state),
   );
   if (guildId) persistPrivateConversationLayout(state, guildId);
   effects.scheduleRender();

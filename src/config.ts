@@ -38,6 +38,15 @@ export interface SidebarConfig {
   folders?: "tree" | "navigate";
   /** Whether the sidebar shows ▸/▾ arrows (default "hide"). */
   arrows?: "show" | "hide";
+  /** Unpinned chats listed under Direct Messages before "N more" (default 10), or "all". */
+  recentChats?: number | "all";
+}
+
+export interface ProvidersConfig {
+  /** false: Record never connects to WhatsApp and does not list it. */
+  whatsapp?: boolean;
+  /** false: Record never connects to Instagram and does not list it. */
+  instagram?: boolean;
 }
 
 export interface ImagesConfig {
@@ -64,6 +73,8 @@ export interface RecordConfig {
   channels?: ChannelsConfig;
   /** Sidebar folder view and arrows. */
   sidebar?: SidebarConfig;
+  /** Chat services besides Discord. */
+  providers?: ProvidersConfig;
   /** Chat image attachment display preferences. */
   images?: ImagesConfig;
   /** Local audio capture/playback preferences. */
@@ -188,6 +199,7 @@ export function saveConfig(config: RecordConfig): void {
     ...(existing.openers || config.openers ? { openers: { ...existing.openers, ...config.openers } } : {}),
     ...(existing.channels || config.channels ? { channels: { ...existing.channels, ...config.channels } } : {}),
     ...(existing.sidebar || config.sidebar ? { sidebar: { ...existing.sidebar, ...config.sidebar } } : {}),
+    ...(existing.providers || config.providers ? { providers: { ...existing.providers, ...config.providers } } : {}),
     ...(existing.images || config.images ? { images: { ...existing.images, ...config.images } } : {}),
     ...(existing.audio || config.audio ? { audio: { ...existing.audio, ...config.audio } } : {}),
   });

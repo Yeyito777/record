@@ -343,10 +343,10 @@ describe("sidebar state", () => {
     expect(moveSelectedPrivateConversation(sidebar, [], "up")).toBe(DIRECT_MESSAGES_GUILD_ID);
     expect(order()).toEqual(["100", "200", "300"]);
 
-    // Unpinning returns a chat to its place by recency.
+    // Unpinning counts as activity: the chat goes to the top of the unpinned ones.
     expect(toggleSelectedPrivateConversationPinned(sidebar, [])).toBe(DIRECT_MESSAGES_GUILD_ID);
     entries = buildSidebarEntries(sidebar, []);
-    expect(entries.filter((entry) => entry.kind === "channel").map((entry) => entry.id)).toEqual(["200", "300", "100"]);
+    expect(entries.filter((entry) => entry.kind === "channel").map((entry) => entry.id)).toEqual(["200", "100", "300"]);
     expect(entries[sidebar.selectedIndex]?.id).toBe("100");
   });
 
@@ -1319,7 +1319,7 @@ describe("sidebar state", () => {
 
 describe("Shift+J/K in the sidebar", () => {
   function dmSidebar(count: number) {
-    const sidebar = createSidebarState();
+    const sidebar = createSidebarState({ recentChats: null });
     setSidebarGuilds(sidebar, [{ id: DIRECT_MESSAGES_GUILD_ID, name: DIRECT_MESSAGES_GUILD_NAME, icon: null }]);
     sidebar.expandedGuildId = DIRECT_MESSAGES_GUILD_ID;
     setSidebarCachedChannels(sidebar, DIRECT_MESSAGES_GUILD_ID, Array.from({ length: count }, (_, index) => ({

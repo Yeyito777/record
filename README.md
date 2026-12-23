@@ -66,8 +66,9 @@ Controls:
 - `Shift+Enter` or `o` on a voice/stage channel: open its text chat without joining
 - `;` on a server, category, channel, or voice member: open its actions (including permission-gated voice moderation)
 - `m` on a server, category, channel, or voice member: toggle mute directly
-- Direct Messages, WhatsApp and Instagram list unpinned chats by recent activity, newest first, like Discord: a new message (received, sent here or from another device) or a newly opened DM moves its chat to the top live; edits, reactions and typing don't, and muted chats move too. The sidebar cursor stays on the same chat and the list doesn't scroll unless that chat would leave the screen
-- `p` on a Direct Message, WhatsApp or Instagram chat: pin/unpin it. Pinned chats sit above the rest in your own order (saved per account in `private-channel-layout.json`)
+- Direct Messages, WhatsApp and Instagram list unpinned chats by recent activity, newest first, like Discord: a new message (received, sent here or from another device) or a newly opened DM moves its chat to the top live; edits, reactions and typing don't, and muted chats move too. After a reconnect that lost its session (sleep, a dropped network) the order catches up with what was missed. The sidebar cursor stays on the same chat and the list doesn't scroll unless that chat would leave the screen
+- The ten most recent unpinned chats are listed; the rest wait behind an `N older` row, which `Enter` or a click opens and closes in place. The open chat, the one under the cursor and a chat with a call stay listed however old, unread older chats show their count on the row, and search (`/`) finds every chat. `/dms <count>|all` changes how many are listed (`"sidebar": {"recentChats": ...}` in `config.json`)
+- `p` on a Direct Message, WhatsApp or Instagram chat: pin/unpin it. Pinned chats sit above the rest in your own order (saved per account in `private-channel-layout.json`). An unpinned DM goes to the top of the recent ones and moves down as others get messages, instead of back to the date of its last message
 - `e` / `Shift+E` on a pinned chat: move it up/down among the pinned ones; `Ctrl+Shift+E` moves it to the top of them. On an unpinned chat they only show that unpinned chats follow recent activity
 - `h` / `l` on a voice member's Volume action: lower/raise that user's playback volume by 10%; the per-user setting persists across sessions
 - `-` / `+` / `=` on a selected voice member: lower/raise that user's playback volume by 10% directly
@@ -319,6 +320,13 @@ each level indents two columns, so an open server or folder shows its rows
 right below it and the selected row is marked by its highlight alone.
 `/arrows show` brings back the arrows on servers and categories and the
 cursor's `▸` (`"sidebar": {"arrows": ...}` in `config.json`).
+
+### Turning WhatsApp or Instagram off
+
+`/whatsapp off` and `/instagram off` disconnect the service, take its section
+out of the sidebar and keep Record from connecting to it at launch; `on`
+brings it back with its saved login (`"providers": {"whatsapp": false,
+"instagram": false}` in `config.json`). Discord is unaffected.
 
 ### Instagram Direct
 

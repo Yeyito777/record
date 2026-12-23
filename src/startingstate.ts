@@ -51,6 +51,8 @@ export function tuiStartingStatePath(): string {
 function copySidebarItem(item: SidebarSelectableItem | null): SidebarSelectableItem | null {
   if (!item) return null;
   if (item.type === "up") return { type: "up" };
+  // Older chats start hidden again; their root is the row to come back to.
+  if (item.type === "more") return { type: "guild", id: item.id };
   if (item.type === "channel") return { type: "channel", id: item.id, guildId: item.guildId };
   return { type: item.type, id: item.id };
 }
@@ -171,6 +173,26 @@ export function captureTuiStartingState(
     accountId: state.auth.user?.id ?? pendingAccountId,
     focusedChannel,
     sidebar,
+  };
+}
+
+/** The saved state without anything inside a root that has since been turned off. */
+export function withoutTurnedOffRoots(startingState: TuiStartingState | null, hiddenRootIds: ReadonlySet<string>): TuiStartingState | null {
+  if (!startingState || hiddenRootIds.size === 0) return startingState;
+  const hidden = (guildId: string | null | undefined): boolean => Boolean(guildId && hiddenRootIds.has(guildId));
+  const { focusedChannel, sidebar } = startingState;
+  return {
+    ...startingState,
+    focusedChannel: hidden(focusedChannel?.guildId) ? null : focusedChannel,
+    sidebar: !sidebar.open ? sidebar : {
+      ...sidebar,
+      focusedGuildId: hidden(sidebar.focusedGuildId) ? null : sidebar.focusedGuildId,
+      expandedGuildId: hidden(sidebar.expandedGuildId) ? null : sidebar.expandedGuildId,
+      selectedItem: sidebar.selectedItem && "id" in sidebar.selectedItem
+        && hidden(sidebar.selectedItem.type === "channel" ? sidebar.selectedItem.guildId : sidebar.selectedItem.id)
+        ? null
+        : sidebar.selectedItem,
+    },
   };
 }
 

@@ -834,6 +834,13 @@ export class InstagramController {
     catch { this.notice("Could not remove saved Instagram auth.", true); }
   }
 
+  /** Close the connection and drop the chats from the screen; the login and the cache stay on disk. */
+  async turnOff(): Promise<void> {
+    await this.shutdown();
+    this.clearProvider();
+    this.loadedCacheFor = null;
+  }
+
   async shutdown(): Promise<void> {
     await this.flushCacheSave();
     this.generation++;

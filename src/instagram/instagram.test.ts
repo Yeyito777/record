@@ -101,6 +101,22 @@ describe("Instagram files leave no temp files behind", () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
+  test("turning Instagram off clears its chats and stops polling; turning it on reconnects with the saved login", async () => {
+    let removed = false;
+    const h = harness({}, { removeSession: async () => { removed = true; } });
+    try {
+      await h.controller.autoConnect();
+      expect(instagramChannels(h.state.instagram).length).toBeGreaterThan(0);
+      await h.controller.turnOff();
+      expect(h.controller.isConnected).toBe(false);
+      expect(instagramChannels(h.state.instagram)).toEqual([]);
+      expect(removed).toBe(false);
+      await h.controller.autoConnect();
+      expect(h.controller.isConnected).toBe(true);
+      expect(instagramChannels(h.state.instagram).length).toBeGreaterThan(0);
+    } finally { await h.controller.shutdown(); }
+  });
+
   test("shutdown waits for a session save Instagram's cookie rotation started", async () => {
     let rotate: ((value: typeof session) => void) | undefined;
     let saved = false;

@@ -8,6 +8,7 @@ import {
   sidebarHitTest,
   SIDEBAR_WIDTH,
   type SidebarVisibilityOptions,
+  sidebarVisibility,
 } from "./sidebar";
 import { clampHistoryCol, stripAnsi } from "./historycursor";
 import { embedMaskedLinkAt, historyTargetAt, inlineImageIdAtHistoryCell, isInlineImageBodyRow } from "./historyopenable";
@@ -34,10 +35,7 @@ type CursorWriter = (sequence: string) => void;
 const CHAT_SCROLL_LINES = 3;
 
 function sidebarVisibilityOptions(state: AppState): SidebarVisibilityOptions {
-  return {
-    showHiddenChannels: state.showHiddenChannels,
-    currentUserId: state.auth.user?.id ?? null,
-  };
+  return sidebarVisibility(state);
 }
 
 type ChatArea = "prompt" | "history" | null;

@@ -25,6 +25,7 @@
 #   RECORD_DEMO_WA_MEDIA_MAX_MS=N    ... to (800)
 #   RECORD_DEMO_MEDIA_PROXY_FAIL=1   Discord's media proxy fails (previews fall back to originals)
 #   RECORD_DEMO_NOW=ISO|MS           end of the synthetic history (default fixed)
+#   RECORD_DEMO_DMS=N                pad the DM list with old chats, up to N
 #   RECORD_DEMO_HOME=DIR             reuse a demo home (kept after exit)
 #   RECORD_DEMO_KEEP=1               keep the temporary demo home after exit
 
@@ -36,7 +37,7 @@ BUN_BIN="$(command -v bun || true)"
 [[ -n "$BUN_BIN" ]] || { echo "recorddemo: bun not found in PATH" >&2; exit 1; }
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit 0
 fi
 

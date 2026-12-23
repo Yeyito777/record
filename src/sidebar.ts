@@ -12,6 +12,7 @@ import type { KeyEvent } from "./input";
 import { loadingLabel } from "./loading";
 import type { InlineChatImageReady } from "./inlineimage";
 import type { ServerActionModalState } from "./serveractions";
+import type { AppState } from "./state";
 import {
   discordGroupIconSource,
   discordGuildIconSource,
@@ -36,7 +37,10 @@ import {
 
 export const SIDEBAR_WIDTH = 28;
 
-export type SidebarEntryKind = "guild" | "folder" | "up" | "category" | "channel" | "voice-member" | "delimiter" | "loading";
+/** Unpinned chats listed under Direct Messages; older ones wait behind one row. */
+export const DEFAULT_RECENT_CHATS = 10;
+
+export type SidebarEntryKind = "guild" | "folder" | "up" | "category" | "channel" | "voice-member" | "delimiter" | "loading" | "more";
 export type SidebarSearchDirection = "forward" | "backward";
 export type SidebarSearchBarMode = "search" | "command";
 export type SidebarFolderPromptPurpose = "create_folder" | "move_items" | "rename_folder";
@@ -62,6 +66,8 @@ export interface SidebarGuildPlacement {
 export interface SidebarChannelPlacement {
   pinned: boolean;
   sortOrder: number;
+  /** When the chat was unpinned (ms): it counts as activity, so it stays near the top. */
+  recentAt?: number;
 }
 
 /** Local ordering for conversation rows inside provider-owned sidebar roots. */
@@ -75,7 +81,11 @@ export interface SidebarFolderLayout {
 }
 
 export type SidebarItemRef = { type: "guild" | "folder"; id: string };
-export type SidebarSelectableItem = SidebarItemRef | { type: "channel"; id: string; guildId: string } | { type: "up" };
+export type SidebarSelectableItem = SidebarItemRef | { type: "channel"; id: string; guildId: string } | { type: "up" } | {
+  /** The row that shows or hides a root's older chats; the id is the root's. */
+  type: "more";
+  id: string;
+};
 
 export interface SidebarFolderPromptAutocompleteState {
   selection: number;
@@ -153,6 +163,17 @@ export interface SidebarVisibilityOptions {
   showHiddenChannels?: boolean;
   /** Authenticated Discord user used to retain threads they created. */
   currentUserId?: string | null;
+  /** The chat on screen: always listed, however old. */
+  openChannelId?: string | null;
+}
+
+/** The options every reader of the sidebar's rows shares, so they all see the same rows. */
+export function sidebarVisibility(state: Pick<AppState, "showHiddenChannels" | "auth" | "timeline" | "channelList">): SidebarVisibilityOptions {
+  return {
+    showHiddenChannels: state.showHiddenChannels,
+    currentUserId: state.auth.user?.id ?? null,
+    openChannelId: state.timeline.channelId ?? state.channelList.activeChannelId,
+  };
 }
 
 export interface SidebarState {
@@ -173,6 +194,12 @@ export interface SidebarState {
   /** Folders expanded in the tree view. */
   expandedFolderIds: Set<string>;
   arrows: SidebarArrowMode;
+  /** How many unpinned chats a root lists before its "more" row; null lists all. */
+  recentChats: number | null;
+  /** Roots whose older chats are shown. */
+  olderChatsShownFor: Set<string>;
+  /** Roots turned off in the settings: never listed. */
+  hiddenRootIds: ReadonlySet<string>;
   guildPlacements: Record<string, SidebarGuildPlacement>;
   channelPlacementsByGuildId: SidebarChannelLayout;
   selectedItem: SidebarSelectableItem | null;
@@ -195,6 +222,15 @@ export interface SidebarState {
 export interface SidebarPreferences {
   folderView?: SidebarFolderView;
   arrows?: SidebarArrowMode;
+  recentChats?: number | null;
+  hiddenRootIds?: Iterable<string>;
+}
+
+/** The recentChats setting: a count of at least one, or "all" (null). Undefined when it is neither. */
+export function parseRecentChats(value: unknown): number | null | undefined {
+  if (value === "all") return null;
+  const count = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof count === "number" && Number.isInteger(count) && count >= 1 ? count : undefined;
 }
 
 export function createSidebarState(preferences: SidebarPreferences = {}): SidebarState {
@@ -211,6 +247,9 @@ export function createSidebarState(preferences: SidebarPreferences = {}): Sideba
     folderView: preferences.folderView ?? "tree",
     expandedFolderIds: new Set(),
     arrows: preferences.arrows ?? "hide",
+    recentChats: preferences.recentChats === undefined ? DEFAULT_RECENT_CHATS : preferences.recentChats,
+    olderChatsShownFor: new Set(),
+    hiddenRootIds: new Set(preferences.hiddenRootIds ?? []),
     guildPlacements: {},
     channelPlacementsByGuildId: {},
     selectedItem: null,
@@ -316,10 +355,18 @@ export function sidebarFolderLayout(sidebar: SidebarState): SidebarFolderLayout 
   };
 }
 
+export function copyChannelPlacement(placement: SidebarChannelPlacement): SidebarChannelPlacement {
+  return {
+    pinned: Boolean(placement.pinned),
+    sortOrder: placement.sortOrder,
+    ...(Number.isFinite(placement.recentAt) ? { recentAt: placement.recentAt } : {}),
+  };
+}
+
 export function sidebarChannelLayoutForGuild(sidebar: SidebarState, guildId: string): Record<string, SidebarChannelPlacement> {
   return Object.fromEntries(Object.entries(sidebar.channelPlacementsByGuildId[guildId] ?? {}).map(([channelId, placement]) => [
     channelId,
-    { pinned: Boolean(placement.pinned), sortOrder: placement.sortOrder },
+    copyChannelPlacement(placement),
   ]));
 }
 
@@ -331,7 +378,7 @@ export function applySidebarChannelLayoutForGuild(
   const placements: Record<string, SidebarChannelPlacement> = {};
   for (const [channelId, placement] of Object.entries(layout ?? {})) {
     if (!channelId || !placement || !Number.isFinite(placement.sortOrder)) continue;
-    placements[channelId] = { pinned: Boolean(placement.pinned), sortOrder: placement.sortOrder };
+    placements[channelId] = copyChannelPlacement(placement);
   }
   sidebar.channelPlacementsByGuildId[guildId] = placements;
 }
@@ -403,6 +450,8 @@ function sidebarItemContainer(sidebar: SidebarState, item: SidebarSelectableItem
       return sidebar.folders.some((folder) => folder.id === item.id) ? itemParent(sidebar, item) : undefined;
     case "channel":
       return sidebarItemContainer(sidebar, { type: "guild", id: item.guildId });
+    case "more":
+      return sidebarItemContainer(sidebar, { type: "guild", id: item.id });
     case "up":
       return undefined;
   }
@@ -507,6 +556,7 @@ export function clearSidebarData(sidebar: SidebarState): void {
   sidebar.folders = [];
   sidebar.currentFolderId = null;
   sidebar.expandedFolderIds = new Set();
+  sidebar.olderChatsShownFor = new Set();
   sidebar.guildPlacements = {};
   sidebar.channelPlacementsByGuildId = {};
   sidebar.selectedItem = null;
@@ -525,7 +575,8 @@ export function clearSidebarData(sidebar: SidebarState): void {
 export function setSidebarGuilds(sidebar: SidebarState, guilds: DiscordGuild[]): void {
   const previousMutedByGuildId = new Map(sidebar.guilds.map((guild) => [guild.id, guild.muted]));
   const previousGuildIds = new Set(sidebar.guilds.map((guild) => guild.id));
-  sidebar.guilds = guilds.map((guild, index) => ({
+  guilds = guilds.filter((guild) => !sidebar.hiddenRootIds.has(guild.id));
+  sidebar.guilds = guilds.map((guild) => ({
     ...guild,
     muted: guild.muted ?? previousMutedByGuildId.get(guild.id),
   }));
@@ -567,11 +618,14 @@ export function setSidebarGuildMuted(sidebar: SidebarState, guildId: string, mut
 }
 
 export function setSidebarCachedChannels(sidebar: SidebarState, guildId: string, channels: DiscordChannel[]): void {
-  const previousMutedByChannelId = new Map((sidebar.cachedChannelsByGuildId[guildId] ?? []).map((channel) => [channel.id, channel.muted]));
-  sidebar.cachedChannelsByGuildId[guildId] = channels.map((channel) => ({
-    ...channel,
-    muted: channel.muted ?? previousMutedByChannelId.get(channel.id),
-  }));
+  const previousById = new Map((sidebar.cachedChannelsByGuildId[guildId] ?? []).map((channel) => [channel.id, channel]));
+  sidebar.cachedChannelsByGuildId[guildId] = channels.map((channel) => {
+    const previous = previousById.get(channel.id);
+    const next = { ...channel, muted: channel.muted ?? previous?.muted };
+    // A list read from disk or fetched before a message arrived must not undo
+    // that message's place in the order.
+    return guildId === DIRECT_MESSAGES_GUILD_ID ? withNewestMessage(next, previous) : next;
+  });
 }
 
 export function clearSidebarCachedChannels(sidebar: SidebarState): void {
@@ -586,18 +640,14 @@ export function sidebarChannelsForGuild(sidebar: SidebarState, activeChannels: D
   for (const channel of activeChannels) {
     if (channel.guildId === guildId) {
       const cached = byId.get(channel.id);
-      // Either copy may have seen the newest message first.
-      const lastMessageId = guildId === DIRECT_MESSAGES_GUILD_ID
-        && compareSnowflakesDesc(directMessageRecencyKey({ id: "", lastMessageId: cached?.lastMessageId }), directMessageRecencyKey({ id: "", lastMessageId: channel.lastMessageId })) < 0
-        ? cached?.lastMessageId
-        : channel.lastMessageId;
       // WhatsApp's provider cache is rebuilt from its persisted chat state, while
       // the active channel list can briefly retain the pre-hydration snapshot.
       // Prefer the provider value so stale false/true flags cannot hide or retain a mute.
       const muted = guildId === WHATSAPP_GUILD_ID || guildId === INSTAGRAM_GUILD_ID
         ? cached?.muted ?? channel.muted
         : channel.muted ?? cached?.muted;
-      byId.set(channel.id, { ...channel, muted, ...(lastMessageId !== channel.lastMessageId ? { lastMessageId } : {}) });
+      // Either copy may have seen the newest message first.
+      byId.set(channel.id, withNewestMessage({ ...channel, muted }, guildId === DIRECT_MESSAGES_GUILD_ID ? cached : null));
     }
   }
   return Array.from(byId.values());
@@ -797,7 +847,7 @@ function nextItemAfterRemovingItems(
     ))
     .map((entry) => ({
       item: entry.item,
-      pinned: entry.item.type === "up" ? null : itemPinned(sidebar, entry.item) ?? null,
+      pinned: entry.item.type === "up" || entry.item.type === "more" ? null : itemPinned(sidebar, entry.item) ?? null,
       container: treeView ? sidebarItemContainer(sidebar, entry.item) : null,
     }));
   const firstRemovedIndex = rowsBefore.findIndex((row) => removedKeys.has(sidebarItemKey(row.item)));
@@ -1101,6 +1151,10 @@ export function toggleSelectedPrivateConversationPinned(
     .filter(([channelId, candidate]) => channelId !== selected.id && candidate.pinned === nextPinned)
     .map(([, candidate]) => candidate.sortOrder);
   placement.pinned = nextPinned;
+  // An unpinned chat goes to the top of the recent ones, not back to wherever
+  // its last message (maybe months old) puts it.
+  if (nextPinned) delete placement.recentAt;
+  else placement.recentAt = Date.now();
   placement.sortOrder = nextPinned
     ? (destinationOrders.length > 0 ? Math.max(...destinationOrders) + 1 : 0)
     : (destinationOrders.length > 0 ? Math.min(...destinationOrders) - 1 : 0);
@@ -1488,6 +1542,7 @@ function sortChannelsForSidebar(sidebar: SidebarState, guildId: string, channels
 
   const sourceIndex = new Map(channels.map((channel, index) => [channel.id, index]));
   const placements = effectiveChannelPlacements(sidebar, guildId, channels);
+  const recency = conversationRecencyRanks(guildId, channels, placements);
   return channels.slice().sort((a, b) => {
     const aIndex = sourceIndex.get(a.id) ?? 0;
     const bIndex = sourceIndex.get(b.id) ?? 0;
@@ -1496,7 +1551,7 @@ function sortChannelsForSidebar(sidebar: SidebarState, guildId: string, channels
     if (aPlacement.pinned !== bPlacement.pinned) return aPlacement.pinned ? -1 : 1;
     // Pinned chats keep their manual order; unpinned ones follow recent
     // activity, newest first, as in Discord.
-    if (!aPlacement.pinned) return compareConversationRecency(guildId, a, b) || aIndex - bIndex || a.name.localeCompare(b.name);
+    if (!aPlacement.pinned) return recency.get(a.id)! - recency.get(b.id)! || aIndex - bIndex || a.name.localeCompare(b.name);
     return aPlacement.sortOrder - bPlacement.sortOrder || aIndex - bIndex || a.name.localeCompare(b.name);
   });
 }
@@ -1506,9 +1561,43 @@ function sortChannelsForSidebar(sidebar: SidebarState, guildId: string, channels
  * channel was opened when it has none (snowflakes sort by time). WhatsApp and
  * Instagram list chats by recent activity already, so their order is kept.
  */
-function compareConversationRecency(guildId: string, a: DiscordChannel, b: DiscordChannel): number {
-  if (guildId !== DIRECT_MESSAGES_GUILD_ID) return a.position - b.position;
-  return compareSnowflakesDesc(directMessageRecencyKey(a), directMessageRecencyKey(b));
+function conversationRecencyRanks(
+  guildId: string,
+  channels: readonly DiscordChannel[],
+  placements: ReadonlyMap<string, SidebarChannelPlacement>,
+): Map<string, number> {
+  if (guildId !== DIRECT_MESSAGES_GUILD_ID) return new Map(channels.map((channel) => [channel.id, channel.position]));
+  // Each key is parsed once here, not once per comparison.
+  const keyed = channels.map((channel) => {
+    const message = BigInt(directMessageRecencyKey(channel) ?? 0);
+    const unpinned = snowflakeAt(placements.get(channel.id)?.recentAt);
+    return { id: channel.id, key: message > unpinned ? message : unpinned };
+  });
+  keyed.sort((a, b) => a.key === b.key ? 0 : a.key > b.key ? -1 : 1);
+  const ranks = new Map<string, number>();
+  let rank = 0;
+  keyed.forEach((entry, index) => {
+    if (index > 0 && entry.key !== keyed[index - 1]!.key) rank = index;
+    ranks.set(entry.id, rank);
+  });
+  return ranks;
+}
+
+const DISCORD_EPOCH_MS = 1_420_070_400_000;
+
+/** The snowflake a message sent at this time would have. */
+function snowflakeAt(ms: number | undefined): bigint {
+  return ms === undefined ? 0n : BigInt(Math.max(0, Math.floor(ms) - DISCORD_EPOCH_MS)) << 22n;
+}
+
+/** The channel with whichever last message is newer, its own or the other copy's. */
+export function withNewestMessage<T extends Pick<DiscordChannel, "lastMessageId">>(
+  channel: T,
+  other: Pick<DiscordChannel, "lastMessageId"> | null | undefined,
+): T {
+  return other?.lastMessageId && compareSnowflakesDesc(other.lastMessageId, channel.lastMessageId) < 0
+    ? { ...channel, lastMessageId: other.lastMessageId }
+    : channel;
 }
 
 export function directMessageRecencyKey(channel: Pick<DiscordChannel, "id" | "lastMessageId">): string | null {
@@ -1557,6 +1646,7 @@ function pushPrivateConversationChannels(
   channelNotificationCounts: ReadonlyMap<string, number>,
   searchMatched = false,
   depth = 1,
+  openChannelId: string | null = null,
 ): void {
   const ordered = sortChannelsForSidebar(sidebar, guildId, channels);
   const stored = sidebar.channelPlacementsByGuildId[guildId] ?? {};
@@ -1571,9 +1661,37 @@ function pushPrivateConversationChannels(
     }
     if (unpinned.length > 0) pushChannelSectionDelimiter(entries, guildId, depth);
   }
-  for (const channel of unpinned) {
-    pushChannelEntry(entries, guildId, channel, depth, typingChannelIds, typingFrame, channelNotificationCounts, sidebar.voiceMembersByChannelId, searchMatched);
-  }
+  const push = (channel: DiscordChannel): void => (
+    pushChannelEntry(entries, guildId, channel, depth, typingChannelIds, typingFrame, channelNotificationCounts, sidebar.voiceMembersByChannelId, searchMatched)
+  );
+  // Search results list every match; otherwise older chats wait behind a row.
+  const limit = searchMatched ? null : sidebar.recentChats;
+  const olderShown = sidebar.olderChatsShownFor.has(guildId);
+  const isOlder = (channel: DiscordChannel, index: number): boolean => limit !== null && index >= limit && (olderShown || (
+    // The chat on screen, the one under the cursor and a call stay listed.
+    channel.id !== openChannelId
+    && !(sidebar.selectedItem?.type === "channel" && sidebar.selectedItem.id === channel.id)
+    && !sidebar.voiceMembersByChannelId[channel.id]?.length
+  ));
+  const older = unpinned.filter(isOlder);
+  for (const channel of unpinned.filter((candidate, index) => !isOlder(candidate, index))) push(channel);
+  if (older.length === 0) return;
+  // The row keeps its place when opened: the older chats are listed below it.
+  entries.push({
+    kind: "more",
+    id: `${guildId}::more`,
+    guildId,
+    label: `${older.length} older`,
+    depth,
+    notificationCount: olderShown ? 0 : older.reduce((sum, channel) => (
+      sum + (channel.muted ? 0 : channelNotificationCounts.get(channel.id) ?? 0)
+    ), 0),
+    selected: false,
+    active: false,
+    expanded: olderShown,
+    item: { type: "more", id: guildId },
+  });
+  if (olderShown) for (const channel of older) push(channel);
 }
 
 /**
@@ -1728,7 +1846,7 @@ function pushExpandedGuildChildren(
 
   const visibleChannelRows = visibleGuildChannels.filter((channel) => isVisibleSidebarChannelRow(channel, options));
   if (isFixedTopLevelGuildId(guild.id)) {
-    pushPrivateConversationChannels(entries, sidebar, guild.id, visibleChannelRows, typingChannelIds, typingFrame, channelNotificationCounts, false, guildDepth + 1);
+    pushPrivateConversationChannels(entries, sidebar, guild.id, visibleChannelRows, typingChannelIds, typingFrame, channelNotificationCounts, false, guildDepth + 1, options.openChannelId ?? null);
     return;
   }
   const guildCategories = visibleGuildChannels
@@ -2698,7 +2816,7 @@ function jumpSidebarSelectionToAnyNotification(
 
   const candidates = entries
     .map((entry, index) => ({ entry, index }))
-    .filter(({ entry }) => (entry.kind === "guild" || entry.kind === "channel")
+    .filter(({ entry }) => (entry.kind === "guild" || entry.kind === "channel" || entry.kind === "more")
       && (entry.notificationCount ?? 0) > 0)
     .map(({ index }) => index);
   if (candidates.length === 0) return;
@@ -3077,10 +3195,16 @@ export function activateSelectedEntry(sidebar: SidebarState, channels: DiscordCh
     return entry;
   }
 
+  if (entry.kind === "more") {
+    if (!sidebar.olderChatsShownFor.delete(entry.guildId)) sidebar.olderChatsShownFor.add(entry.guildId);
+    return entry;
+  }
+
   if (entry.kind === "guild") {
     sidebar.focusedGuildId = entry.guildId;
     if (sidebar.expandedGuildId === entry.guildId) {
       sidebar.expandedGuildId = null;
+      sidebar.olderChatsShownFor.delete(entry.guildId);
     } else {
       sidebar.expandedGuildId = entry.guildId;
     }
@@ -3372,9 +3496,10 @@ function renderEntryRow(
   const isActive = entry.kind === "channel" ? entry.id === activeChannelId : entry.active;
   const fg = entry.kind === "voice-member" && entry.color
     ? entry.color
-    : entry.selected || isActive ? theme.text : theme.muted;
+    // Unread rows stand out from the rest, as in Discord.
+    : entry.selected || isActive || (entry.notificationCount ?? 0) > 0 ? theme.text : theme.muted;
   const disclosure = entry.expanded ? "▾ " : "▸ ";
-  const marker = entry.kind === "guild" || entry.kind === "category"
+  const marker = entry.kind === "guild" || entry.kind === "category" || entry.kind === "more"
     ? showArrows ? disclosure : ""
     : entry.kind === "channel"
       ? channelEntryMarker(entry.channelType)
@@ -3388,7 +3513,7 @@ function renderEntryRow(
   // Server, folder and ".." rows carry the cursor marker in front of their
   // tree indent when arrows are shown; other rows are indented past it.
   const selectPrefix = !showArrows ? "" : entry.selected ? "▸ " : isVisual ? "│ " : "  ";
-  const basePrefix = entry.kind === "channel" || entry.kind === "category" || entry.kind === "voice-member"
+  const basePrefix = entry.kind === "channel" || entry.kind === "category" || entry.kind === "voice-member" || entry.kind === "more"
     ? `${indent}${rowMarker}`
     : `${selectPrefix}${indent}${rowMarker}`;
   // The icon box sits between the marker and the name. A ready picture leaves
