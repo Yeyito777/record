@@ -96,21 +96,28 @@ const web = Bun.serve({
     if (request.headers.get("host") === "discord.com" && request.headers.get("authorization") !== DEMO_TOKEN) return json({ message: "401: Unauthorized" }, 401);
     if (path.startsWith("/api/v9/test/")) return tricks[path.slice(13)]!() ?? new Response(null, { status: 204 });
     if (request.method === "PATCH" && /\/messages\/\d+$/.test(path) && refuse.length > 0) return refuse.shift()!();
+    if (path.startsWith("/api/v9/invites/")) {
+      const joins = request.method === "POST";
+      const about = Buffer.from(request.headers.get("x-context-properties") ?? "", "base64").toString();
+      if (joins && !(about.includes('"location_channel_type":0') && (await request.json()).session_id && request.headers.get("referer")!.endsWith(path.slice(15)))) return json({ captcha_key: ["captcha-required"] }, 400);
+      return json({ code: path.slice(16), guild: { id: "4242", name: "Kiln Club" }, channel: { id: "4243", type: 0, name: "general" } });
+    }
     if (/\/messages$/.test(path) && refuse.length > 0) return refuse.shift()!();
-    const body = request.method === "GET" || (request.method === "DELETE" && !request.headers.has("content-type")) ? undefined : await request.text();
+    const form = request.headers.get("content-type")?.startsWith("multipart/form-data");
+    const body = request.method === "GET" || (request.method === "DELETE" && !request.headers.has("content-type")) ? undefined : form ? await request.formData() : await request.text();
     if (/\/invites$/.test(path)) return invites++ === 0 ? json({ message: "Missing Permissions", code: 50013 }, 403) : json({ code: "sides" });
     if (firm && path.endsWith("/settings")) { firm = false; return json({ message: "Missing Access", code: 50001 }, 403); }
     const [, member] = /\/guilds\/\d+\/members\/(\d+)$/.exec(path) ?? [];
-    if (member && request.method === "PATCH") held(member, JSON.parse(body!));
+    if (member && request.method === "PATCH") held(member, JSON.parse(body as string));
     const [, doomed] = /\/v9\/channels\/(\d+)$/.exec(path) ?? [];
     if (doomed && request.method === "DELETE") { server.dispatch("CHANNEL_DELETE", { id: doomed }); return json({ id: doomed }); }
     if (body === "" && request.headers.has("content-type")) return json({ message: "The request body contains invalid JSON.", code: 50109 }, 400);
     if (path === "/api/v9/users/@me/settings-proto/1") {
-      if (request.method === "PATCH") settings = Buffer.concat([settings.subarray(0, 4), Buffer.from(JSON.parse(body!).settings, "base64")]);     // what is not named stays
+      if (request.method === "PATCH") settings = Buffer.concat([settings.subarray(0, 4), Buffer.from(JSON.parse(body as string).settings, "base64")]);     // what is not named stays
       return json({ settings: settings.toString("base64") });
     }
     if (path.endsWith("/application-command-index")) return json(apps);
-    if (path === "/api/v9/interactions") return interact(JSON.parse(body!)) ?? new Response(null, { status: 204 });
+    if (path === "/api/v9/interactions") return interact(JSON.parse(body as string)) ?? new Response(null, { status: 204 });
     return server.fetch(`https://${request.headers.get("host")}${path}${url.search}`, { method: request.method, body, headers: { "content-type": request.headers.get("content-type") ?? "", authorization: request.headers.get("authorization") ?? "" } });
   },
   websocket: {
@@ -160,13 +167,14 @@ writeFileSync(`${dir}/truth.txt`, Object.entries({
   left: world.guilds[1].id,
 }).map(([name, value]) => `${name} ${value}\n`).join(""));
 // addresses of pictures, one in a line: a large attachment and its size, a server's icon, an emoji's id,
-// and then three of a GIF: its still, its size as width and height, and where it moves
+// then of three GIFs: the still, its width and height, and where it moves; and of a video: its address, width and height
 const pictures = channels.flatMap((channel: any) => (server as any).history(channel.id) ?? []).flatMap((m: any) => m.attachments ?? []).filter((a: any) => a.content_type === "image/png" && a.width > 700);
 const iconed = world.guilds.find((guild: any) => guild.icon);
 const gifs = channels.filter((channel: any) => channel.name === "gifs").flatMap((channel: any) => (server as any).history(channel.id));
 const films = [
   ...gifs.flatMap((m: any) => m.embeds ?? []).filter((e: any) => e.type === "gifv").slice(0, 1).map((e: any) => [e.thumbnail.proxy_url, e.thumbnail.width, e.thumbnail.height, e.video.proxy_url]),
   ...gifs.flatMap((m: any) => m.attachments ?? []).filter((a: any) => /gif$/.test(a.filename)).slice(0, 2).map((a: any) => [a.url, a.width, a.height, a.url]),
+  ...channels.flatMap((channel: any) => (server as any).history(channel.id) ?? []).flatMap((m: any) => m.attachments ?? []).filter((a: any) => a.content_type === "video/mp4").slice(0, 1).map((a: any) => [a.url, a.width, a.height]),
 ].flat();
 writeFileSync(`${dir}/pictures.txt`, [pictures[0].url, pictures[0].width, pictures[0].height, `https://cdn.discordapp.com/icons/${iconed.id}/${iconed.icon}.png?size=64`, [...world.emojisById.keys()][0], ...films].join("\n") + "\n");
 writeFileSync(`${dir}/token.txt`, DEMO_TOKEN);

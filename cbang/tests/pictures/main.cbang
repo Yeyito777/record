@@ -1,5 +1,5 @@
 // Pictures: loading, keeping, sending and placing them. Run in a terminal it only shows what it draws, to
-// be looked at: j and k move the picture, c covers part of it.
+// be looked at: j and k move the picture, c covers part of it, v shows a video.
 struct Seen { int placed; int dropped; int data; int cut; }     // codes in the last frame that drew something
 
 module Gallery : Overlays {
@@ -47,7 +47,8 @@ module Gallery : Overlays {
     }
     pub Picture@ nothing;
     void gone_picture(const byte[] bad) { nothing = try Pictures::of(bad, 0, len(bad)); }
-    void key(Input e) { if (e.text == 'j') { down++; } if (e.text == 'k') { down--; } if (e.text == 'c') { covered = !covered; } }
+    void key(Input e) { if (e.text == 'j') { down++; } if (e.text == 'k') { down--; } if (e.text == 'c') { covered = !covered; } if (e.text == 'v') { try film_show(); } }
+    void film_show() { byte named[] = { 'c', 'l', 'i', 'p', '.', 'm', 'p', '4' }; try Open::file(words, try lines[17], try lines[18] - try lines[17] - 1, named, 0, 8, 0, try number(18), try number(19)); }
     void mouse(Input e, Hit h) { }
 }
 
@@ -114,6 +115,123 @@ module Test {
             try Look::same(try Pictures::emoji_id(try Pictures::emoji(try Gallery::long_number(4), false)), try Gallery::long_number(4), "an emoji's number");
             byte text[8]; int n = try Width::put(text, 0, try Pictures::emoji(77L, true));
             try Look::same(try Width::of(text, 0, n), 2, "its columns"); try Look::check(try Pictures::emoji_moves(try Pictures::emoji(77L, true)), "that it moves");
+            // a terminal with H.264, as st says it
+            Gallery::broken = false; Gallery::films = true; try App::redraw();
+            try hear("\e_Gi=1879048189;OK video=h264 audio=aac max=4096x4096\e\\");
+            try Look::next();
+        } else if (Look::stage == 7) {
+            if (!alive(Gallery::film[2]) || try Gallery::film[2].state != PICTURE_READY || try PictureFilms::films[2].phase != FILM_OPEN) { return; }
+            try Look::check(PictureLoads::failed == 1, "GIFs become pictures, though the server does not make them smaller");
+            for (int i = 0; i < 3; i++) { try Look::check(try PictureFilms::films[i].npackets > 10 && try PictureFilms::films[i].lasts > 500000L, "a GIF that moves"); }
+            Gallery::on = false; Gallery::films = false;
+            try App::go(try Model::channel(try Look::known("direct")));
+            try Look::next();
+        } else { try files(); }
+    }
+
+    // ---- files with messages ----
+
+    byte path[1024]; byte line[8192]; byte raw[65536]; int size; long sent_last; byte code[8192];
+
+    void hear(const byte[] what) { try Keys::feed(what, try Bytes::length(what)); }
+
+    // Whether the newest message is another one than before, is Discord's, and says this.
+    bool newest(const byte[] what) {
+        Message@ m = try App::chat.newest;
+        if (!alive(m) || try m.state != MESSAGE_SENT || try m.id == sent_last) { return false; }
+        int n = try Store::get(try m.raw, raw, 0, len(raw));
+        return try Bytes::has(raw, n, what);
+    }
+
+    // A code of the terminal's clipboard: type=read:status=STATUS;what
+    void clip(const byte[] status, const byte[] what, int from, int n) {
+        int at = try Bytes::put(code, 0, "\e]5522;type=read:status="); at = try Bytes::put(code, at, status);
+        if (n > 0) { at = try Bytes::put(code, at, ";"); at = try Base64::encode(what, from, n, code, at); }
+        at = try Bytes::put(code, at, "\e\\");
+        try Keys::feed(code, at);
+    }
+    void offer(const byte[] kinds) { try clip("OK:pw=c2VjcmV0", "", 0, 0); try clip("DATA:mime=Lg==", kinds, 0, len(kinds)); try clip("DONE", "", 0, 0); }
+
+    void files() {
+        if (Look::stage == 8) {
+            if (!(try App::chat.held) || !alive(try App::chat.newest)) { return; }
+            sent_last = try App::chat.newest.id;
+            size = try Downloads::full_path("sent/numbers.txt", path);
+            try file_write("sent/numbers.txt", path, 1);
+            try Run::off("yes 1234567 | head -c 9000000 >\"$1\"", path, size);
+            size = try PictureFiles::read(Gallery::large);
+            try file_write("sent/a-picture.png", PictureFiles::whole, size);
+            int n = try Bytes::put(line, 0, "\""); n = try Downloads::full_path("sent/a-picture.png", path);
+            try Bytes::move(line, 1, path, 0, n); try line[n + 1] = '"'; try line[n + 2] = ' ';
+            try Uploads::add(line, 0, n + 3);
+            try Look::check(try App::chat.newest.state == MESSAGE_SENDING, "it is shown at once");
+            try Look::next();
+        } else if (Look::stage == 9) {
+            if (!(try newest("a-picture.png"))) { return; }
+            int n = try Bytes::put(line, 0, "\"size\":"); n = try Bytes::put_number(line, n, size); try line[n] = 0;
+            try Look::check(try newest(line), "all of it arrived"); try Look::check(try newest("image/png"), "as what it is");
+            sent_last = try App::chat.newest.id;
+            try offer("text/plain image/png");
+            try Look::same(Pasted::nwanted, 9, "a picture is asked for before text");
+            try clip("OK", "", 0, 0);
+            n = try PictureFiles::read(Gallery::large);
+            for (int at = 0; at < n; at += 4096) { try clip("DATA:mime=aW1hZ2UvcG5n", PictureFiles::whole, at, n - at < 4096 ? n - at : 4096); }
+            try clip("DONE", "", 0, 0);
+            try Look::next();
+        } else if (Look::stage == 10) {
+            if (Uploads::count == 0) { return; }
+            if (try Look::first()) { try Look::press("look at this", 0); return; }
+            if (!(try Look::shows("look at this"))) { return; }
+            try Look::check(try Look::shows("📎 Image pasted (PNG, "), "the row above the prompt");
+            try Look::trick("forbid");
+            try Look::next();
+        } else if (Look::stage == 11) {
+            if (try Api::waiting() > 0) { return; }
+            if (try Look::first()) { try Look::tap(Keys::ENTER, 0); return; }
+            if (Uploads::count == 0 || Editor::n == 0) { return; }
+            try Look::check(try App::chat.newest.state == MESSAGE_FAILED, "one that was refused");
+            try Look::check(try Look::shows("look at this") && try Look::shows("Image pasted"), "is in the prompt again");
+            try Look::tap(Keys::ENTER, 0);
+            try Look::next();
+        } else if (Look::stage == 12) {
+            Message@ m = try App::chat.newest;
+            while (alive(m) && try m.state != MESSAGE_SENT) { m = try m.older; }
+            if (!alive(m) || try m.id == sent_last) { return; }
+            int n = try Store::get(try m.raw, raw, 0, len(raw));
+            try Look::check(try Bytes::has(raw, n, "look at this") && try Bytes::has(raw, n, "image-1.png"), "words and a picture");
+            try Look::same(Uploads::count, 0, "nothing waits");
+            sent_last = try m.id;
+            // too large, and gzip makes it small
+            n = try Downloads::full_path("sent/numbers.txt", path);
+            try Uploads::add(path, 0, n);
+            try Look::check(alive(Uploads::shrinking), "a large one is made smaller");
+            try Look::next();
+        } else if (Look::stage == 13) {
+            Message@ m = try App::chat.newest;
+            while (alive(m) && try m.state != MESSAGE_SENT) { m = try m.older; }
+            if (!alive(m) || try m.id == sent_last) { return; }
+            int n = try Store::get(try m.raw, raw, 0, len(raw));
+            try Look::check(try Bytes::has(raw, n, "numbers.txt.gz") && try Bytes::has(raw, n, "application/gzip"), "and sent");
+            // opening: what is configured for it gets the file
+            n = try Bytes::put(line, 0, "[{\"extensions\":[\"txt\"],\"command\":\"cp\",\"args\":[\"{path}\",\"");
+            int k = try Downloads::full_path("sent/opened", path); try Bytes::move(line, n, path, 0, k);
+            n = try Bytes::put(line, n + k, "\"]}]");
+            try Config::keep_json("openers", line, n);
+            byte url[] = { 'h', 't', 't', 'p', 's', ':', '/', '/', 'c', 'd', 'n', '.', 'd', 'i', 's', 'c', 'o', 'r', 'd', 'a', 'p', 'p', '.', 'c', 'o', 'm', '/', 'a', 't', 't', 'a', 'c', 'h', 'm', 'e', 'n', 't', 's', '/', '1', '/', '2', '/', 'n', '.', 't', 'x', 't' };
+            byte named[] = { 'n', '.', 't', 'x', 't' };
+            file_remove("sent/opened") catch { }
+            try Open::file(url, 0, len(url), named, 0, 5, 0, 0, 0);
+            try Look::next();
+        } else if (Look::stage == 14) {
+            int n = file_read("sent/opened", raw) catch 0;
+            if (n == 0) { return; }
+            try Look::check(try Bytes::has(raw, n, "Record demo file n.txt"), "a file is fetched and opened");
+            n = try Bytes::put(line, 0, "https:"); n = try Bytes::put(line, n, "//discord.gg/kiln");
+            try Open::link(line, 0, n, true);
+            try Look::next();
+        } else if (Look::stage == 15) {
+            if (try Api::waiting() > 0 || !(try Look::shows("Joined"))) { return; }
+            try Look::check(try Look::shows("Joined Kiln Club."), "an invite is taken");
             try Look::done();
         }
     }

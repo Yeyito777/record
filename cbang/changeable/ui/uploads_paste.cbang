@@ -4,21 +4,21 @@
 // that: with mode 5522 it says what there is to paste, as OSC 5522, and gives what we ask for. That
 // works over SSH too. Text then goes to where any paste goes.
 module Pasted {
-    const int MOST = 52428800; const int PATIENCE = 10000;
+    const int PATIENCE = 10000;
     Running@ reading; int begun;
     byte script[8192]; byte args[4096]; byte where[1024]; int nwhere;       // where: the name the pictures' files start with
     byte kinds[65536]; int nkinds;                      // what there is, a space after each
-    byte wanted[128]; int nwanted;                      // the kind we asked for
+    byte wanted[128]; pub int nwanted;                      // the kind we asked for
     byte secret[256]; int nsecret; bool primary; int heard;
     bool offered; bool opened;                          // the offer is coming; what we asked for is coming
-    byte data[*]; byte chunk[65536]; byte code[1024];
+    byte data[16777216]; int ndata; byte chunk[65536]; byte code[1024];
     byte said[512];
 
     void start(const byte[] kind) {
         if (alive(reading)) { return; }
         fill(script, 0); fill(args, 0); fill(where, 0);
         try asset_read("paste.sh", script);
-        if (kind[0] == 0) { nwhere = try Uploads::fresh(where, 0); }
+        if (try Bytes::length(kind) == 0) { nwhere = try Uploads::fresh(where, 0); }
         try Bytes::move(args, 0, where, 0, nwhere);
         reading = try Run::start(script, args, try Bytes::put(args, nwhere + 1, kind), "", 0, 30000);
     }
@@ -53,7 +53,7 @@ module Pasted {
 
     // ---- the terminal's ----
 
-    void stop() { offered = false; opened = false; nwanted = 0; try resize(data, 0); }
+    void stop() { offered = false; opened = false; nwanted = 0; }
 
     int find(const byte[] kind) {
         for (int i = 0; i + len(kind) < nkinds; i++) { if ((i == 0 || try kinds[i - 1] == ' ') && try kinds[i + len(kind)] == ' ' && try Bytes::same(kinds, i, kind, 0, len(kind))) { return i; } }
@@ -63,7 +63,7 @@ module Pasted {
     bool want_this(const byte[] kind) {
         if (try find(kind) < 0) { return false; }
         fill(wanted, 0); nwanted = try Bytes::put(wanted, 0, kind); opened = false;
-        try resize(data, 0);
+        ndata = 0;
         int n = try Bytes::put(code, 0, primary ? "\e]5522;type=read:loc=primary" : "\e]5522;type=read");
         if (nsecret > 0) { n = try Bytes::put(code, n, ":pw="); try Bytes::move(code, n, secret, 0, nsecret); n = try Bytes::put(code, n + nsecret, ":name=UGFzdGUgZXZlbnQ="); }     // "Paste event"
         n = try Bytes::put(code, n, ";"); n = try Base64::encode(wanted, 0, nwanted, code, n); n = try Bytes::put(code, n, "\e\\"); try code[n] = 0;
@@ -112,15 +112,13 @@ module Pasted {
             primary = try status(try field("loc=", end), nvalue, "primary");
             try keep_secret(end);
         } else if (try status(at, m, "DATA")) {
-            int n = end < Keys::nsaid ? try Base64::decode(Keys::said, end + 1, Keys::nsaid - end - 1, chunk) : 0;
+            int n = end < Keys::nsaid ? try Base64::decode(Keys::said, end + 1, Keys::nsaid - end - 1, chunk, 0) : 0;
             if (offered) {
                 try keep_secret(end);
                 if (nkinds + n < len(kinds) - 1) { try Bytes::move(kinds, nkinds, chunk, 0, n); nkinds += n; }
             } else if (opened) {
-                if (len(data) + n > MOST) { try App::tell("Terminal clipboard image exceeds the 50 MB limit", TONE_WARNING); try stop(); return; }
-                int had = len(data);
-                try resize(data, had + n);
-                try Bytes::move(data, had, chunk, 0, n);
+                if (ndata + n > len(data)) { try App::tell("Terminal clipboard image exceeds the 16 MB limit", TONE_WARNING); try stop(); return; }
+                try Bytes::move(data, ndata, chunk, 0, n); ndata += n;
             }
         } else if (try status(at, m, "DONE")) {
             if (offered) {
@@ -136,7 +134,7 @@ module Pasted {
 
     void had_it() {
         opened = false;
-        int n = len(data);
+        int n = ndata;
         if (n == 0) { try stop(); return; }
         if (try Pictures::starts(wanted, 0, nwanted, "text/plain")) {
             if (n > len(Keys::paste)) { n = len(Keys::paste); }

@@ -20,6 +20,7 @@ struct Call {
     bool harmless;                  // to ask twice
     int tries;
     bool large;                     // its body is in Api::large
+    int from;                       // header lines that say where in Discord it is asked from (a text), if not from the messages
     int since;                      // time_ms() when it was last sent
     int not_before;                 // time_ms() before which it must not go out
     long about; long more;          // whatever `answered` needs to know what this was for
@@ -60,8 +61,8 @@ module Api {
     JsonReader@ reader;
     long calls;
     pub int refused;                // how often we were told to slow down
-    pub byte large[*];              // a body with files in it, of one call at a time, with "Content-Type: ..." for it
-    pub byte large_type[128];
+    pub byte large[16777216]; pub int nlarge;       // a body with files in it, of one call at a time,
+    pub byte large_type[128];       // and "Content-Type: ..." for it
 
     pub Call@ ask(CallKind kind, const byte[] how, const byte[] where, const byte[] body, int nbody) {
         Call@ c = try new Call;
@@ -76,7 +77,7 @@ module Api {
     }
 
     void done(Call@ c) {
-        try Store::drop(try c.method); try Store::drop(try c.path); try Store::drop(try c.body); try Store::drop(try c.was);
+        try Store::drop(try c.method); try Store::drop(try c.path); try Store::drop(try c.body); try Store::drop(try c.was); try Store::drop(try c.from);
         try free c;
     }
 
@@ -87,7 +88,9 @@ module Api {
         n = try Bytes::put(about, n, "\",\"browser_version\":\"138.0.7204.251\",\"os_version\":\"\",\"referrer\":\"\",\"referring_domain\":\"\",\"release_channel\":\"stable\",\"client_build_number\":409090,\"client_event_source\":null}");
         try Base64::encode(about, 0, n, coded, 0);
         fill(headers, 0);
-        int at = try Bytes::put(headers, 0, "Accept: */*\nAccept-Language: en-US,en;q=0.9\nOrigin: https://discord.com\nReferer: https://discord.com/channels/@me\nSec-Fetch-Dest: empty\nSec-Fetch-Mode: cors\nSec-Fetch-Site: same-origin\nX-Debug-Options: bugReporterEnabled\nX-Discord-Locale: en-US\nUser-Agent: ");
+        int at = try Bytes::put(headers, 0, "Accept: */*\nAccept-Language: en-US,en;q=0.9\nOrigin: https://discord.com\n");
+        if (try c.from != 0) { at = try Store::get(try c.from, headers, at, 2048); } else { at = try Bytes::put(headers, at, "Referer: https://discord.com/channels/@me\n"); }
+        at = try Bytes::put(headers, at, "Sec-Fetch-Dest: empty\nSec-Fetch-Mode: cors\nSec-Fetch-Site: same-origin\nX-Debug-Options: bugReporterEnabled\nX-Discord-Locale: en-US\nUser-Agent: ");
         at = try Agent::put(headers, at);
         at = try Bytes::put(headers, at, "\nX-Super-Properties: ");
         at = try Bytes::put(headers, at, coded);
@@ -109,7 +112,7 @@ module Api {
         fill(method, 0); fill(path, 0);
         try Store::get(try c.method, method, 0, len(method));
         try Store::get(try c.path, path, 0, len(path) - 1);
-        int n = try c.large ? len(large) : try Store::get(try c.body, asks[i], 0, 1048576);
+        int n = try c.large ? nlarge : try Store::get(try c.body, asks[i], 0, 1048576);
         try header_lines(c);
         bool body = n > 0 || !(try c.harmless);
         try Web::start(try lines[i].h, method, path, headers, body ? n : -1);
@@ -154,7 +157,7 @@ module Api {
         int got = try Web::read(h, bodies[i], try lines[i].got, len(bodies[0]));
         try lines[i].got += got;
         HttpState s = try h.state;
-        if (s == HTTP_FAILED || time_ms() - try c.since > 15000 + (try c.large ? len(large) / 64 : 0)) {
+        if (s == HTTP_FAILED || time_ms() - try c.since > 15000 + (try c.large ? nlarge / 64 : 0)) {
             bool never_sent = try h.ask_at < try h.ask_n;
             try hang_up(i);
             if ((try c.harmless || never_sent) && try c.tries < 4) { try again(c, 1000 * try c.tries); return; }

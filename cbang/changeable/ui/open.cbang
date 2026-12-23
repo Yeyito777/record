@@ -178,7 +178,8 @@ module Open {
 
 // Links that invite to a server.
 module Invites {
-    byte body[256];
+    byte line[4096]; byte about[1024]; byte coded[1400]; byte name[128]; byte label[256]; int link;
+    long looking; long joining;                     // the numbers of what we asked
 
     // Where the code is in the link, as start * 65536 + length; 0 if it is no invite.
     pub int code(const byte[] url, int at, int n) {
@@ -198,8 +199,74 @@ module Invites {
         return stop > start && start < 32768 ? start * 65536 + stop - start : 0;
     }
 
-    pub void join(const byte[] url, int at, int n, int from, int m) { try Open::browse(url, at, n); }
+    // Two steps: what it invites to, and then taking it.
+    pub void join(const byte[] url, int at, int n, int from, int m) {
+        if (Hosts::token[0] == 0) { try App::tell("Login first with /login <token|username> to join Discord invites.", TONE_WARNING); return; }
+        if (m > 100) { return; }
+        fill(name, 0); fill(label, 0);
+        try Bytes::move(name, 0, url, from, m);
+        try Store::drop(link); link = try Store::put(url, at, n);
+        try Open::tell("Joining Discord invite ", name, 0, m, "…", TONE_MUTED);
+        try where("?with_counts=true&with_expiration=true");
+        looking = try Api::ask(CALL_ASKED, "GET", line, "", 0).number;
+    }
+
+    void where(const byte[] more) {
+        fill(line, 0);
+        int k = try Bytes::put(line, 0, "/invites/"); k = try Bytes::put(line, k, name); try Bytes::put(line, k, more);
+    }
+
+    // The number called `what` in the server or channel it is for, or null
+    int put_id(int at, const Json1[] list, const byte[] src, const byte[] of, const byte[] what) {
+        int v = try Json::get(list, src, 1, of);
+        v = v == 0 ? 0 : try Json::get(list, src, v, what);
+        if (v == 0) { return try Bytes::put(about, at, "null"); }
+        if (try list[v].kind != JSON_TEXT) { return try Bytes::put_number(about, at, try Json::id(list, src, v)); }
+        at = try Bytes::put(about, at, "\""); at = try Bytes::put_number(about, at, try Json::id(list, src, v));
+        return try Bytes::put(about, at, "\"");
+    }
+
+    pub bool heard(long number, int status, const Json1[] list, const byte[] src) {
+        if (number == 0 || (number != looking && number != joining)) { return false; }
+        bool first = number == looking;
+        looking = 0; joining = 0;
+        if (status < 200 || status >= 300) {
+            fill(about, 0); fill(line, 0);
+            if (try Json::get(list, src, 1, "captcha_key") != 0) {
+                int n = try Store::get(link, line, 0, len(line) - 1);
+                try Open::browse(line, 0, n);
+                try Open::tell("Captcha required for invite ", name, 0, try Bytes::length(name), "; opening in browser…", TONE_WARNING);
+                return true;
+            }
+            int k = try Bytes::put(about, 0, ": ");
+            int v = try Json::get(list, src, 1, "message");
+            if (v != 0) { try Json::text(list, src, v, about, k, 300); } else if (status == 0) { try Bytes::put(about, k, "Discord did not answer"); } else { try Bytes::put_number(about, k, status); }
+            try Open::tell("Could not join Discord invite ", name, 0, try Bytes::length(name), about, TONE_WARNING);
+            return true;
+        }
+        int g = try Json::get(list, src, 1, "guild"); int c = try Json::get(list, src, 1, "channel");
+        int called = g != 0 ? try Json::get(list, src, g, "name") : c != 0 ? try Json::get(list, src, c, "name") : 0;
+        if (called != 0) { fill(label, 0); try Json::text(list, src, called, label, 0, 250); }
+        if (!first) {
+            if (label[0] == 0) { copy(label, name); }
+            try Open::tell("Joined ", label, 0, try Bytes::length(label), ".", TONE_MUTED);
+            return true;
+        }
+        int at = try Bytes::put(about, 0, "{\"location\":\"Accept Invite Page\",\"location_guild_id\":"); at = try put_id(at, list, src, "guild", "id");
+        at = try Bytes::put(about, at, ",\"location_channel_id\":"); at = try put_id(at, list, src, "channel", "id");
+        at = try Bytes::put(about, at, ",\"location_channel_type\":"); at = try put_id(at, list, src, "channel", "type"); at = try Bytes::put(about, at, "}");
+        fill(coded, 0); try Base64::encode(about, 0, at, coded, 0);
+        int n = try Bytes::put(about, 0, "{\"session_id\":"); n = Live::session[0] == 0 ? try Bytes::put(about, n, "null") : try Json::put(about, n, Live::session, 0, try Bytes::length(Live::session)); n = try Bytes::put(about, n, "}");
+        try where("");
+        Call@ a = try Api::ask(CALL_ASKED, "POST", line, about, n);
+        joining = try a.number;
+        n = try Bytes::put(line, 0, "Referer: https://discord.com/invite/"); n = try Bytes::put(line, n, name); n = try Bytes::put(line, n, "\nX-Context-Properties: "); n = try Bytes::put(line, n, coded); n = try Bytes::put(line, n, "\n");
+        try a.from = try Store::put(line, 0, n);
+        return true;
+    }
 }
+
+module InviteAnswers : Answers { bool answered(long number, int status, const Json1[] list, const byte[] src) { return try Invites::heard(number, status, list, src); } }
 
 // Files on their way to data/attachments, where the last 512 MB of them are kept.
 struct Download {
@@ -297,7 +364,7 @@ module Downloads {
         if (slash < n) { int skip = try url[slash] == '/' ? 1 : 0; try Bytes::move(path, 1, url, slash + skip, n - slash - skip); }
         if (alive(try d.h)) { try Web::close(try d.h); }
         try d.h = null;
-        try d.h = try Wire::open(host);
+        try d.h = try Hosts::open(host);
         int at = 0;
         if (try d.page != 0) { at = try Bytes::put(words, 0, "User-Agent: Mozilla/5.0\n"); }
         else { at = try Bytes::put(words, 0, "User-Agent: "); at = try Agent::put(words, at); at = try Bytes::put(words, at, "\n"); }
