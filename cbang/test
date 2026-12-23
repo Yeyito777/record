@@ -17,6 +17,7 @@ one() {
     rm -f "$d/changeable"/*.cbang
     [ ! -d "$d/changeable/ui" ] || cp tests/look.cbang "$d/changeable/"
     cp "tests/$1"/*.cbang "$d/changeable/"
+    if ! out=$(tools/build "$CB" build "$d" 2>&1); then echo "$out" | tail -n 40; echo "$1: FAILED, it does not compile"; return 1; fi
     if [ -x "tests/$1/make" ]; then "tests/$1/make" "$a" || { echo "$1: could not make its files"; return 1; }; fi
     if [ -x "tests/$1/serve" ] || [ "$1" = internet ]; then
         fps=1000    # without a window time_ms() counts ticks, so with a server they must keep real time

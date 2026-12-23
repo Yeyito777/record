@@ -33,4 +33,5 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 - A tick may take about 20 million loop steps. What can be long is spread over ticks (see `ready.cbang`).
 - Without a terminal or window `time_ms()` counts ticks; `./test` runs those that have a server with `--fps 1000`, which keeps real time.
 - `print` goes to `binary/terminal.log` when dc runs in a terminal. An Error in a part shows there and at the bottom of the screen.
-- `cbang apply DIR` puts changed code into a running dc without losing anything. `cbang errors DIR` and `cbang perf DIR` tell how it is doing.
+- Every build goes through `tools/build` (`./test` and `./demo` do it themselves): the computer is shared, so only two run at once.
+- `tools/build cbang apply DIR` puts changed code into a running dc without losing anything. `cbang errors DIR` and `cbang perf DIR` tell how it is doing.

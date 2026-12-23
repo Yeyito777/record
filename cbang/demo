@@ -4,7 +4,7 @@
 #   ./demo                 in this terminal
 #   ./demo --nested NAME   in st in the nested screen NAME (dwm -h), started if it is not there. Then:
 #                              dwm -e NAME screenshot -o FILE    dwm -e NAME key j    printf hi | dwm -e NAME type
-#                              cbang apply DIR                   puts changed code into the running one (DIR is printed)
+#                              tools/build cbang apply DIR       puts changed code into the running one (DIR is printed)
 #                              curl -sk -X POST -H "authorization: $(cat DIR/changeable/assets/token.txt)" https://127.0.0.1:PORT/api/v9/test/incoming
 #   DC_DEMO_SIZE=160x45    st's size in columns and rows
 #
@@ -34,4 +34,5 @@ port=$(sed -n 's/^port //p' "$a/truth.txt")
 cat > "$d/config/config.json" <<C
 { "token": "$(cat "$a/token.txt")", "test": { "host": "127.0.0.1", "port": $port } }
 C
-"${CBANG:-$HOME/Workspace/active-development/cbang/cbang}" --terminal --allow files "$d" -- "$d/config"
+"$here/tools/build" "${CBANG:-$HOME/Workspace/active-development/cbang/cbang}" build "$d" || exit 1
+CBANG_JOBS=3 "${CBANG:-$HOME/Workspace/active-development/cbang/cbang}" --terminal --allow files "$d" -- "$d/config"

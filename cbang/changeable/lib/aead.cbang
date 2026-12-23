@@ -8,6 +8,10 @@
 //                                                           BadTag, and nothing decrypted, if it was changed
 //
 // key is 8 ints and nonce 3 ints, low byte first (get_int reads them).
+//
+// A nonce of 24 bytes (XChaCha20, 6 ints) is so long that a random one never
+// comes twice: Aead::longer(key, nonce, out) makes of the key and its first 4
+// ints the key to use with the nonce 0, nonce[4], nonce[5].
 
 error BadTag;
 
@@ -45,6 +49,15 @@ module Aead {
         try out[4] = x4 + s[4]; try out[5] = x5 + s[5]; try out[6] = x6 + s[6]; try out[7] = x7 + s[7];
         try out[8] = x8 + s[8]; try out[9] = x9 + s[9]; try out[10] = x10 + s[10]; try out[11] = x11 + s[11];
         try out[12] = x12 + s[12]; try out[13] = x13 + s[13]; try out[14] = x14 + s[14]; try out[15] = x15 + s[15];
+    }
+
+    pub void longer(const int[] key, const int[] nonce, int[] out) {
+        int s[16]; int k[16];
+        try s[0] = 0x61707865; try s[1] = 0x3320646e; try s[2] = 0x79622d32; try s[3] = 0x6b206574;
+        for (int i = 0; i < 8; i++) { try s[4 + i] = try key[i]; }
+        for (int i = 0; i < 4; i++) { try s[12 + i] = try nonce[i]; }
+        try block(s, k);
+        for (int i = 0; i < 4; i++) { try out[i] = k[i] - s[i]; try out[4 + i] = k[12 + i] - s[12 + i]; }
     }
 
     void state(const int[] key, const int[] nonce, int counter, int[] s) {

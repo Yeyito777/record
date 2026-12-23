@@ -1,0 +1,177 @@
+// AES-128-GCM: keeps bytes secret and shows whether anyone changed them. Calls
+// ask for it by name (DAVE and MLS); everything else here uses ChaCha20
+// (aead.cbang). It looks things up in tables, so its time could tell another
+// program on this computer something about the key; nobody further away.
+//
+//     GcmKey k = try Gcm::key(bytes, at);                          16 bytes of key
+//     Gcm::seal(k, nonce, extra, nextra, buf, from, n, tag)        encrypts buf[from..from + n) where it is;
+//                                                                  12 bytes of nonce; tag gets 16 bytes
+//     Gcm::open(k, nonce, extra, nextra, buf, from, n, tag, at, m) checks the first m bytes of the tag at
+//                                                                  tag[at], then decrypts; else BadTag
+
+struct GcmKey { int round[44]; long high[16]; long low[16]; }
+
+module Gcm {
+    int te[4][256];         // what a byte does to its column in a round, for each place it can stand
+    byte box[256];
+    bool made;
+
+    int twice(int b) { return ((b << 1) ^ ((b >> 7) * 0x11b)) & 255; }
+
+    void make() {
+        int p = 1; int q = 1;                       // p runs through all numbers but 0, q is 1 / p
+        for (int i = 0; i < 255; i++) {
+            p = p ^ try twice(p);
+            q = q ^ (q << 1); q = q ^ (q << 2); q = q ^ (q << 4); q = q & 255;
+            if ((q & 128) != 0) { q = q ^ 9; }
+            int s = q | (q << 8);
+            try box[p] = (byte)((q ^ (s >> 7) ^ (s >> 6) ^ (s >> 5) ^ (s >> 4) ^ 0x63) & 255);
+        }
+        box[0] = 0x63;
+        for (int i = 0; i < 256; i++) {
+            int s = try box[i]; int s2 = try twice(s);
+            int t = s2 | (s << 8) | (s << 16) | ((s2 ^ s) << 24);
+            for (int j = 0; j < 4; j++) { try te[j][i] = t; t = (t << 8) | ((t >> 24) & 255); }
+        }
+        made = true;
+    }
+
+    // One block: the counter or nonce in x, encrypted into x.
+    void block(const int[] k, int[] x) {
+        int a = try x[0] ^ k[0]; int b = try x[1] ^ k[1]; int c = try x[2] ^ k[2]; int d = try x[3] ^ k[3];
+        for (int r = 4; r < 40; r += 4) {
+            int e = try te[0][a & 255] ^ te[1][(b >> 8) & 255] ^ te[2][(c >> 16) & 255] ^ te[3][(d >> 24) & 255] ^ k[r];
+            int f = try te[0][b & 255] ^ te[1][(c >> 8) & 255] ^ te[2][(d >> 16) & 255] ^ te[3][(a >> 24) & 255] ^ k[r + 1];
+            int g = try te[0][c & 255] ^ te[1][(d >> 8) & 255] ^ te[2][(a >> 16) & 255] ^ te[3][(b >> 24) & 255] ^ k[r + 2];
+            int h = try te[0][d & 255] ^ te[1][(a >> 8) & 255] ^ te[2][(b >> 16) & 255] ^ te[3][(c >> 24) & 255] ^ k[r + 3];
+            a = e; b = f; c = g; d = h;
+        }
+        try x[0] = box[a & 255] ^ (box[(b >> 8) & 255] << 8) ^ (box[(c >> 16) & 255] << 16) ^ (box[(d >> 24) & 255] << 24) ^ k[40];
+        try x[1] = box[b & 255] ^ (box[(c >> 8) & 255] << 8) ^ (box[(d >> 16) & 255] << 16) ^ (box[(a >> 24) & 255] << 24) ^ k[41];
+        try x[2] = box[c & 255] ^ (box[(d >> 8) & 255] << 8) ^ (box[(a >> 16) & 255] << 16) ^ (box[(b >> 24) & 255] << 24) ^ k[42];
+        try x[3] = box[d & 255] ^ (box[(a >> 8) & 255] << 8) ^ (box[(b >> 16) & 255] << 16) ^ (box[(c >> 24) & 255] << 24) ^ k[43];
+    }
+
+    long high_first(int a, int b) { return ((long)(try turn(a)) << 32) | ((long)(try turn(b)) & 0xffffffffL); }
+    int turn(int a) { return (a << 24) | ((a & 0xff00) << 8) | ((a >> 8) & 0xff00) | ((a >> 24) & 255); }
+
+    pub GcmKey key(const byte[] src, int at) {
+        if (!made) { try make(); }
+        GcmKey k;
+        for (int i = 0; i < 4; i++) { try k.round[i] = try get_int(src, at + 4 * i); }
+        int step = 1;
+        for (int i = 4; i < 44; i++) {
+            int w = try k.round[i - 1];
+            if (i % 4 == 0) {
+                w = try box[(w >> 8) & 255] ^ (box[(w >> 16) & 255] << 8) ^ (box[(w >> 24) & 255] << 16) ^ (box[w & 255] << 24) ^ step;
+                step = try twice(step);
+            }
+            try k.round[i] = w ^ k.round[i - 4];
+        }
+        // the multiples of the hash's key by all numbers of four bits
+        int zero[4];
+        try block(k.round, zero);
+        long high = try high_first(zero[0], zero[1]); long low = try high_first(zero[2], zero[3]);
+        k.high[8] = high; k.low[8] = low;
+        for (int i = 4; i > 0; i = i >> 1) {
+            long carry = (low & 1) * 0xe1000000L;
+            low = (high << 63) | ((low >> 1) & 0x7fffffffffffffffL);
+            high = ((high >> 1) & 0x7fffffffffffffffL) ^ (carry << 32);
+            try k.high[i] = high; try k.low[i] = low;
+        }
+        for (int i = 2; i <= 8; i = i * 2) {
+            for (int j = 1; j < i; j++) {
+                try k.high[i + j] = k.high[i] ^ k.high[j];
+                try k.low[i + j] = k.low[i] ^ k.low[j];
+            }
+        }
+        return k;
+    }
+
+    long sum[2];
+    long fold[16];          // what four bits that fall off the end come back as
+
+    // The sum goes over src[from..from + n), filled up with zeros to whole blocks.
+    void hash(const long[] kh, const long[] kl, const byte[] src, int from, int n) {
+        long h = sum[0]; long l = sum[1];
+        int end = from + n;
+        byte part[16];
+        while (from < end) {
+            if (from + 16 <= end) {
+                h = h ^ try high_first(try get_int(src, from), try get_int(src, from + 4));
+                l = l ^ try high_first(try get_int(src, from + 8), try get_int(src, from + 12));
+            } else {
+                for (int i = 0; from + i < end; i++) { try part[i] = src[from + i]; }
+                h = h ^ try high_first(get_int(part, 0), get_int(part, 4));
+                l = l ^ try high_first(get_int(part, 8), get_int(part, 12));
+            }
+            from += 16;
+            long zh = 0; long zl = 0;
+            long x = l;
+            for (int half = 0; half < 2; half++) {
+                for (int i = 0; i < 16; i++) {
+                    int off = (int)(zl & 15);
+                    int by = (int)(x & 15);
+                    x = x >> 4;
+                    zl = ((zh << 60) | ((zl >> 4) & 0x0fffffffffffffffL)) ^ try kl[by];
+                    zh = ((zh >> 4) & 0x0fffffffffffffffL) ^ try fold[off] ^ try kh[by];
+                }
+                x = h;
+            }
+            h = zh; l = zl;
+        }
+        sum[0] = h; sum[1] = l;
+    }
+
+    void tag_of(GcmKey k, const byte[] nonce, const byte[] extra, int nextra, const byte[] buf, int from, int n, byte[] tag) {
+        long f[] = { 0x0000L, 0x1c20L, 0x3840L, 0x2460L, 0x7080L, 0x6ca0L, 0x48c0L, 0x54e0L,
+            0xe100L, 0xfd20L, 0xd940L, 0xc560L, 0x9180L, 0x8da0L, 0xa9c0L, 0xb5e0L };
+        for (int i = 0; i < 16; i++) { try fold[i] = f[i] << 48; }
+        sum[0] = 0; sum[1] = 0;
+        try hash(k.high, k.low, extra, 0, nextra);
+        try hash(k.high, k.low, buf, from, n);
+        byte sizes[16];
+        try put_int(sizes, 4, try turn(nextra * 8)); try put_int(sizes, 12, try turn(n * 8));
+        try hash(k.high, k.low, sizes, 0, 16);
+        int x[4];
+        for (int i = 0; i < 3; i++) { try x[i] = try get_int(nonce, 4 * i); }
+        x[3] = 1 << 24;
+        try block(k.round, x);
+        try put_int(tag, 0, x[0] ^ try turn((int)(sum[0] >> 32))); try put_int(tag, 4, x[1] ^ try turn((int)sum[0]));
+        try put_int(tag, 8, x[2] ^ try turn((int)(sum[1] >> 32))); try put_int(tag, 12, x[3] ^ try turn((int)sum[1]));
+    }
+
+    // Encrypting and decrypting are the same thing.
+    void stream(GcmKey k, const byte[] nonce, byte[] buf, int from, int n) {
+        int a = try get_int(nonce, 0); int b = try get_int(nonce, 4); int c = try get_int(nonce, 8);
+        int x[4];
+        int counter = 2;
+        int at = from; int end = from + n;
+        while (at < end) {
+            x[0] = a; x[1] = b; x[2] = c; x[3] = try turn(counter);
+            counter++;
+            try block(k.round, x);
+            if (at + 16 <= end) {
+                for (int i = 0; i < 4; i++) { try put_int(buf, at + 4 * i, try get_int(buf, at + 4 * i) ^ x[i]); }
+            } else {
+                for (int i = 0; at + i < end; i++) { try buf[at + i] = (byte)(buf[at + i] ^ (x[i >> 2] >> ((i & 3) * 8))); }
+            }
+            at += 16;
+        }
+    }
+
+    pub void seal(GcmKey k, const byte[] nonce, const byte[] extra, int nextra, byte[] buf, int from, int n, byte[] tag) {
+        try stream(k, nonce, buf, from, n);
+        try tag_of(k, nonce, extra, nextra, buf, from, n, tag);
+    }
+
+    pub void open(GcmKey k, const byte[] nonce, const byte[] extra, int nextra, byte[] buf, int from, int n,
+                  const byte[] tag, int at, int m) {
+        byte right[16];
+        try tag_of(k, nonce, extra, nextra, buf, from, n, right);
+        int wrong = 0;
+        for (int i = 0; i < m; i++) { wrong |= try right[i] ^ try tag[at + i]; }
+        if (wrong != 0) { fail BadTag; }
+        try stream(k, nonce, buf, from, n);
+    }
+}

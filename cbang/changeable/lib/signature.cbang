@@ -1,6 +1,16 @@
 // Checking signatures: RSA, and ECDSA on the curves P-256 and P-384. This is
-// how a TLS client knows that it talks to the real server. Only checking is
-// here, so nothing secret passes through and its speed may show what it does.
+// how a TLS client knows that it talks to the real server.
+//
+// Calls also need P-256 to sign and to agree on keys. A secret is 32 bytes,
+// highest first, from 1 to the curve's order - 1; a public key is 65: 4, x, y.
+//
+//     Ec::secret(out, at)                          a new secret
+//     Ec::public(secret, at, out, to)              its public key
+//     Ec::shared(secret, theirs, from, out)        32 bytes that both sides get. BadKey if theirs is none
+//     Ec::sign(secret, digest, out, at)            signs 32 bytes of digest; returns the length, at most 72
+//
+// These secrets live as long as a call, and nobody can time what is done with
+// them closely, so it takes no care to always take the same time.
 //
 // Big numbers are digits of 30 bits, lowest first, and are multiplied
 // Montgomery's way: `mont` gives a * b / 2^(30k) modulo n.
@@ -196,6 +206,135 @@ module Ec {
 
     int bit(Num a, int i) { return (int)(try a.d[try i / 30] >> try (i % 30)) & 1; }
 
+    // 1 / a = a^(n - 2) modulo n; a and the result are times 2^(30k).
+    Num inverse_n(Num a) {
+        Num power = cn;
+        power.d[0] -= 2;                            // n is odd and its lowest digit is not 1 on either curve
+        Num w = a;
+        for (int i = bytes * 8 - 2; i >= 0; i--) {
+            w = try mul_n(w, w);
+            if (try bit(power, i) == 1) { w = try mul_n(w, a); }
+        }
+        return w;
+    }
+
+    // The point whose x and y are at src[at..]; the point at infinity if it is not on the curve.
+    EcPoint point(const byte[] src, int at) {
+        EcPoint q; EcPoint none;
+        try Big::load(src, at, bytes, q.x.d, k);
+        try Big::load(src, at + bytes, bytes, q.y.d, k);
+        if (try Big::compare(q.x.d, cp.d, k) >= 0 || try Big::compare(q.y.d, cp.d, k) >= 0) { return none; }
+        q.x = try mul(q.x, rrp); q.y = try mul(q.y, rrp); q.z = cone;
+        Num side = try sub(try mul(q.x, q.x), try add(cone, try add(cone, cone)));
+        side = try add(try mul(side, q.x), cb);
+        return try same(side, try mul(q.y, q.y)) ? q : none;
+    }
+
+    EcPoint few[16];                                // 0 to 15 times the point being multiplied
+
+    EcPoint times(Num scalar, EcPoint p) {
+        EcPoint sum;
+        few[0] = sum;
+        for (int i = 1; i < 16; i++) { try few[i] = try plus(try few[i - 1], p); }
+        for (int i = bytes * 8 - 4; i >= 0; i -= 4) {
+            for (int j = 0; j < 4; j++) { sum = try twice(sum); }
+            int pick = try bit(scalar, i) | (try bit(scalar, i + 1) << 1) | (try bit(scalar, i + 2) << 2) | (try bit(scalar, i + 3) << 3);
+            if (pick != 0) { sum = try plus(sum, try few[pick]); }
+        }
+        return sum;
+    }
+
+    // x / z^2 and y / z^3, out of Montgomery's form: what others are given.
+    EcPoint plain(EcPoint p) {
+        Num power = cp;                             // 1 / z = z^(p - 2)
+        power.d[0] -= 2;
+        Num w = p.z;
+        for (int i = bytes * 8 - 2; i >= 0; i--) {
+            w = try mul(w, w);
+            if (try bit(power, i) == 1) { w = try mul(w, p.z); }
+        }
+        Num ww = try mul(w, w);
+        Num one; one.d[0] = 1;
+        EcPoint r;
+        r.x = try mul(try mul(p.x, ww), one);
+        r.y = try mul(try mul(p.y, try mul(ww, w)), one);
+        return r;
+    }
+
+    // The secret as a number. BadKey if it is not one.
+    Num scalar_of(const byte[] src, int at) {
+        Num s;
+        try use_curve(P256);
+        try Big::load(src, at, 32, s.d, k);
+        if (try zero(s) || try Big::compare(s.d, cn.d, k) >= 0) { fail BadKey; }
+        return s;
+    }
+
+    // Whether these 32 bytes can be a secret: all but one of 4 billion can.
+    pub bool is_secret(const byte[] src, int at) {
+        scalar_of(src, at) catch { return false; }
+        return true;
+    }
+
+    pub void secret(byte[] out, int at) {
+        try System::random(out, at, 32);
+        while (!(try is_secret(out, at))) { try System::random(out, at, 32); }
+    }
+
+    pub void public(const byte[] secret, int at, byte[] out, int to) {
+        Num s = try scalar_of(secret, at);
+        EcPoint p = try plain(try times(s, g));
+        try out[to] = 4;
+        byte half[32];
+        try Big::store(p.x.d, k, half, 32); try Bytes::move(out, to + 1, half, 0, 32);
+        try Big::store(p.y.d, k, half, 32); try Bytes::move(out, to + 33, half, 0, 32);
+    }
+
+    pub void shared(const byte[] secret, const byte[] theirs, int from, byte[] out) {
+        Num s = try scalar_of(secret, 0);
+        EcPoint q = try point(theirs, from + 1);
+        if (try theirs[from] != 4 || try zero(q.z)) { fail BadKey; }
+        EcPoint p = try plain(try times(s, q));
+        try Big::store(p.x.d, k, out, 32);
+    }
+
+    // A whole number as DER writes it, without zeros in front; returns where it ends.
+    int put_der(byte[] out, int at, Num a) {
+        byte all[33];                               // the zero in front keeps it from looking negative
+        byte half[32];
+        try Big::store(a.d, k, half, 32);
+        for (int i = 0; i < 32; i++) { try all[i + 1] = try half[i]; }
+        int from = 0;
+        while (from < 32 && try all[from] == 0 && try all[from + 1] < 128) { from++; }
+        try out[at] = 2; try out[at + 1] = (byte)(33 - from);
+        for (int i = from; i < 33; i++) { try out[at + 2 + i - from] = try all[i]; }
+        return at + 35 - from;
+    }
+
+    pub int sign(const byte[] secret, const byte[] digest, byte[] out, int at) {
+        Num d = try scalar_of(secret, 0);
+        Num e;
+        try Big::load(digest, 0, 32, e.d, k);
+        if (try Big::compare(e.d, cn.d, k) >= 0) { try Big::sub(e.d, e.d, cn.d, k); }
+        while (true) {
+            byte once[32];
+            try Ec::secret(once, 0);
+            Num t = try scalar_of(once, 0);
+            fill(once, 0);
+            Num r = (try plain(try times(t, g))).x;
+            if (try Big::compare(r.d, cn.d, k) >= 0) { try Big::sub(r.d, r.d, cn.d, k); }
+            // s = (e + r d) / t
+            Num s = try mul_n(try mul_n(r, rrn), d);
+            try Big::add_mod(s.d, s.d, e.d, cn.d, k);
+            s = try mul_n(s, try inverse_n(try mul_n(t, rrn)));
+            if (try zero(r) || try zero(s)) { continue; }
+            int end = try put_der(out, try put_der(out, at + 2, r), s);
+            try out[at] = 0x30; try out[at + 1] = (byte)(end - at - 2);
+            return end - at;
+        }
+        return 0;
+    }
+
     // Reads a DER whole number that must be from 1 to n - 1; returns where it ends.
     int order_number(const byte[] src, int at, int end, long[] r) {
         if (at + 2 > end || try src[at] != 2) { fail BadSignature; }
@@ -216,15 +355,8 @@ module Ec {
                     const byte[] sigs, int sig_at, int sig_n) {
         try use_curve(c);
         if (key_n != 1 + 2 * bytes || try keys[key_at] != 4) { fail BadSignature; }
-        EcPoint q;
-        try Big::load(keys, key_at + 1, bytes, q.x.d, k);
-        try Big::load(keys, key_at + 1 + bytes, bytes, q.y.d, k);
-        if (try Big::compare(q.x.d, cp.d, k) >= 0 || try Big::compare(q.y.d, cp.d, k) >= 0) { fail BadSignature; }
-        q.x = try mul(q.x, rrp); q.y = try mul(q.y, rrp); q.z = cone;
-        // on the curve at all?
-        Num side = try sub(try mul(q.x, q.x), try add(cone, try add(cone, cone)));
-        side = try add(try mul(side, q.x), cb);
-        if (!(try same(side, try mul(q.y, q.y)))) { fail BadSignature; }
+        EcPoint q = try point(keys, key_at + 1);
+        if (try zero(q.z)) { fail BadSignature; }
 
         int end = sig_at + sig_n;
         if (sig_n < 8 || try sigs[sig_at] != 0x30) { fail BadSignature; }
@@ -239,16 +371,8 @@ module Ec {
         try Big::load(digest, 0, ndigest < bytes ? ndigest : bytes, e.d, k);
         if (try Big::compare(e.d, cn.d, k) >= 0) { try Big::sub(e.d, e.d, cn.d, k); }
 
-        // 1 / s = s^(n - 2) modulo n
-        Num power = cn;
-        power.d[0] -= 2;                            // n is odd and its lowest digit is not 1 on either curve
-        Num sm = try mul_n(s, rrn);
-        Num w = sm;
+        Num w = try inverse_n(try mul_n(s, rrn));
         int top = bytes * 8 - 1;
-        for (int i = top - 1; i >= 0; i--) {
-            w = try mul_n(w, w);
-            if (try bit(power, i) == 1) { w = try mul_n(w, sm); }
-        }
         Num u1 = try mul_n(e, w); Num u2 = try mul_n(r, w);
 
         EcPoint both = try plus(g, q);

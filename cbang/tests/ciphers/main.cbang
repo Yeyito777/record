@@ -50,6 +50,28 @@ module Test {
         try check(n, n);
     }
 
+    void gcm() {
+        byte tag[16];
+        try part(a);
+        GcmKey k = try Gcm::key(a, 0);
+        try part(d);
+        int nx = try part(b); int n = try part(c); int w = try part(want);
+        for (int i = 0; i < n; i++) { try got[i] = try c[i]; }
+        try Gcm::seal(k, d, b, nx, got, 0, n, tag);
+        for (int i = 0; i < 16; i++) { try got[n + i] = try tag[i]; }
+        try check(n + 16, w);
+        int hit = rand() & 32767;
+        while (hit >= n + 8) { hit -= n + 8; }
+        try got[hit] = (byte)(got[hit] ^ 4);
+        bool noticed = false;
+        Gcm::open(k, d, b, nx, got, 0, n, got, n, 8) catch (e) { noticed = e == BadTag; }
+        if (noticed) { good++; } else { bad++; print("WRONG: a change was not noticed"); }
+        try got[hit] = (byte)(got[hit] ^ 4);
+        try Gcm::open(k, d, b, nx, got, 0, n, got, n, 8);
+        for (int i = 0; i < n; i++) { try want[i] = try c[i]; }
+        try check(n, n);
+    }
+
     void one() {
         if (kind <= 4) { try sha(kind == 1 ? SHA256 : kind == 2 ? SHA384 : kind == 3 ? SHA512 : SHA1); }
         else if (kind == 5) {
@@ -57,6 +79,16 @@ module Test {
             try Hmac::of(a, k, b, 0, n, got, 0);
             try check(32, w);
         } else if (kind == 6) { try aead(); }
+        else if (kind == 8) { try gcm(); }
+        else if (kind == 9) {
+            int key[8]; int nonce[4]; int k[8];
+            try part(a); try part(b); try part(want);
+            for (int i = 0; i < 8; i++) { try key[i] = try get_int(a, i * 4); }
+            for (int i = 0; i < 4; i++) { try nonce[i] = try get_int(b, i * 4); }
+            try Aead::longer(key, nonce, k);
+            for (int i = 0; i < 8; i++) { try put_int(got, i * 4, k[i]); }
+            try check(32, 32);
+        }
         else {
             try part(a); int n = try part(b); int w = try part(want);
             try Hmac::expand(a, b, n, got, w);

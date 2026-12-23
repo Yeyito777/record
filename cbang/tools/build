@@ -1,0 +1,14 @@
+#!/bin/sh
+# Runs a build, such as `tools/build cbang apply DIR`, when it is its turn: at most two at
+# once on this computer over all checkouts of dc, and with three compilers each.
+export CBANG_JOBS="${CBANG_JOBS:-3}"
+d="${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-builds"
+mkdir -p "$d"
+while :; do
+    for i in 1 2; do
+        flock -n -E 75 -o "$d/$i" "$@"
+        r=$?
+        [ $r = 75 ] || exit $r
+    done
+    sleep 0.3
+done

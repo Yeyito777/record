@@ -1,5 +1,5 @@
 module Test {
-    byte all[4000000]; int at; int good; int bad; int kind; int slowest; int num;
+    byte all[4000000]; int at; int good; int bad; int kind; long spent; int num;
     byte a[1000]; byte b[1000]; byte c[1000]; byte d[1000]; byte want[1000]; byte got[1000]; byte how[8];
 
     int part(byte[] dst) {
@@ -26,6 +26,29 @@ module Test {
             try check(try same32(got, want));
             return;
         }
+        if (kind == 5) {
+            try part(a); try part(b); try part(c); try part(want); try part(d);
+            try Ec::public(a, 0, got, 0);
+            bool same = true;
+            for (int i = 0; i < 65; i++) { same = same && try got[i] == try b[i]; }
+            try check(same);
+            long before = time_us();
+            try Ec::shared(a, c, 0, got);
+            spent += time_us() - before;
+            try check(try same32(got, want));
+            int n = try Ec::sign(a, d, got, 0);
+            bool signed = true;
+            Ec::verify(P256, b, 0, 65, d, 32, got, 0, n) catch { signed = false; }
+            try check(signed);
+            try d[3] = (byte)(d[3] ^ 1);
+            Ec::verify(P256, b, 0, 65, d, 32, got, 0, n) catch (e) { signed = e != BadSignature; }
+            try check(!signed);
+            try c[60] = (byte)(c[60] ^ 1);
+            bool refused = false;
+            Ec::shared(a, c, 0, got) catch (e) { refused = e == BadKey; }
+            try check(refused);
+            return;
+        }
         try part(how);
         bool ok = true;
         if (kind == 2) {
@@ -44,7 +67,7 @@ module Test {
     pub void begin() { try asset_read("cases.bin", all); }
     pub void step() {
         kind = try all[at];
-        if (kind == 0) { print("keys:", good, "right,", bad, "wrong"); quit(); return; }
+        if (kind == 0) { print("agreeing on a key takes", spent / 40, "us"); print("keys:", good, "right,", bad, "wrong"); quit(); return; }
         at++;
         one() catch (e) { print("WRONG kind", kind, "case", num, e); print("keys: stopped"); quit(); return; }
     }

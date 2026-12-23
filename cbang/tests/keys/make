@@ -17,6 +17,12 @@ for i in range(60):
     if i == 1: theirs = b"\xe0" + b"\xff" * 30 + b"\x7f"          # not reduced: stands for a small number
     if i == 2: theirs = theirs[:31] + bytes([theirs[31] | 128])     # the top bit is to be ignored
     case(1, a, A.public_key().public_bytes(*raw), theirs, A.exchange(x25519.X25519PublicKey.from_public_bytes(theirs)))
+P = ec.SECP256R1(); point = ser.Encoding.X962, ser.PublicFormat.UncompressedPoint
+N256 = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+for i in range(40):                                                 # secrets, public keys and what two agree on, on P-256
+    a, b = ([1, 2, 3, N256 - 1, N256 - 2, 16, 1 << 255][i] if i < 7 else r.randrange(1, N256) for _ in "ab")
+    A = ec.derive_private_key(a, P); B = ec.derive_private_key(b, P)
+    case(5, a.to_bytes(32, "big"), A.public_key().public_bytes(*point), B.public_key().public_bytes(*point), A.exchange(ec.ECDH(), B.public_key()), r.randbytes(32))
 H = [hashes.SHA256(), hashes.SHA384(), hashes.SHA512()]
 D = [hashlib.sha256, hashlib.sha384, hashlib.sha512]
 for c, curve in enumerate((ec.SECP256R1(), ec.SECP384R1())):

@@ -238,9 +238,9 @@ module Hmac {
 
     // HKDF-Expand, for the up to 32 bytes this program ever asks for at once.
     pub void expand(const byte[] key, const byte[] info, int ninfo, byte[] dst, int n) {
-        byte text[256];
+        byte text[1024];
         byte out[32];
-        if (n > 32 || ninfo > 255) { fail TooBig; }
+        if (n > 32) { fail TooBig; }
         for (int i = 0; i < ninfo; i++) { try text[i] = try info[i]; }
         try text[ninfo] = 1;
         try of(key, 32, text, 0, ninfo + 1, out, 0);
