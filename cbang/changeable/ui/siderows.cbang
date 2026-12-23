@@ -36,7 +36,7 @@ module SideRows {
     pub byte seek[256]; pub int nseek;          // only what has this in its name is listed, if anything
     int built; Channel@ built_chat; bool stirred = true;
 
-    Leaf leaves[*]; Channel@ groups[*]; Direct directs[*]; Leaf hits[*];
+    Leaf leaves[*]; Channel@ groups[*]; Direct directs[*]; Leaf hits[*]; Guild@ places[*];
     byte words[2048];
 
     pub void stir() { stirred = true; Model::changed++; }
@@ -343,23 +343,29 @@ module SideRows {
             try home(named);
             if (named && server == HOME) { try resize(directs, 0); try chats(1); } else { try lay_out(1, 0); }
         }
-        for (int i = 0; i < len(Folders::items); i++) {
-            Item t = try Folders::items[i];
-            if (t.kind != ROW_SERVER) { continue; }
-            named = try has(try Store::get(t.name, words, 0, len(words)));
-            bool all = named && server == t.id;
+        try resize(places, 0);                              // servers in Discord's order, as they are from many folders
+        for (Guild@ g in Guild) {
+            try push(places, g);
+            int j = len(places) - 1;
+            while (j > 0 && try g.place < try places[j - 1].place) { try places[j] = try places[j - 1]; j--; }
+            try places[j] = g;
+        }
+        for (int i = 0; i < len(places); i++) {
+            Guild@ g = try places[i];
+            named = try has(try Store::get(try g.name, words, 0, len(words)));
+            bool all = named && server == try g.id;
             try resize(leaves, 0); try resize(groups, 0);
-            if (all) { try leaves_of(t.guild); }
+            if (all) { try leaves_of(g); }
             for (int k = 0; !all && k < len(hits); k++) {
                 Leaf l = try hits[k];
-                if (try l.c.guild != t.guild) { continue; }
+                if (try l.c.guild != g) { continue; }
                 try leaf(l.c, true);
                 Channel@ up = try l.c.sort == SORT_THREAD ? try Model::channel(try l.c.parent) : null;
                 if (alive(up) && try listed(up)) { try leaf(up, false); }
             }
             if (!named && len(leaves) == 0) { continue; }
-            try one(t.guild, 0, named);
-            if (len(leaves) > 0) { try branch(t.guild, 0); }
+            try one(g, 0, named);
+            if (len(leaves) > 0) { try branch(g, 0); }
         }
     }
 }
