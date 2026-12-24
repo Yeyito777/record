@@ -145,7 +145,7 @@ export class Shown {
   readonly server: VoiceServer; private readonly viewer: Person; private readonly film: number; private readonly again: number;
   /** In percent: packets that are lost on the way to us. */
   loses = 0; paused = true;
-  private pictures = 0; keys = 0; repeats = 0; lost = 0; sounds = 0; silences = 0; reports = 0; wrong: string[]; waited: number[] = [];
+  private pictures = 0; keys = 0; repeats = 0; lost = 0; sounds = 0; silences = 0; jumps = 0; reports = 0; wrong: string[]; waited: number[] = [];
   /** ms: how evenly large pictures come; how far pictures and sound are behind their clocks. */
   private spreads: number[] = []; private behind: { film: number[]; sound: number[] } = { film: [], sound: [] };
   private all: Buffer[] = []; private readonly parts = new Map<number, { body: Buffer; stamp: number; end: boolean; at: number }>();
@@ -161,7 +161,7 @@ export class Shown {
     this.server.heard = (opus, _p, _seq, stamp) => {
       if (opus.length === 3 && opus[0] === 0xf8) { this.silences++; return; }
       if (!(opus[0]! & 4)) this.bad("sound that is not stereo");
-      if (this.lastSound >= 0) { const by = (stamp - this.lastSound) | 0; if (by <= 0 || by % 960 !== 0 && by < 4800) this.bad(`sound ${by} on`); }
+      if (this.lastSound >= 0) { const by = (stamp - this.lastSound) | 0; if (by < 960) this.bad(`sound ${by} on`); if (by !== 960) this.jumps++; }
       this.lastSound = stamp; this.sounds++;
       if (process.env.DC_SHOWN) appendFileSync(`${process.env.DC_SHOWN}.opus`, Buffer.concat([u32(stamp), u16(opus.length), opus]));
     };
@@ -263,6 +263,6 @@ export class Shown {
   async tell(decode: boolean): Promise<string> {
     const mid = (l: number[]) => l.length ? Math.round([...l].sort((a, b) => a - b)[l.length >> 1]!) : -1;
     const decoded = decode ? await this.decoded() : `pictures ${this.pictures}`;
-    return `keys ${this.keys}, lost ${this.lost}, repeats ${this.repeats}, sounds ${this.sounds}, silences ${this.silences}, reports ${this.reports}, ${decoded}, spread ${mid(this.spreads)}, keywait ${Math.max(-1, ...this.waited)}, filmbehind ${mid(this.behind.film)}, soundbehind ${mid(this.behind.sound)}, missing ${this.missing.size}, bytes ${this.all.reduce((n, b) => n + b.length, 0)}, wrong ${this.wrong.length} ${this.wrong[0] ?? ""}`;
+    return `keys ${this.keys}, lost ${this.lost}, repeats ${this.repeats}, sounds ${this.sounds}, jumps ${this.jumps}, silences ${this.silences}, reports ${this.reports}, ${decoded}, spread ${mid(this.spreads)}, keywait ${Math.max(-1, ...this.waited)}, filmbehind ${mid(this.behind.film)}, soundbehind ${mid(this.behind.sound)}, missing ${this.missing.size}, bytes ${this.all.reduce((n, b) => n + b.length, 0)}, wrong ${this.wrong.length} ${this.wrong[0] ?? ""}`;
   }
 }

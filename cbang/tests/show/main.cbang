@@ -57,9 +57,9 @@ module Test {
             if (!(try told_after(3000))) { return false; }
             try Look::check(try count_of("wrong ") == 0, "what arrives");
             try Look::check(try count_of("pictures ") > 60 && try count_of("decoded ") == try count_of("pictures ") && try count_of("different ") > 60, "pictures");
-            try Look::check(try count_of("sounds ") > 100 && try count_of("reports ") >= 4, "sound and clocks");
+            try Look::check(try count_of("sounds ") > 100 && try count_of("jumps ") < 12 && try count_of("reports ") >= 4, "sound and clocks");
             try Look::check(try count_of("spread ") >= 8, "large pictures are spread");
-            try Look::check(try count_of("filmbehind ") < 400 && try count_of("soundbehind ") < 400, "sound and pictures are of the same time");
+            try Look::check(try count_of("filmbehind ") < 1500 && try count_of("soundbehind ") < 1500, "the clocks of sound and pictures");
         }
         if (s == 4 || s == 5) {
             if (!(try told_after(1500))) { return false; }

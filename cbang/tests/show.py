@@ -65,10 +65,13 @@ def ogg(packets, path):
     with open(path, 'wb') as f:
         f.write(page(2, 0, 0, b'OpusHead\1\2' + struct.pack('<HIhB', 0, RATE, 0, 0))); f.write(page(0, 0, 1, b'OpusTags' + struct.pack('<I', 2) + b'dc' + struct.pack('<I', 0)))
         for i, p in enumerate(packets): f.write(page(4 if i == len(packets) - 1 else 0, (i + 1) * 960, i + 2, p))
-def apart(x):
-    """By how many dB the tone of the program is louder than all else, for each tenth of a second in which there is one."""
-    w = RATE // 10; at = np.arange(w // 2 + 1) * 10; tone = np.abs(at - 1000) < 60; e = np.array([np.abs(np.fft.rfft(x[i: i + w] * np.hanning(w))) ** 2 for i in range(0, len(x) - w, w)])
-    a = e[:, tone].sum(1); return (10 * np.log10((a + 1e-9) / (e[:, ~tone].sum(1) + 1e-9)))[a > 100]
+def rest(x):
+    """What is left without the tone of the program."""
+    f = np.fft.rfft(x); f[np.abs(np.fft.rfftfreq(len(x), 1 / RATE) - 1000) < 80] = 0; return np.fft.irfft(f, len(x)).astype('f4')
+def alike(x, s):
+    """How alike s is to the piece of x that is most like it (1: the same)."""
+    m = 1 << int(np.ceil(np.log2(len(x) + len(s)))); k = np.fft.irfft(np.fft.rfft(x, m) * np.conj(np.fft.rfft(s, m)), m)[: len(x) - len(s) + 1]
+    c = np.cumsum(np.r_[0, x.astype('f8') ** 2]); e = np.maximum(c[len(s):] - c[: len(k)], (s ** 2).sum() / 100); return float((k / np.sqrt((s.astype('f8') ** 2).sum() * e)).max())
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1)); dc = None
 try:
@@ -89,7 +92,8 @@ try:
     out = start('pw-cat', '-r', '--target', 'speakers', '-P', '{ stream.capture.sink=true }', '--raw', '--format', 'f32', '--rate', str(RATE), '--channels', '2', f'{home}/out.f32')
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=1000:sample_rate=48000:duration=6', '-af', 'volume=2', '-ac', '2', f'{home}/tone.wav'], check=True)
     dc.wait(2); player = start('pw-play', f'{home}/tone.wav'); dc.wait(4)
-    open(f'{home}/links.txt', 'w').write(ask('pw-link', '-l') + ask('pw-cli', 'ls', 'Node'))
+    links = ask('pw-link', '-l'); open(f'{home}/links.txt', 'w').write(links + ask('pw-cli', 'ls', 'Node'))
+    joined = re.findall(r'^dc-stream-\d+:input_F[LR]\n((?:  \|<- .*\n)*)', links, re.M); check(len(joined) == 2 and all(re.fullmatch(r'  \|<- pw-play:output_F[LR]\n', j) for j in joined), f'what is recorded: {joined}'); check(re.search(r'\|<- SDL', links), 'the call is not played')
     subprocess.run(['dwm', '-e', screen, 'screenshot', '-o', f'{home}/was.png'], stdout=subprocess.DEVNULL); dc.wait(4)
     out.send_signal(signal.SIGINT); told = trick('decodes'); print(' ', told); dc.type(b'/stream\r'); dc.wait(1); left = ask('pw-cli', 'ls', 'Node')
     check('wrong 0' in told and re.search(r'pictures (\d+), .*decoded \1,', told), 'what arrives'); check('dc-stream' not in left, 'the recorder is still there')
@@ -99,9 +103,10 @@ try:
     if len(packets) < 100: raise SystemExit(1)
     ogg(packets, f'{home}/got.ogg'); pcm = subprocess.run(['ffmpeg', '-v', 'error', '-i', f'{home}/got.ogg', '-ac', '1', '-ar', str(RATE), '-f', 'f32le', '-'], capture_output=True).stdout
     got = np.frombuffer(pcm, dtype='<f4'); heard = np.frombuffer(open(f'{home}/out.f32', 'rb').read()[:-4096], dtype='<f4'); heard = heard[: len(heard) // 2 * 2].reshape(-1, 2).mean(1)
-    ours, theirs = apart(got), apart(heard); clean, clean2 = np.mean(ours > 35), np.mean(theirs > 35)            # a gap, on a busy computer, is heard as a click
-    print(f'  only the program is heard in {clean:.0%} of {len(got) / RATE:.1f} s of the stream, and in {clean2:.0%} of what the speakers play')
-    check(clean > 0.7, 'more than the program in the sound of the stream'); check(clean2 < 0.4, 'the call was hardly heard here, so this proves nothing')
+    tone = np.convolve((got - rest(got)) ** 2, np.ones(4800) / 4800, 'same')[::4800]; words, out_of = rest(heard), rest(got)
+    pieces = [words[i: i + RATE // 2] for i in range(0, len(words) - RATE // 2, RATE // 2)]; pieces = [p for p in pieces if (p ** 2).mean() > 5e-4]; most = max((alike(out_of, p) for p in pieces), default=0)
+    print(f'  the program is heard for {(tone > 1e-3).sum() / 10:.1f} s; of {len(pieces)} pieces of the call from the speakers, the one most like something in the stream is {most:.2f} alike')
+    check((tone > 1e-3).sum() > 40, 'the program is not heard'); check(len(pieces) > 3, 'the call was hardly heard here, so this proves nothing'); check(most < 0.5, 'the call is in the sound of the stream')
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-sseof', '-1', '-f', 'h264', '-i', f'{home}/got.h264', '-frames:v', '1', f'{home}/seen.png'])
     if not os.path.exists(f'{home}/seen.png'): subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'h264', '-i', f'{home}/got.h264', '-update', '1', f'{home}/seen.png'])
     r = subprocess.run(['ffmpeg', '-hide_banner', '-i', f'{home}/seen.png', '-i', f'{home}/was.png', '-lavfi', '[1:v][0:v]scale=rw:rh[b];[0:v][b]ssim', '-f', 'null', '-'], capture_output=True, text=True).stderr; like = re.search(r'All:([\d.]+)', r)
