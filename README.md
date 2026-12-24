@@ -1,5 +1,7 @@
 # record
 
+**Archived on December 24, 2026.** Its place was taken by [dc](https://github.com/Yeyito777/dc), a rewrite in C!.
+
 A lean Discord, WhatsApp, and Instagram terminal client, inspired by Endcord and the Exocortex TUI stack.
 
 Current scope:
