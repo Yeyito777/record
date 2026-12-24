@@ -35,7 +35,8 @@ def by_rule(rule):
         if os.environ.get("TZ") != rule: os.environ["TZ"] = rule; time.tzset()
         return time.localtime(t).tm_gmtoff
     return ahead
-cases += [(rule, by_rule(rule)) for rule in RULES]
+def known(rule): os.environ["TZ"] = rule; time.tzset(); return time.tzname[0] not in ("UTC", "GMT", "")     # a Mac's C library does not take all of them
+cases += [(rule, by_rule(rule)) for rule in RULES if known(rule)]
 cases.append(("EST5EDT,0/0,J365/25", lambda t: -14400))     # RFC 8536: summer all year, where the C library is wrong around New Year
 out.extend(struct.pack("<i", len(cases)))
 for each in cases: case(*each)
