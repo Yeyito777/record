@@ -1,0 +1,186 @@
+// The WhatsApp account this device is linked to: who it is, the keys by which WhatsApp knows us, and what we
+// tell it of ourselves, which is word for word what the current client says through baileys.
+//
+//     try Linked::load();                      what is kept of it; the keys are made if there are none
+//     if (Linked::jid[0] != 0) ...             it is linked
+//     int n = try Linked::payload(dst);        what is said when connecting
+//     n = try Linked::code(ref, nref, dst);    what the QR code says
+//     try Linked::pair(node);                  the phone has accepted: checks it, keeps it and answers
+module Linked {
+    pub byte jid[128]; pub byte lid[128]; pub byte name[256];       // "4917...:3@s.whatsapp.net", "81...:3@lid"
+    pub byte secret[32]; pub byte public[32]; byte adv[32];
+    pub byte routing[1024]; pub int nrouting;                       // which of its servers WhatsApp wants us on, for the next time
+    pub int revision = REVISION;                                    // of WhatsApp's web page; Cable asks for the newest
+    pub const int REVISION = 1043857760;
+    bool loaded;
+
+    pub void load() {
+        byte all[600];
+        if (loaded) { return; }
+        fill(jid, 0); fill(lid, 0); fill(name, 0);
+        if (try Keep::read("wire.keys", all) == 96) { copy(secret, 0, all, 0, 32); copy(public, 0, all, 32, 32); copy(adv, 0, all, 64, 32); }
+        else {
+            try X25519::pair(secret, public); try System::random(adv, 0, 32);
+            copy(all, 0, secret, 0, 32); copy(all, 32, public, 0, 32); copy(all, 64, adv, 0, 32);
+            try Keep::write("wire.keys", all, 96);
+        }
+        nrouting = try Keep::read("wire.routing", routing);
+        int n = try Keep::read("wire.me", all);
+        if (n > 0) {
+            Field m = try Proto::whole(0, n);
+            try Proto::take(all, try Proto::field(all, m, 1), jid, 0); try Proto::take(all, try Proto::field(all, m, 2), lid, 0); try Proto::take(all, try Proto::field(all, m, 3), name, 0);
+        }
+        loaded = true;
+    }
+    pub void keep() {
+        int from = Proto::n; byte all[600];
+        try Proto::text(1, jid); try Proto::text(2, lid); try Proto::text(3, name);
+        int n = Proto::n - from; Proto::n = from;
+        copy(all, 0, Proto::b, from, n);
+        try Keep::write("wire.me", all, n);
+    }
+    pub void route(const byte[] src, int at, int n) {
+        if (n > len(routing) || n == nrouting && try Bytes::same(src, at, routing, 0, n)) { return; }
+        copy(routing, 0, src, at, n); nrouting = n;
+        try Keep::write("wire.routing", routing, n);
+    }
+    pub void unroute() { nrouting = 0; try Keep::remove("wire.routing"); }
+
+    // At logging out: everything, also what others have kept.
+    pub void forget() { loaded = false; fill(secret, 0); fill(adv, 0); fill(jid, 0); fill(lid, 0); fill(name, 0); nrouting = 0; try Signal::forget(); try Keep::forget(); }
+
+    // ---- what we say of ourselves ----
+
+    void version(byte[] dst) { try Bytes::put_number(dst, try Bytes::put(dst, 0, "2.3000."), revision); }
+
+    void big(int id, int v, int n) { byte b[4]; try put_int(b, 0, v); byte t[4]; for (int i = 0; i < n; i++) { try t[i] = try b[n - 1 - i]; } try Proto::bytes(id, t, 0, n); }
+
+    pub int payload(byte[] dst) {
+        int from = Proto::n; bool known = jid[0] != 0;
+        if (known) {
+            long user = 0; int i = 0;
+            while (try jid[i] >= '0' && try jid[i] <= '9') { user = user * 10 + try jid[i] - '0'; i++; }
+            try Proto::number(1, user);
+        }
+        try Proto::flag(3, known);                          // passive
+        int at = try Proto::open(5);                        // userAgent
+            try Proto::number(1, 14L);                      // web
+            int v = try Proto::open(2); try Proto::number(1, 2L); try Proto::number(2, 3000L); try Proto::number(3, revision); try Proto::close(v);
+            try Proto::text(3, "000"); try Proto::text(4, "000"); try Proto::text(5, "0.1"); try Proto::text(7, "Desktop"); try Proto::text(8, "0.1");
+            try Proto::number(10, 0L); try Proto::text(11, "en"); try Proto::text(12, "US");
+        try Proto::close(at);
+        at = try Proto::open(6); try Proto::number(4, 0L); try Proto::close(at);           // webInfo: in a browser
+        try Proto::number(12, 1L); try Proto::number(13, 1L);                               // on Wi-Fi, as the user wanted it
+        if (known) {
+            int colon = 0; int device = 0;
+            while (try jid[colon] != 0 && try jid[colon] != ':') { colon++; }
+            if (try jid[colon] == ':') { for (int i = colon + 1; try jid[i] >= '0' && try jid[i] <= '9'; i++) { device = device * 10 + try jid[i] - '0'; } }
+            try Proto::number(18, device);
+        }
+        else {
+            byte words[32]; byte hash[16];
+            try version(words); try md5(words, hash);
+            at = try Proto::open(19);                       // devicePairingData
+                try Signal::ready();
+                try big(1, Signal::registration, 4); byte five[] = { 5 }; try Proto::bytes(2, five, 0, 1); try Proto::bytes(3, Signal::identity, 0, 32);
+                try big(4, Signal::signed_id, 3); try Proto::bytes(5, Signal::signed_public, 0, 32); try Proto::bytes(6, Signal::signed_signature, 0, 64);
+                try Proto::bytes(7, hash, 0, 16);
+                int props = try Proto::open(8);
+                    try Proto::text(1, "Mac OS");
+                    int os = try Proto::open(2); try Proto::number(1, 10L); try Proto::number(2, 15L); try Proto::number(3, 7L); try Proto::close(os);
+                    try Proto::number(3, 1L); try Proto::flag(4, true);                     // Chrome, and all of the history
+                    int history = try Proto::open(5);
+                        try Proto::number(3, 10240L); try Proto::flag(4, true);
+                        for (int id = 6; id <= 15; id++) { if (id != 13) { try Proto::flag(id, id != 6 && id != 15); } }
+                    try Proto::close(history);
+                try Proto::close(props);
+            try Proto::close(at);
+        }
+        try Proto::flag(33, known);                         // pull
+        if (known) { try Proto::flag(41, false); }          // lidDbMigrated
+        int n = Proto::n - from; Proto::n = from;
+        if (n > len(dst)) { fail TooBig; }
+        copy(dst, 0, Proto::b, from, n);
+        return n;
+    }
+
+    // MD5 of a short text, for the name of the version.
+    void md5(const byte[] text, byte[] dst) {
+        int k[] = { 0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+                 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+                 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+                 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+                 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+                 0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+                 0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+                 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391 };
+        int turns[] = { 7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21 };
+        byte b[64]; int n = try Bytes::put(b, 0, text);
+        try b[n] = 128; try put_int(b, 56, n * 8);
+        int s[] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 }; int x = s[0]; int y = s[1]; int z = s[2]; int w = s[3];
+        for (int i = 0; i < 64; i++) {
+            int f = i < 16 ? y & z | ~y & w : i < 32 ? w & y | ~w & z : i < 48 ? y ^ z ^ w : z ^ (y | ~w);
+            int g = i < 16 ? i : i < 32 ? 5 * i + 1 & 15 : i < 48 ? 3 * i + 5 & 15 : 7 * i & 15;
+            int v = x + f + try k[i] + try get_int(b, 4 * g); int by = try turns[i / 16 * 4 + (i & 3)];
+            x = w; w = z; z = y;
+            y = y + (v << by | v >> 32 - by & (1 << by) - 1);
+        }
+        try put_int(dst, 0, s[0] + x); try put_int(dst, 4, s[1] + y); try put_int(dst, 8, s[2] + z); try put_int(dst, 12, s[3] + w);
+    }
+
+    // ---- linking ----
+
+    pub int code(const byte[] ref, int nref, byte[] dst) {
+        fill(dst, 0);
+        int n = try Bytes::put(dst, 0, "https://wa.me/settings/linked_devices#");
+        if (n + nref + 200 > len(dst)) { fail TooBig; }
+        copy(dst, n, ref, 0, nref); n += nref;
+        try Signal::ready();
+        try dst[n] = ','; n = try Base64::encode(public, 0, 32, dst, n + 1);
+        try dst[n] = ','; n = try Base64::encode(Signal::identity, 0, 32, dst, n + 1);
+        try dst[n] = ','; n = try Base64::encode(adv, 0, 32, dst, n + 1);
+        return try Bytes::put(dst, n, ",1");
+    }
+
+    // The iq with pair-success: the phone signed our key with the account's, and we sign that in turn.
+    pub void pair(int node) {
+        int said = try Nodes::child(node, "pair-success"); Part p = try Nodes::content(try Nodes::child(said, "device-identity"));
+        int device = try Nodes::child(said, "device");
+        if (p.n == 0 || device == 0) { fail BadNode; }
+        Field m = try Proto::whole(p.at, p.n);
+        Field details = try Proto::field(Nodes::b, m, 1); Field with = try Proto::field(Nodes::b, m, 2);
+        byte right[32]; byte pre[2]; int wrong = with.n ^ 32;
+        Mac h = try Hmac::start(SHA256, adv, 32);
+        if (try Proto::field(Nodes::b, m, 3).value == 1) { pre[0] = 6; pre[1] = 5; h = try Hmac::add(h, pre, 0, 2); }      // an account that Meta hosts
+        h = try Hmac::add(h, Nodes::b, details.at, details.n); try Hmac::finish(h, right, 0);
+        for (int i = 0; i < 32 && wrong == 0; i++) { wrong |= try right[i] ^ try Nodes::b[with.at + i]; }
+        if (wrong != 0) { fail BadNode; }
+
+        Field inner = try Proto::field(Nodes::b, details, 1); Field key = try Proto::field(Nodes::b, details, 2); Field sig = try Proto::field(Nodes::b, details, 3);
+        byte words[1024]; byte ours[64];
+        if (key.n != 32 || sig.n != 64 || inner.n > 900) { fail BadNode; }
+        words[0] = 6; words[1] = try Proto::field(Nodes::b, inner, 5).value == 1 ? (byte)5 : (byte)0;
+        copy(words, 2, Nodes::b, inner.at, inner.n); int n = 2 + inner.n;
+        copy(words, n, Signal::identity, 0, 32); n += 32;
+        if (!try XEdDSA::verify(Nodes::b, key.at, words, 0, n, Nodes::b, sig.at)) { fail BadNode; }
+        words[1] = 1; copy(words, n, Nodes::b, key.at, 32); n += 32;
+        try Signal::sign(words, 0, n, ours, 0);
+
+        // all of it is shown to others with the first message to each, and the phone gets it without the account's key
+        byte all[1200]; int from = Proto::n;
+        try Proto::bytes(1, Nodes::b, inner.at, inner.n); try Proto::bytes(2, Nodes::b, key.at, 32); try Proto::bytes(3, Nodes::b, sig.at, 64); try Proto::bytes(4, ours, 0, 64);
+        n = Proto::n - from; Proto::n = from; copy(all, 0, Proto::b, from, n);
+        try Keep::write("wire.account", all, n);
+        try Nodes::copy_of(try Nodes::attr(device, "jid"), jid); try Nodes::copy_of(try Nodes::attr(device, "lid"), lid);
+        try Nodes::copy_of(try Nodes::attr(try Nodes::child(said, "biz"), "name"), name);
+        try keep();
+
+        try Proto::bytes(1, Nodes::b, inner.at, inner.n); try Proto::bytes(3, Nodes::b, sig.at, 64); try Proto::bytes(4, ours, 0, 64);
+        n = Proto::n - from; Proto::n = from;
+        try Out::open("iq"); try Out::attr("to", "@s.whatsapp.net"); try Out::attr("type", "result"); try Out::attr_from("id", node, "id");
+            try Out::open("pair-device-sign"); try Out::open("device-identity"); try Out::attr_number("key-index", try Proto::field(Nodes::b, inner, 3).value);
+                try Out::bytes(Proto::b, from, n);
+            try Out::close(); try Out::close();
+        try Out::close();
+    }
+}

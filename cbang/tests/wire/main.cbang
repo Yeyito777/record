@@ -1,0 +1,115 @@
+// The connection to WhatsApp against the fake one of serve.ts, which also hears what the current client says to it
+// in the same story: linking, joining, being cut off, thrown out and turned away, and logging out.
+module Test {
+    int good; int bad; pub int stage; int since; byte b[8000000];
+    pub int opened; pub int closed; pub int answered; pub int heard;
+    Http@ h; int got; long slowest;
+
+    void check(bool right, const byte[] what) { if (right) { good++; } else { bad++; print("WRONG", what, "in stage", stage, "state", (int)Cable::state, Cable::ended, Cable::why, "odd", Cable::odd_ones, Cable::odd); } }
+    void next() { stage++; since = time_ms(); }
+
+    void ask(const byte[] method, const byte[] path, const byte[] body) {
+        h = try Hosts::open("web.whatsapp.com"); got = 0;
+        int n = try Bytes::length(body); copy(b, 0, body, 0, n); left = n; sent = 0;
+        try Web::start(h, method, path, "", n);
+    }
+    int left; int sent;
+    bool told() {
+        sent += try Web::body(h, b, sent, left - sent);
+        got += try Web::read(h, b, sent < left ? 1000 : got, len(b));
+        if (try h.state != HTTP_DONE && try h.state != HTTP_FAILED) { return false; }
+        try Web::close(h);
+        return true;
+    }
+
+    pub void begin() {
+        int n = try asset_read("truth.txt", b); int port = 0;
+        for (int i = 5; i < n && try b[i] != '\n'; i++) { port = port * 10 + try b[i] - '0'; }
+        copy(Hosts::via, "127.0.0.1"); Hosts::port = port;
+        try asset_read("root.bin", Noise::root);
+        Cable::every = 2000;
+        try Cable::join(); try check(Cable::state == CABLE_OFF, "nothing happens before linking");
+        try Cable::link(); since = time_ms();
+    }
+
+    pub void step() {
+        long from = time_us();
+        try Cable::step();
+        long took = time_us() - from; if (took > slowest) { slowest = took; worst = stage; }
+        if (time_ms() - since > 25000) { try check(false, "it takes too long"); stage = 20; since = time_ms(); }
+        CableState s = Cable::state;
+        switch (stage) {
+            case 0: {
+                if (s != CABLE_SCAN) { return; }
+                int still = Cable::code_at - time_ms();
+                try check(still > 59000 && still <= 60000, "the first code is good for a minute");
+                try check(try Bytes::has(Cable::code, 60, "https://wa.me/settings/linked_devices#2@one/+=,"), "the first code");
+                Cable::code_at = time_ms(); try next();
+            }
+            case 1: {
+                if (!try Bytes::has(Cable::code, 60, "#2@two,")) { return; }
+                int still = Cable::code_at - time_ms();
+                try check(still > 19000 && still <= 20000, "the second for 20 s");
+                try ask("POST", "/test/scan", Cable::code); try next();
+            }
+            case 2: { if (try told()) { try next(); } }
+            case 3: {
+                if (s != CABLE_ON) { return; }
+                try check(try Bytes::has(Linked::jid, 40, "4915112345678:7@s.whatsapp.net") && try Bytes::has(Linked::lid, 40, "81234567890123:7@lid"), "who we are");
+                byte other[128]; int n = try Signal::phone_of(Linked::lid, other);
+                try check(n == 30 && try Bytes::same(other, 0, Linked::jid, 0, n), "our two names belong together");
+                try check(opened == 1 && closed == 0 && Cable::ended == 515, "opened"); try next();
+            }
+            case 4: {
+                if (s != CABLE_WAITING) { return; }
+                int still = Cable::next - time_ms();
+                try check(still > 700 && still <= 1200 && Cable::ended == 428 && closed == 1 && opened == 1, "cut off"); try next();
+            }
+            case 5: { if (s != CABLE_REPLACED) { return; } try check(Cable::ended == 440 && opened == 2 && closed == 2 && heard == 18 && answered == 1 && Cable::odd_ones == 1, "replaced"); try next(); try Cable::link(); }
+            case 6: { if (s != CABLE_ON) { return; } try check(opened == 3 && Cable::ended == 405, "again after 405"); try Cable::leave(); try next(); }
+            case 7: {
+                if (s != CABLE_OFF) { return; }
+                try check(Linked::jid[0] == 0 && try Keep::size("wire.keys") < 0 && try Keep::size("wire.account") < 0 && try Keep::size("signal") < 0, "all is forgotten");
+                try Cable::link(); try next();
+            }
+            case 8: { if (s != CABLE_LOGGED_OUT) { return; } try check(Cable::ended == 401, "thrown out"); try Cable::leave(); try ask("POST", "/test/bad", ""); try next(); }
+            case 9: { if (try told()) { try Cable::link(); try next(); } }
+            case 10: { if (s != CABLE_WAITING) { return; } try check(Cable::why == BadNoise && Cable::code[0] == 0, "somebody else than WhatsApp"); try Cable::stop(); try next(); stage = 20; }
+            case 20: { try ask("GET", "/test/told", ""); try next(); }
+            case 21: {
+                if (!try told()) { return; }
+                int at = 0;
+                for (int i = 0; i <= got; i++) {
+                    if (i < got && try b[i] != '\n') { continue; }
+                    byte line[1000]; int n = i - at < 999 ? i - at : 999; try Bytes::move(line, 0, b, at, n);
+                    if (n > 6 && try Bytes::same(line, 0, "right ", 0, 6)) { for (int k = 6; k < n; k++) { said = said * 10 + try line[k] - '0'; } good += said; }
+                    else { if (n > 5 && try Bytes::same(line, 0, "WRONG", 0, 5)) { bad++; } print(line); }
+                    at = i + 1;
+                }
+                if (said == 0) { bad++; print("WRONG: nothing was told"); }
+                print("the longest step:", slowest, "us in stage", worst);
+                print("wire:", good, "right,", bad, "wrong"); quit();
+            }
+            default: { }
+        }
+    }
+    int said; int worst;
+}
+module Back : Hears(1) {
+    bool heard(int node) {
+        if (try Nodes::is(node, "x-bad")) { fail NotFound; }
+        if (try Nodes::is(node, "x-ask")) { try Out::open("iq"); try Cable::ask(ASKED_OTHER, 9L); try Out::attr("xmlns", "x"); try Out::close(); return true; }
+        if (!try Nodes::is(node, "x-back")) { return false; }
+        Part p = try Nodes::content(node); Test::heard++;
+        try Out::open("x-here"); try Out::attr_from("id", node, "id"); try Out::bytes(Nodes::b, p.at, p.n); try Out::close();
+        return true;
+    }
+    void answered(Asked what, long about, int node) {
+        Test::answered++;
+        try Out::open("x-got"); try Out::attr_number("about", about); try Out::attr_from("value", try Nodes::child(node, "x-answer"), "value"); try Out::close();
+    }
+    void opened() { Test::opened++; }
+    void closed() { Test::closed++; }
+}
+void init() { try Test::begin(); }
+void tick() { Test::step() catch (e) { print("wire: stopped", e, "in stage", Test::stage); quit(); } }

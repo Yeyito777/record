@@ -1,0 +1,544 @@
+// The connection to WhatsApp: linking this device, joining, staying joined, and coming back after it was cut.
+// It does what baileys does, in the same order and at the same times, and what the current client adds to that.
+//
+//     try Cable::step();                       each tick
+//     try Cable::join();                       connects if an account is linked, or with `link` to link one:
+//     try Cable::link();                       Cable::code is then what the QR code says, a new one now and then
+//
+//     module X : Hears(20) { ... }             is told of every node that comes, and of the answers to its questions:
+//
+//     try Out::open("iq"); try Cable::ask(ASKED_PROPS, 0L); try Out::attr("to", "@s.whatsapp.net"); ...; try Out::close();
+//
+// `ask` writes the id. The answer comes to `answered` once, with node 0 if there was none in a minute or the
+// connection was cut; it may be an "error" (Nodes::child). Nothing is sent before Keep has all that was written
+// until then on the disk, so an answer to WhatsApp is never ahead of what we remember.
+enum CableState { CABLE_OFF,
+    CABLE_VERSION, CABLE_JOINING,               // asking which version the web page has; connecting
+    CABLE_SCAN,                                 // `code` is to be scanned
+    CABLE_ON, CABLE_WAITING,                    // connected; will try again at `next`
+    CABLE_LOGGED_OUT, CABLE_REPLACED }          // the account has thrown us out; another client uses this link. Both only end with `leave`
+
+enum Asked { ASKED_COUNT, ASKED_UPLOAD, ASKED_ACTIVE, ASKED_DIGEST, ASKED_PING,
+    ASKED_OTHER }
+
+registry Hears {
+    bool heard(int node);                       // true: nobody else needs to see it
+    void answered(Asked what, long about, int node);
+    void opened(); void closed();
+}
+
+struct Question { int number; Asked what; long about; int until; }
+
+module Cable {
+    const int MINUTE = 60000;
+    pub int every = 30000;                                  // from one ping to the next
+    pub CableState state; pub Error why; pub int ended;     // what the last connection ended with: baileys' numbers
+    pub byte code[1024]; pub bool scanned;                  // the phone has accepted it
+    pub int next; int attempt;                              // when to try again, and which time that is
+    pub bool caught_up;                                     // all that happened while we were away has come
+    pub Error odd; pub int odd_ones;                        // the last node that somebody could not make sense of, and how many
+
+    Http@ page; int asked_at; int version_at; bool versioned;
+    Socket@ w; int since; bool shaking; bool through;       // through: the handshake is over
+    byte came[16777216]; int at; int n;                     // from the network: [at, n) is not looked at yet
+    Inflater@ z; byte packed[65536]; bool inside; bool deflated;
+    byte hand[3000]; int nhand;                             // the handshake's own messages
+    int out_at; int out_end; int frame_end;                 // in Out::b: where what goes out now is, and its end with all
+    int heard_at; int ping_at;
+    byte prefix[16]; int epoch; Question questions[*];
+    int refs[16]; int nrefs; byte ref[4096]; int turn; pub int code_at;
+    long ahead;                                             // of the server's clock over ours, in ms
+    int want; int tries; int upload_at; int upload_until; bool uploading; bool opening;
+    bool draining; int drain_at; int batches; int in_batch; int empty_ones;
+
+    pub bool joined() { return state == CABLE_ON; }
+    // On its way to being connected.
+    pub bool busy() { return state == CABLE_VERSION || state == CABLE_JOINING || state == CABLE_WAITING; }
+
+    // ---- beginning and ending ----
+
+    pub void join() {
+        try Linked::load();
+        if (Linked::jid[0] != 0) { try link(); }
+    }
+    pub void link() {
+        if (state != CABLE_OFF && state != CABLE_LOGGED_OUT && state != CABLE_REPLACED) { return; }
+        try Linked::load(); try Signal::ready();
+        attempt = 0; versioned = false; scanned = false;
+        try version();
+    }
+    // Without logging out.
+    pub void stop() { try cut(1000); try hang_up(); state = CABLE_OFF; }
+
+    // Logs this device out and forgets the account.
+    pub void leave() {
+        if (state == CABLE_ON) {
+            try Out::tidy();
+            try Out::open("iq"); try Out::attr("to", "@s.whatsapp.net"); try Out::attr("type", "set"); try id(ASKED_OTHER, 0L); try Out::attr("xmlns", "md");
+                try Out::open("remove-companion-device"); try Out::attr("jid", Linked::jid); try Out::attr("reason", "user_initiated"); try Out::close();
+            try Out::close();
+            try Keep::remove("wire.me");
+            leaving = time_ms() + 5000;                     // it is gone once this is out
+            return;
+        }
+        try left();
+    }
+    int leaving;
+    void left() { leaving = 0; try stop(); try Linked::forget(); }
+
+    void hang_up() { if (alive(page)) { try Web::close(page); } page = null; }
+
+    void cut(int with) {
+        bool was = state == CABLE_ON;
+        if (alive(w)) { try Ws::close(w, with); }
+        w = null; at = 0; n = 0; inside = false; shaking = false; through = false; code[0] = 0; nrefs = 0; opening = false; uploading = false; want = 0; upload_at = 0; draining = false; caught_up = false;
+        nhand = 0; out_at = 0; out_end = 0; frame_end = 0;
+        try Out::forget();
+        state = CABLE_OFF;
+        while (len(questions) > 0) { Question q = try questions[0]; try resize_down(0); if ((int)q.what >= (int)ASKED_OTHER) { try tell(q, 0); } }
+        if (was) { for (int i = 0; i < Hears::count; i++) { try Hears::closed(i); } }
+    }
+    void resize_down(int i) { for (int k = i + 1; k < len(questions); k++) { try questions[k - 1] = try questions[k]; } try resize(questions, len(questions) - 1); }
+
+    // The connection has ended, with one of baileys' numbers, and what that means for us.
+    void over(int with, Error e) {
+        ended = with; why = e;
+        bool leave_now = leaving != 0;
+        try cut(1000);
+        if (leave_now) { try left(); return; }
+        if (with == 401) { state = CABLE_LOGGED_OUT; return; }
+        if (with == 440) { state = CABLE_REPLACED; return; }
+        if (with == 405) { versioned = false; try Linked::unroute(); try Keep::save(); }
+        int wait = 1000;
+        for (int i = 0; i < attempt && wait < 30000; i++) { wait = wait * 2; }
+        if (wait > 30000) { wait = 30000; }
+        wait = wait * (800 + rand() % 401) / 1000;
+        if (wait > 30000) { wait = 30000; }
+        if (with == 515 && attempt == 0) { wait = 0; }      // it asks for that after linking
+        attempt++;
+        next = time_ms() + wait;
+        state = CABLE_WAITING;
+    }
+
+    // ---- which version the web page has ----
+
+    void version() {
+        state = CABLE_VERSION; asked_at = time_ms(); n = 0;
+        page = Hosts::open("web.whatsapp.com") catch (e) { if (e == OutOfBudget) { fail e; } page = null; return; }
+        try Web::start_as(page, "GET /sw.js HTTP/1.1\nhost: web.whatsapp.com\nconnection: keep-alive\nsec-fetch-site: none\nuser-agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\naccept: */*\naccept-language: *\nsec-fetch-mode: cors\naccept-encoding: gzip, deflate\n");
+    }
+    void versioning() {
+        if (alive(page)) {
+            n += try Web::read(page, came, n, len(came));
+            HttpState s = try page.state;
+            if (s != HTTP_DONE && s != HTTP_FAILED && n < len(came) && time_ms() - asked_at < 20000) { return; }
+            int r = s == HTTP_DONE && try page.status == 200 ? try revision() : 0;
+            Linked::revision = r > 0 ? r : Linked::REVISION;
+        }
+        try hang_up();
+        versioned = true; version_at = time_ms(); n = 0;
+        try connect();
+    }
+    // The number after "client_revision": in came[0 .. n), with or without backslashes before the quotes.
+    int revision() {
+        byte word[32]; copy(word, "\"client_revision");
+        for (int i = 0; i + 20 < n; i++) {
+            if (try came[i] != '"' || !try Bytes::same(came, i, word, 0, 16)) { continue; }
+            int k = i + 16;
+            if (try came[k] == '\\') { k++; }
+            if (try came[k] != '"' || try came[k + 1] != ':') { continue; }
+            k += 2;
+            while (k < n && (try came[k] == ' ' || try came[k] == '\n' || try came[k] == '\t')) { k++; }
+            int v = 0;
+            while (k < n && try came[k] >= '0' && try came[k] <= '9' && v < 200000000) { v = v * 10 + try came[k] - '0'; k++; }
+            if (v > 0) { return v; }
+        }
+        return 0;
+    }
+
+    // ---- joining ----
+
+    void connect() {
+        try cut(1000);
+        state = CABLE_JOINING; since = time_ms();
+        byte four[4]; try System::random(four, 0, 4); fill(prefix, 0);
+        int k = try Bytes::put_number(prefix, 0, four[0] << 8 | four[1]); try prefix[k] = '.'; k = try Bytes::put_number(prefix, k + 1, four[2] << 8 | four[3]); try prefix[k] = '-';
+        epoch = 1;
+        w = Hosts::socket_as("web.whatsapp.com", "GET /ws/chat HTTP/1.1\nSec-WebSocket-Version: 13\nSec-WebSocket-Key: ",
+                "\nConnection: Upgrade\nUpgrade: websocket\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\nOrigin: https://web.whatsapp.com\nHost: web.whatsapp.com\n") catch (e) {
+            if (e == OutOfBudget) { fail e; }
+            try over(408, e);
+            return;
+        }
+    }
+
+    // The first message, with what must stand in front of all: where WhatsApp wants us, if it said so, and which protocol this is.
+    void greet() {
+        byte m[200]; int many = try Noise::begin(m);
+        nhand = 0;
+        if (Linked::nrouting > 0) {
+            byte ed[] = { 'E', 'D', 0, 1 };
+            copy(hand, 0, ed, 0, 4); try Bytes::put24(hand, 4, Linked::nrouting); copy(hand, 7, Linked::routing, 0, Linked::nrouting); nhand = 7 + Linked::nrouting;
+        }
+        byte wa[] = { 'W', 'A', 6, 3 };
+        copy(hand, nhand, wa, 0, 4); nhand += 4;
+        try hand_over(m, many);
+        shaking = true; since = time_ms();
+    }
+    void hand_over(const byte[] m, int many) {
+        try Bytes::put24(hand, nhand, many); copy(hand, nhand + 3, m, 0, many); nhand += 3 + many;
+        try Ws::send_bytes(w, hand, 0, nhand);
+        nhand = 0;
+    }
+
+    void shake() {
+        if (Noise_heard) {
+            if (!try Noise::step(Linked::secret, Linked::public)) { return; }
+            byte said[2000]; byte m[2200];
+            try hand_over(m, try Noise::finish(said, try Linked::payload(said), m));
+            shaking = false; through = true; Noise_heard = false;
+            heard_at = time_ms(); ping_at = heard_at + every;
+            return;
+        }
+        if (try whole()) {
+            int many = try Bytes::get24(came, at);
+            try Noise::heard(came, at + 3, many);
+            at += 3 + many; Noise_heard = true;
+        }
+    }
+    bool Noise_heard;
+
+    // ---- each tick ----
+
+    pub void step() {
+        try Keep::step();
+        int now = time_ms();
+        if (state == CABLE_VERSION) { try versioning(); return; }
+        if (state == CABLE_WAITING && now - next >= 0) {
+            if (!versioned || now - version_at >= 6 * 60 * MINUTE) { try version(); } else { try connect(); }
+            return;
+        }
+        if (!alive(w)) { return; }
+        going() catch (e) {
+            if (e == OutOfBudget) { fail e; }
+            if (alive(w)) { try over(500, e); }
+        }
+    }
+
+    void going() {
+        int now = time_ms();
+        try Out::tidy();
+        try receive();
+        SocketState s = try w.state;
+        if (s == WS_ASKING) { if (now - since > 20000) { try over(408, CutOff); } return; }
+        if (s == WS_OPEN && !shaking && !through) { try greet(); }
+        if (shaking) { try shake(); if (shaking && now - since > 20000) { try over(408, CutOff); return; } }
+        if (through) {
+            long until = time_us() + 1000; big = false;
+            for (int k = 0; k < 100 && through && !big && try whole() && time_us() < until; k++) {
+                int many = try Bytes::get24(came, at);
+                try Noise::open(came, at + 3, many);
+                heard_at = now; big = many > 100000;
+                int from = at + 3; at += 3 + many;
+                try listen(from, many - 16);
+            }
+        }
+        if (!alive(w)) { return; }
+        if (try w.state == WS_CLOSED && !try whole()) {     // what it said last has been heard
+            Error e = try w.why; int refused = try w.h.status;
+            try over(s == WS_CLOSED && e == Refused ? refused >= 400 ? refused : 500 : through || shaking ? 428 : e == CutOff ? 408 : 500, e);
+            return;
+        }
+        if (through) { try times(now); }
+        if (through && alive(w) && !big) { try send(); }
+    }
+
+    bool big;                                               // one that long is enough for a tick
+    void receive() {
+        if (at > 0) { if (at < n) { copy(came, 0, came, at, n - at); } n -= at; at = 0; }
+        int full = n + 262144 < len(came) - 65536 ? n + 262144 : len(came) - 65536;            // the rest next time
+        while (n < full) {
+            if (!inside) { deflated = false; }
+            int k = try Ws::read(w, packed, 0, len(packed));
+            if (k > 0 && !inside) { inside = true; deflated = try w.packed; if (deflated && z == null) { z = try new Inflater; try Inflate::begin(z, INFLATE_RAW); } }
+            bool last = try w.whole;
+            if (!deflated) { copy(came, n, packed, 0, k); n += k; }
+            else {
+                try unpack(packed, k);
+                if (last) { byte tail[] = { 0, 0, 255, 255 }; try unpack(tail, 4); }
+            }
+            if (last) { inside = false; }
+            if (k == 0 && !last) { break; }
+        }
+    }
+    void unpack(const byte[] src, int many) {
+        if (many == 0) { return; }
+        InflateState s = try Inflate::run(z, src, 0, many, came, n, len(came));
+        if (s == INFLATE_FULL) { fail TooBig; }
+        n = try z.wrote;
+        if (s == INFLATE_DONE) { try Inflate::begin(z, INFLATE_RAW); }
+    }
+    // Whether a message is there with all of it.
+    bool whole() { return n - at >= 3 && n - at - 3 >= try Bytes::get24(came, at); }
+
+    void send() {
+        if (try w.owed == 0 && out_at < Out::n) {
+            try Keep::save();
+            if (!try Keep::saved()) { return; }
+        }
+        while (alive(w) && try w.state == WS_OPEN) {
+            if (out_end > out_at) {
+                int took = try Ws::pour(w, Out::b, out_at, out_end - out_at);
+                out_at += took;
+                if (out_at < out_end) { return; }
+                out_at = frame_end;
+            }
+            if (out_at >= Out::n) {
+                out_at = 0; out_end = 0; frame_end = 0; try Out::forget();
+                if (leaving != 0 && try Tlsc::unsent(try w.h.t) == 0) { ended = 401; try left(); }
+                return;
+            }
+            if (leaving != 0 && time_ms() - leaving > 0) { try left(); return; }
+            int many = try get_int(Out::b, out_at) + 16;
+            Ws::begin_bytes(w, many + 3) catch (e) { if (e == Busy) { return; } fail e; }
+            try Noise::seal(Out::b, out_at + 7, many - 16);
+            try Bytes::put24(Out::b, out_at + 4, many);
+            out_at += 4; out_end = out_at + 3 + many; frame_end = out_end;
+        }
+    }
+
+    // Whether something has come that `step` could look at right away.
+    pub bool more() { return through && try whole(); }
+
+    // ---- questions ----
+
+    // Writes the attribute `id`, and remembers what was asked.
+    pub void ask(Asked what, long about) {
+        Question q; q.number = epoch; q.what = what; q.about = about; q.until = time_ms() + MINUTE;
+        try push(questions, q);
+        try id(what, about);
+    }
+    // Only the attribute, for what gets no answer.
+    pub void id(Asked what, long about) {
+        byte words[32]; copy(words, prefix);
+        try Out::attr_of("id", words, 0, try Bytes::put_number(words, try Bytes::length(prefix), epoch));
+        epoch++;
+    }
+
+    void tell(Question q, int node) {
+        if ((int)q.what < (int)ASKED_OTHER) { try ours(q, node); return; }
+        for (int i = 0; i < Hears::count; i++) { Hears::answered(i, q.what, q.about, node) catch (e) { try strange(e); } }
+    }
+    void strange(Error e) { if (e == OutOfBudget) { fail e; } odd = e; odd_ones++; try Out::tidy(); }
+
+    bool answers(int node) {
+        Part p = try Nodes::attr(node, "id"); int k = try Bytes::length(prefix);
+        if (p.n <= k || !try Bytes::same(Nodes::b, p.at, prefix, 0, k)) { return false; }
+        p.at += k; p.n -= k;
+        long number = try Nodes::number_of(p);
+        for (int i = 0; i < len(questions); i++) {
+            Question q = try questions[i];
+            if (q.number == number) { try resize_down(i); try tell(q, node); return true; }
+        }
+        return false;
+    }
+
+    // ---- what comes ----
+
+    void listen(int from, int many) {
+        int node = Nodes::take(came, from, many) catch (e) { try strange(e); return; }
+        answered_by(node) catch (e) { try strange(e); }
+    }
+    void answered_by(int node) {
+        if (try answers(node)) { return; }
+        if (try own(node)) { return; }
+        for (int i = 0; i < Hears::count && through; i++) { if (try Hears::heard(i, node)) { return; } }
+    }
+
+    bool own(int node) {
+        if (try Nodes::is(node, "iq")) {
+            if (try Nodes::says(node, "type", "set") && try Nodes::child(node, "pair-device") != 0) { try codes(node); return true; }
+            if (try Nodes::child(node, "pair-success") != 0) {
+                try clock(node);
+                Linked::pair(node) catch (e) { try over(500, e); return true; }
+                code[0] = 0; nrefs = 0; scanned = true; state = CABLE_JOINING;
+                try unified();
+                return true;
+            }
+            return false;
+        }
+        if (try Nodes::is(node, "success")) {
+            try clock(node);
+            Part p = try Nodes::attr(node, "lid");
+            if (p.at != 0) {
+                try Nodes::copy_of(p, Linked::lid); try Linked::keep();
+                try Signal::map(Linked::lid, Linked::jid);
+            }
+            opening = true;
+            try question(ASKED_COUNT, "encrypt", "get", "count");
+            return true;
+        }
+        if (try Nodes::is(node, "stream:error")) {
+            int first = try Nodes::first(node); long number = try Nodes::number(node, "code");
+            try over(number > 0 ? (int)number : try Nodes::is(first, "conflict") ? 440 : 500, NoError);
+            return true;
+        }
+        if (try Nodes::is(node, "failure")) { long number = try Nodes::number(node, "reason"); try over(number > 0 ? (int)number : 500, NoError); return true; }
+        if (try Nodes::is(node, "xmlstreamend")) { try over(428, NoError); return true; }
+        if (try Nodes::is(node, "ib")) { return try inbound(node); }
+        if (draining && try Nodes::attr(node, "offline").at != 0) { in_batch++; empty_ones = 0; drain_at = time_ms() + 2500; }
+        if (try Nodes::is(node, "status")) {                // left without an answer, WhatsApp cuts the connection sooner or later
+            if (try Nodes::attr(node, "id").n > 0 && try Nodes::attr(node, "from").n > 0) {
+                try Out::open("ack"); try Out::attr_from("id", node, "id"); try Out::attr_from("to", node, "from"); try Out::attr("class", "status");
+                try Out::attr_from("participant", node, "participant"); try Out::attr_from("recipient", node, "recipient"); try Out::attr_from("type", node, "type"); try Out::close();
+            }
+            return true;
+        }
+        if (try Nodes::is(node, "notification") && try Nodes::says(node, "type", "encrypt") && try Nodes::says(node, "from", "@s.whatsapp.net")) {
+            long left_there = try Nodes::number(try Nodes::child(node, "count"), "value");
+            if (left_there >= 0 && left_there < 5) { try upload(5); }
+        }
+        return false;
+    }
+
+    bool inbound(int node) {
+        if (try Nodes::child(node, "offline_preview") != 0) {
+            try batch();
+            draining = true; batches = 0; in_batch = 0; empty_ones = 0; drain_at = time_ms() + 2500;
+        }
+        else if (try Nodes::child(node, "offline") != 0) { draining = false; caught_up = true; return false; }
+        else if (try Nodes::child(node, "edge_routing") != 0) {
+            Part p = try Nodes::content(try Nodes::child(try Nodes::child(node, "edge_routing"), "routing_info"));
+            if (p.n > 0) { try Linked::route(Nodes::b, p.at, p.n); }
+        }
+        else if (try Nodes::child(node, "downgrade_webclient") != 0) { try over(411, NoError); }
+        else { return false; }
+        return true;
+    }
+    void batch() { try Out::open("ib"); try Out::open("offline_batch"); try Out::attr("count", "100"); try Out::close(); try Out::close(); }
+
+    void clock(int node) { long t = try Nodes::number(node, "t"); if (t > 0) { ahead = t * 1000 - utc_ms(); } }
+    void unified() {
+        long week = 604800000L;
+        try Out::open("ib"); try Out::open("unified_session"); try Out::attr_number("id", (utc_ms() + ahead + 259200000L) % week); try Out::close(); try Out::close();
+    }
+
+    // The QR codes: each is good for a while, the first longest.
+    void codes(int node) {
+        try Out::open("iq"); try Out::attr("to", "@s.whatsapp.net"); try Out::attr("type", "result"); try Out::attr_from("id", node, "id"); try Out::close();
+        nrefs = 0; turn = 0; int k = 0;
+        for (int c = try Nodes::first(try Nodes::child(node, "pair-device")); c != 0 && nrefs < 15; c = try Nodes::next(c)) {
+            Part p = try Nodes::content(c);
+            if (!try Nodes::is(c, "ref") || k + p.n > len(ref)) { continue; }
+            try refs[nrefs] = k; copy(ref, k, Nodes::b, p.at, p.n); k += p.n; nrefs++; try refs[nrefs] = k;
+        }
+        state = CABLE_SCAN;
+        try show_code();
+    }
+    void show_code() {
+        if (turn >= nrefs) { try over(408, NoError); return; }
+        int from = try refs[turn]; byte one[1024]; int many = try refs[turn + 1] - from;
+        copy(one, 0, ref, from, many);
+        try Linked::code(one, many, code);
+        code_at = time_ms() + (turn == 0 ? 60000 : 20000);
+        turn++;
+    }
+
+    void times(int now) {
+        if (nrefs > 0 && now - code_at >= 0) { try show_code(); if (!alive(w)) { return; } }
+        if (now - ping_at >= 0) {
+            ping_at = now + every;
+            if (now - heard_at > every + 5000) { try over(408, CutOff); return; }
+            try Out::open("iq"); try ask(ASKED_PING, 0L); try Out::attr("to", "@s.whatsapp.net"); try Out::attr("type", "get"); try Out::attr("xmlns", "w:p");
+                try Out::empty("ping");
+            try Out::close();
+        }
+        if (len(questions) > 0 && now - (try questions[0]).until >= 0) { Question q = try questions[0]; try resize_down(0); try tell(q, 0); }
+        if (draining && now - drain_at >= 0) {
+            if (batches > 0 && in_batch == 0) { empty_ones++; }
+            if (empty_ones >= 2 || batches >= 100) { draining = false; }
+            else { batches++; in_batch = 0; try batch(); drain_at = now + 5000; }
+        }
+        if (want > 0 && now - upload_at >= 0) { try uploads(now); }
+    }
+
+    // ---- what is asked right after joining ----
+
+    void question(Asked what, const byte[] about, const byte[] kind, const byte[] inner) {
+        try Out::open("iq");
+        if (what == ASKED_COUNT) { try ask(what, 0L); try Out::attr("xmlns", about); try Out::attr("type", kind); try Out::attr("to", "@s.whatsapp.net"); }
+        else {
+            try Out::attr("to", "@s.whatsapp.net");
+            if (what == ASKED_ACTIVE) { try Out::attr("xmlns", about); try Out::attr("type", kind); } else { try Out::attr("type", kind); try Out::attr("xmlns", about); }
+            try ask(what, 0L);
+        }
+        try Out::empty(inner);
+        try Out::close();
+    }
+
+    // Prekeys: each lets one more device write to us while we are away. WhatsApp keeps them and gives them out.
+    void upload(int many) { if (want == 0) { want = many; tries = 0; uploading = false; upload_at = time_ms(); upload_until = upload_at + 30000; } }
+    void uploads(int now) {
+        if (now - upload_until >= 0) { try uploaded(false); return; }
+        if (uploading || !try Signal::make_prekeys(want)) { return; }
+        byte b[64]; byte five[] = { 5 };
+        try Out::open("iq"); try Out::attr("xmlns", "encrypt"); try Out::attr("type", "set"); try Out::attr("to", "@s.whatsapp.net"); try ask(ASKED_UPLOAD, 0L);
+            try Out::open("registration"); try number(Signal::registration, 4); try Out::close();
+            try Out::open("type"); try Out::bytes(five, 0, 1); try Out::close();
+            try Out::open("identity"); try Out::bytes(Signal::identity, 0, 32); try Out::close();
+            try Out::open("list"); try Out::many();
+                for (int i = Signal::first_new; i < Signal::next_id; i++) {
+                    try Out::open("key");
+                        try Out::open("id"); try number(i, 3); try Out::close();
+                        try Signal::prekey_public(i, b, 0);
+                        try Out::open("value"); try Out::bytes(b, 0, 32); try Out::close();
+                    try Out::close();
+                }
+            try Out::close();
+            try Out::open("skey");
+                try Out::open("id"); try number(Signal::signed_id, 3); try Out::close();
+                try Out::open("value"); try Out::bytes(Signal::signed_public, 0, 32); try Out::close();
+                try Out::open("signature"); try Out::bytes(Signal::signed_signature, 0, 64); try Out::close();
+            try Out::close();
+        try Out::close();
+        uploading = true;
+    }
+    void number(int v, int many) { byte b[4]; for (int i = 0; i < many; i++) { try b[i] = (byte)(v >> 8 * (many - 1 - i)); } try Out::bytes(b, 0, many); }
+    void uploaded(bool well) {
+        if (well) { try Signal::uploaded(); }
+        want = 0; uploading = false;
+        if (opening) { opening = false; if (digested) { try open(); } else { try question(ASKED_ACTIVE, "passive", "set", "active"); } }
+    }
+    bool digested;
+
+    void ours(Question q, int node) {
+        bool well = node != 0 && try Nodes::child(node, "error") == 0 && !try Nodes::says(node, "type", "error");
+        switch (q.what) {
+            case ASKED_COUNT: {
+                long there = try Nodes::number(try Nodes::child(node, "count"), "value"); digested = false;
+                int id = Signal::next_id - 1; byte name[32]; try Bytes::put_number(name, try Bytes::put(name, 0, "prekey."), id);
+                bool lost = id > 0 && try Keep::size(name) < 0;
+                if (there >= 0 && (there <= 5 || lost)) { try upload(there == 0 ? 812 : 5); }
+                else { try question(ASKED_ACTIVE, "passive", "set", "active"); }
+            }
+            case ASKED_UPLOAD: {
+                if (want == 0) { return; }
+                if (well || node == 0) { try uploaded(well); return; }
+                if (tries == 3) { try uploaded(false); return; }
+                uploading = false; upload_at = time_ms() + (1000 << tries); tries++;
+            }
+            case ASKED_ACTIVE: { if (node != 0 && !well) { try open(); } else { try question(ASKED_DIGEST, "encrypt", "get", "digest"); } }
+            case ASKED_DIGEST: {
+                if (try Nodes::child(node, "digest") != 0 || node != 0 && !well) { try open(); }
+                else { digested = true; opening = true; try upload(5); }
+            }
+            default: { }
+        }
+    }
+
+    void open() {
+        attempt = 0; state = CABLE_ON; scanned = false;
+        for (int i = 0; i < Hears::count; i++) { Hears::opened(i) catch (e) { try strange(e); } }
+        try unified();
+    }
+}

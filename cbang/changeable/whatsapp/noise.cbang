@@ -1,0 +1,154 @@
+// What the connection to WhatsApp is encrypted with: Noise, the pattern XX, with X25519, AES-256 in GCM and SHA-256.
+// The server proves who it is with a key WhatsApp has signed, we with ours, by which it knows this device.
+//
+//     int n = try Noise::begin(dst);                       the first message
+//     try Noise::heard(src, at, n);                        its answer
+//     while (!try Noise::step(secret, public)) { }         works that out, a part each time, as it takes a while
+//     n = try Noise::finish(payload, npayload, dst);       the last one, with what we say of ourselves
+//
+// From then on every message is encrypted where it is, and gets 16 bytes longer:
+//
+//     try Noise::seal(b, at, n); try Noise::open(b, at, n);      n without the 16 bytes, and with them
+//
+// BadNoise if the server is not WhatsApp's, or somebody has changed what it said.
+error BadNoise;
+
+module Noise {
+    pub byte root[32];                                      // WhatsApp's own key; a test puts another here
+    byte mine[32];                                          // for this connection only
+    byte sum[32]; byte salt[32]; byte key[32]; int number;
+    byte hello[8192]; byte theirs[32]; byte lasting[32];    // the server's answer, and its two keys
+    byte named[64];                                         // our own key, encrypted
+    int nlasting; int proof; int nproof;                    // in `hello`
+    int stage;
+    GcmKey ours; GcmKey yours; int sent; int got;
+
+    void add(const byte[] src, int at, int n) {
+        Hash h = try Sha::start(SHA256);
+        h = try Sha::add(h, sum, 0, 32); h = try Sha::add(h, src, at, n);
+        try Sha::finish(h, sum, 0);
+    }
+    void mix(const byte[] with, int n) {
+        byte two[64];
+        try Hmac::hkdf(salt, 32, with, n, "", two, 64);
+        copy(salt, 0, two, 0, 32); copy(key, 0, two, 32, 32);
+        number = 0;
+    }
+    void count(int v, byte[] nonce) { try nonce[8] = (byte)(v >> 24); try nonce[9] = (byte)(v >> 16); try nonce[10] = (byte)(v >> 8); try nonce[11] = (byte)v; }
+
+    // While we shake hands everything said so far is a part of the sum.
+    void shut(byte[] b, int at, int n) {
+        byte nonce[12]; byte tag[16];
+        try count(number, nonce); number++;
+        try Gcm::seal(try Gcm::key256(key, 0), nonce, sum, 32, b, at, n, tag);
+        copy(b, at + n, tag, 0, 16);
+        try add(b, at, n + 16);
+    }
+    void unshut(byte[] b, int at, int n) {
+        byte nonce[12]; byte was[32];
+        if (n < 16) { fail BadNoise; }
+        copy(was, sum);
+        try add(b, at, n);
+        try count(number, nonce); number++;
+        try Gcm::open(try Gcm::key256(key, 0), nonce, was, 32, b, at, n - 16, b, at + n - 16, 16);
+    }
+
+    pub int begin(byte[] dst) {
+        byte public[32]; byte head[] = { 'W', 'A', 6, 3 };
+        byte real[] = { 0x14, 0x23, 0x75, 0x57, 0x4d, 0x0a, 0x58, 0x71, 0x66, 0xaa, 0xe7, 0x1e, 0xbe, 0x51, 0x64, 0x37,
+                        0xc4, 0xa2, 0x8b, 0x73, 0xe3, 0x69, 0x5c, 0x6c, 0xe1, 0xf7, 0xf9, 0x54, 0x5d, 0xa8, 0xee, 0x6b };
+        if (root[0] == 0) { copy(root, real); }
+        fill(sum, 0); copy(sum, "Noise_XX_25519_AESGCM_SHA256");
+        copy(salt, sum); copy(key, sum); number = 0;
+        try X25519::pair(mine, public);
+        try add(head, 0, 4); try add(public, 0, 32);
+        int from = Proto::n;
+        int at = try Proto::open(2); try Proto::bytes(1, public, 0, 32); try Proto::close(at);
+        stage = 0;
+        return try given(from, dst);
+    }
+    int given(int from, byte[] dst) {
+        int n = Proto::n - from;
+        Proto::n = from;
+        if (n > len(dst)) { fail TooBig; }
+        copy(dst, 0, Proto::b, from, n);
+        return n;
+    }
+
+    pub void heard(const byte[] src, int at, int n) {
+        if (n > len(hello) || stage != 0) { fail BadNoise; }
+        Field m = try Proto::field(src, try Proto::whole(at, n), 3);
+        Field ephemeral = try Proto::field(src, m, 1); Field static = try Proto::field(src, m, 2); Field payload = try Proto::field(src, m, 3);
+        if (ephemeral.n != 32 || static.n != 48 || payload.n < 16) { fail BadNoise; }
+        copy(theirs, 0, src, ephemeral.at, 32);
+        copy(hello, 0, src, static.at, static.n); nlasting = static.n;
+        proof = nlasting; nproof = payload.n; copy(hello, proof, src, payload.at, nproof);
+        stage = 1;
+    }
+
+    // True once `finish` can be called.
+    pub bool step(const byte[] secret, const byte[] public) {
+        byte both[32];
+        switch (stage) {
+            case 1: {
+                try add(theirs, 0, 32);
+                try X25519::shared(mine, theirs, 0, both); try mix(both, 32);
+                try unshut(hello, 0, nlasting);
+                copy(lasting, 0, hello, 0, 32);
+            }
+            case 2: {
+                try X25519::shared(mine, lasting, 0, both); try mix(both, 32);
+                try unshut(hello, proof, nproof); nproof -= 16;
+            }
+            case 3: { if (!try signed(2, root, 0)) { fail BadNoise; } }
+            case 4: {
+                // WhatsApp's key signs one for a while, and that one the server's
+                Field between = try details(2); Field k = try Proto::field(hello, between, 3);
+                if (try Proto::field(hello, between, 2).value != 0 || k.n != 32 || !try signed(1, hello, k.at)) { fail BadNoise; }
+                Field s = try Proto::field(hello, try details(1), 3);
+                if (s.n != 32 || !try Bytes::same(hello, s.at, lasting, 0, 32)) { fail BadNoise; }
+            }
+            case 5: {
+                copy(named, 0, public, 0, 32); try shut(named, 0, 32);
+                try X25519::shared(secret, theirs, 0, both); try mix(both, 32);
+            }
+            default: { return stage == 6; }
+        }
+        fill(both, 0);
+        stage++;
+        return stage == 6;
+    }
+    Field part(int which) { return try Proto::field(hello, try Proto::whole(proof, nproof), which); }
+    Field details(int which) { return try Proto::field(hello, try part(which), 1); }
+    bool signed(int which, const byte[] by, int at) {
+        Field what = try details(which); Field with = try Proto::field(hello, try part(which), 2);
+        return what.n > 0 && with.n == 64 && try XEdDSA::verify(by, at, hello, what.at, what.n, hello, with.at);
+    }
+
+    pub int finish(const byte[] payload, int n, byte[] dst) {
+        byte shut_in[2048]; byte two[64];
+        if (stage != 6 || n + 16 > len(shut_in)) { fail BadNoise; }
+        copy(shut_in, 0, payload, 0, n); try shut(shut_in, 0, n);
+        try Hmac::hkdf(salt, 32, two, 0, "", two, 64);
+        ours = try Gcm::key256(two, 0); yours = try Gcm::key256(two, 32); sent = 0; got = 0;
+        fill(two, 0); fill(mine, 0); fill(key, 0); fill(salt, 0);
+        int from = Proto::n;
+        int at = try Proto::open(4); try Proto::bytes(1, named, 0, 48); try Proto::bytes(2, shut_in, 0, n + 16); try Proto::close(at);
+        stage = 7;
+        return try given(from, dst);
+    }
+
+    pub void seal(byte[] b, int at, int n) {
+        byte nonce[12]; byte tag[16];
+        if (at + n + 16 > len(b)) { fail TooBig; }
+        try count(sent, nonce); sent++;
+        try Gcm::seal(ours, nonce, "", 0, b, at, n, tag);
+        copy(b, at + n, tag, 0, 16);
+    }
+    pub void open(byte[] b, int at, int n) {
+        byte nonce[12];
+        if (n < 16) { fail BadNoise; }
+        try count(got, nonce); got++;
+        try Gcm::open(yours, nonce, "", 0, b, at, n - 16, b, at + n - 16, 16);
+    }
+}
