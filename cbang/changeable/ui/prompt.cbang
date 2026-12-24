@@ -35,7 +35,7 @@ module Prompt {
         Hit h; h.kind = HIT_PROMPT;
         Pen blank = try Theme::ink(Theme::text); blank.tag = try Hits::tag(h);
         try Screen::block(r.row, r.col, r.h, r.w, blank);
-        try PromptBar::draw(r.row - 1, r.col, r.w);
+        try PromptBar::draw(r.row - 1, r.col, r.w, active);
         int above = try Uploads::height();
         if (above > 0) { try Uploads::draw(r.row, r.col, r.w); }
         int top = r.row + above; int seen = r.h - above;

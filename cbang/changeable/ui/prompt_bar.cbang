@@ -64,8 +64,8 @@ module PromptBar {
         return i + 1 - at;
     }
 
-    // Four dashes are left of it, and at least one right of it.
-    pub void draw(int row, int col, int w) {
+    // Four dashes are left of it, and at least one right of it. It is faint while the keyboard is elsewhere.
+    pub void draw(int row, int col, int w, bool active) {
         n = 0; pieces = 0;
         try ink(Theme::muted);
         if (alive(Prompt::reacting) && (Prompt::composing || (try Typed::now("react") && try Prompt::reacting.channel == App::chat))) {
@@ -83,8 +83,9 @@ module PromptBar {
         for (int i = 0; i < pieces; i++) {
             int from = try starts[i]; int to = i + 1 < pieces ? try starts[i + 1] : n;
             if (from >= end) { break; }
-            at = try Screen::text(row, at, line, from, to < end ? to : end, try Theme::ink(try inks[i]));
+            at = try Screen::text(row, at, line, from, to < end ? to : end, try colored(try inks[i], active));
         }
-        if (cut) { try Screen::cell(row, at, 0x2026, 1, try Theme::ink(Theme::text)); }
+        if (cut) { try Screen::cell(row, at, 0x2026, 1, try colored(Theme::text, active)); }
     }
+    Pen colored(int color, bool active) { Pen p = try Theme::ink(color); if (!active) { p.attr = Screen::DIM; } return p; }
 }
