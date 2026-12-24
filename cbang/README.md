@@ -41,4 +41,4 @@ In the demo, `curl -sk -X POST -H "authorization: $(cat DIR/changeable/assets/to
 - Without a terminal or window `time_ms()` counts ticks; `./test` runs those that have a server with `--fps 1000`, which keeps real time.
 - `print` goes to `binary/terminal.log` when dc runs in a terminal. An Error in a part shows there and at the bottom of the screen.
 - Every build goes through `tools/build` (`./test` and `./demo` do it themselves): the computer is shared, so only four run at once.
-- `tools/build tools/cbang apply DIR` puts changed code into a running dc without losing anything. `cbang errors DIR` and `cbang perf DIR` tell how it is doing.
+- `tools/build tools/cbang apply DIR` puts changed code into a running dc without losing anything. `tools/cbang errors DIR` and `tools/cbang perf DIR` tell how it is doing, `tools/cbang dump DIR Module::name` what is in it. On the real account never the bare `cbang` for that: only `tools/cbang` hides the tokens, and name what you want to see instead of dumping everything.

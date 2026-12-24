@@ -1,3 +1,11 @@
 #!/bin/sh
 # C! as dc needs it: floor level 31 (the sound's name and delay). CBANG names another.
-exec "${CBANG:-$HOME/Workspace/active-development/cbang/cbang}" "$@"
+# What it tells about a running dc goes through a filter, as a Discord token must not end up in a log or a chat.
+cbang=${CBANG:-$HOME/Workspace/active-development/cbang/cbang}
+case $1 in
+    dump|errors|net|pty|status|perf)
+        said=$("$cbang" "$@" 2>&1); code=$?
+        printf '%s\n' "$said" | sed -E 's/(mfa\.[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{5,8}\.[A-Za-z0-9_-]{20,})/(a token)/g'
+        exit $code;;
+esac
+exec "$cbang" "$@"
