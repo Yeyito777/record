@@ -86,7 +86,7 @@ module ChatPaint {
         try Pictures::place(p, row, left, m.h, m.w, selected);
     }
 
-    Picture@ wanted(Mark m) {
+    pub Picture@ wanted(Mark m) {
         int n = try Store::get(m.url, url, 0, len(url));
         Rect r; r.h = m.h; r.w = m.w;
         return m.h > 0 ? try Pictures::fitting(url, 0, n, m.wide, m.tall, r) : try Pictures::of(url, 0, n);

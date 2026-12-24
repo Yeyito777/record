@@ -3,7 +3,7 @@ module ChatKeys {
     pub long doomed;                                // the message that d was pressed on once
     int count; int prefix; int object; int find;    // a command that is half typed: g or y; i or a; f or F
     int found; bool found_forth;                    // what f looked for last
-    byte out[262144]; int nout;
+    byte out[262144]; int nout; int pictures; Picture@ one;      // what is copied, and the pictures in it
 
     pub void drop() { count = 0; prefix = 0; object = 0; find = 0; }
     bool half() { return prefix != 0 || object != 0 || find != 0; }
@@ -63,7 +63,7 @@ module ChatKeys {
         if (try visual()) {
             if (t == 'i' || t == 'a') { object = t; return; }
             if (t == 'v' || t == 'V') { Mode to = t == 'v' ? MODE_VISUAL : MODE_LINES; Prompt::mode = Prompt::mode == to ? MODE_NORMAL : to; try drop(); return; }
-            if (t == 'y') { bool lines = Prompt::mode == MODE_LINES; try take(try ChatCursor::selected(lines), lines); try copy_out(lines); Prompt::mode = MODE_NORMAL; try drop(); return; }
+            if (t == 'y') { bool lines = Prompt::mode == MODE_LINES; try take(try ChatCursor::selected(lines), lines); try copy_out(true); Prompt::mode = MODE_NORMAL; try drop(); return; }
         } else if (prefix == 'y') {
             if (t == 'i' || t == 'a') { object = t; return; }
             if (t == 'y') { try take_row(s); try copy_out(false); }
@@ -124,17 +124,27 @@ module ChatKeys {
 
     // ---- copying ----
 
-    void copy_out(bool lines) { if (nout > 0) { try Clipboard::copy(out, 0, nout, false); } }
+    // What was taken; a picture by itself as one, if it was selected.
+    void copy_out(bool picture) {
+        if (picture && pictures == 1 && alive(one) && try Pictures::copy(one)) { return; }
+        if (nout > 0) { try Clipboard::copy(out, 0, nout, false); }
+    }
+    void picture_in(Picture@ p) { if (pictures == 0 || p != one) { pictures++; } one = p; }
 
     // The cells from..to of a row, both included, added to what is taken.
-    void cells(Sight g, int from, int to) { for (int x = from; x <= to && x < g.n && nout < len(out) - 64; x++) { nout = try Screen::spell(try Lay::cells[g.at + x].ch, out, nout); } }
+    void cells(Sight g, int from, int to) { for (int x = from; x <= to && x < g.n && nout < len(out) - 64; x++) {
+            int ch = try Lay::cells[g.at + x].ch;
+            if (ch >= Width::PICTURES && ch < Width::PICTURES_END) { pictures++; one = try Emojis::picture(ch - Width::PICTURES); }
+            nout = try Screen::spell(ch, out, nout);
+        }
+    }
     void blanks_off(int from) { while (nout > from && try out[nout - 1] == ' ') { nout--; } }
 
-    void take_row(Place s) { nout = 0; Sight g = try ChatCursor::see(s); try cells(g, 0, g.last); try blanks_off(0); }
+    void take_row(Place s) { nout = 0; pictures = 0; Sight g = try ChatCursor::see(s); try cells(g, 0, g.last); try blanks_off(0); }
 
     // A stretch as text: rows of one line are put together, and a picture is its name.
     pub void take(Range r, bool lines) {
-        nout = 0; bool some = false;
+        nout = 0; pictures = 0; bool some = false;
         for (Place s = r.a; s.m != null; s = try ChatCursor::beside(s, 1)) {
             Sight g = try ChatCursor::see(s);
             bool first = s.id == r.a.id && s.line == r.a.line; bool last = s.id == r.b.id && s.line == r.b.line;
@@ -154,6 +164,7 @@ module ChatKeys {
     int picture_name(Place s, int which, bool more) {
         Mark m = try ChatMarks::of(s, which);
         if (m.kind != MARK_PICTURE) { return 0; }
+        if (m.id != 0 && m.h > 0) { try picture_in(try ChatPaint::wanted(m)); }
         if (Lay::details || m.id == 0 || s.line != m.line) { return -1; }
         if (more) { try out[nout] = '\n'; nout++; }
         nout = try Bytes::put(out, nout, m.image ? "📎 " : "[sticker] ");
