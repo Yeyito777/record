@@ -5,6 +5,7 @@
 //     Rect r = try Pictures::box(wide, tall, most_cols, most_rows);   // the cells a picture of so many pixels takes
 //     try Pictures::place(p, row, col, r.h, r.w, false);          // in every frame it is to be seen in
 //     try Pictures::moving(p, url, 0, n);                         // if p is the still of a GIF: where that is. It plays in its place
+//     bool there = try Pictures::copy(p);                         // into the clipboard
 //
 // All of it is asked anew in every frame: what no frame asks for any more is not loaded, and forgotten in
 // time. So one may ask for what is not in view yet, saying how many rows away it is with Pictures::far.
@@ -202,6 +203,17 @@ module Pictures {
         try p.moves.far = 1;                        // after what stands still
         try p.moves.frame = App::frames;
         try PictureFilms::offer(p);
+    }
+
+    // Puts it into the clipboard, once it is here. False if it cannot. A test leaves the user's alone.
+    pub bool copy(Picture@ p) {
+        if (!alive(p) || try p.state != PICTURE_READY || try p.film) { return false; }
+        if (!term_ok()) { return true; }
+        byte below[64]; byte file[1100];
+        try PictureFiles::put_name(below, 0, try p.key);
+        int n = try Downloads::full_path(below, file);
+        try Run::off("if command -v osascript; then osascript -e 'on run argv' -e 'set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)' -e 'end run' \"$1\"; elif [ -n \"$WAYLAND_DISPLAY\" ] && command -v wl-copy; then wl-copy --type image/png <\"$1\"; else xclip -selection clipboard -t image/png -i \"$1\"; fi", file, n);
+        return true;
     }
 
     // ---- custom emoji ----

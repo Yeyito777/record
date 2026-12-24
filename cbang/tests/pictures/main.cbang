@@ -47,7 +47,7 @@ module Gallery : Overlays {
     }
     pub Picture@ nothing;
     void gone_picture(const byte[] bad) { nothing = try Pictures::of(bad, 0, len(bad)); }
-    void key(Input e) { if (e.text == 'j') { down++; } if (e.text == 'k') { down--; } if (e.text == 'c') { covered = !covered; } if (e.text == 'v') { try film_show(); } if (e.text == 'o') { try both_show(); } }
+    void key(Input e) { if (e.text == 'j') { down++; } if (e.text == 'k') { down--; } if (e.text == 'c') { covered = !covered; } if (e.text == 'v') { try film_show(); } if (e.text == 'o') { try both_show(); } if (e.text == 'y') { try Pictures::copy(large); } }
     void both_show() {
         try Viewer::begin();
         try Viewer::add(large, words, 0, try lines[1] - 1, "screenshot.png", 0, 14, try number(1), try number(2));
@@ -245,6 +245,18 @@ module Test {
         } else if (Look::stage == 16) {
             if (try Api::waiting() > 0 || !(try Look::shows("Joined"))) { return; }
             try Look::check(try Look::shows("Joined Kiln Club."), "an invite is taken");
+            // files that go with something else than a message, which is refused
+            int n = try Downloads::full_path("sent/again.png", path);
+            file_write("sent/again.png", PictureFiles::whole, try asset_read("direct-messages.png", PictureFiles::whole)) catch { }
+            try Uploads::pasted_one(path, "", "png");
+            try Look::check(n > 0 && Uploads::count == 1, "a picture waits");
+            byte old[64]; n = try Bytes::put(old, 0, "{\"data\":{\"version\":1,\"application_command\":{}}}");
+            try Uploads::post("/api/v9/interactions", old, n);
+            try Look::check(Uploads::count == 0, "it is on its way");
+            try Look::next();
+        } else if (Look::stage == 17) {
+            if (!(try Look::shows("Server command failed: Invalid Form Body"))) { return; }
+            try Look::check(Uploads::count == 1, "refused, it waits again");
             try Look::done();
         }
     }

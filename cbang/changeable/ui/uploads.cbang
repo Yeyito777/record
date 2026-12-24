@@ -13,6 +13,8 @@ struct Upload {
 struct Parcel {
     Channel@ c; Message@ m; Message@ to; bool ping;
     int draft;                                          // what was typed, or for /upload its path: a text
+    int path; int json;                                 // of one that is no message: where it goes and what it says, texts
+    long number; bool good; int why;                    // and its answer
     bool command;
     Upload files[10]; int n;
     int file; long done;                                // how much of them is in Api::large
@@ -21,7 +23,7 @@ struct Parcel {
 
 module Uploads {
     const int MOST = 10; const long LIMIT = 8388608L; const int PIECE = 1048576;
-    Upload list[MOST]; pub int count; Upload away[MOST]; int naway;
+    pub Upload list[MOST]; pub int count; Upload away[MOST]; int naway;
     Parcel@ waiting[*];                                 // the first is the one being sent
     pub Parcel@ shrinking; Running@ smaller;                // a file that is made smaller first
     int made; byte boundary[64];
@@ -247,6 +249,26 @@ module Uploads {
         try go(p, text, n);
     }
 
+    // The files that wait go to `path` with json[0..n), which names them already, and not as a message.
+    // ServerCommands::posted hears how it went.
+    pub void post(const byte[] path, const byte[] json, int n) {
+        Parcel@ p = try new Parcel;
+        try p.c = App::chat;
+        try p.path = try Store::put(path, 0, try Bytes::length(path)); try p.json = try Store::put(json, 0, n);
+        for (int i = 0; i < count; i++) { try p.files[i] = try list[i]; }
+        try p.n = count; count = 0;
+        try push(waiting, p);
+        if (len(waiting) == 1) { try begin(p); }
+    }
+
+    pub bool answered(long number, int status, const Json1[] its, const byte[] src) {
+        if (len(waiting) == 0 || number == 0 || try waiting[0].number != number) { return false; }
+        Parcel@ p = try waiting[0];
+        try p.good = status >= 200 && status < 300;
+        if (!(try p.good)) { fill(args, 0); try p.why = try Store::put(args, 0, try Discord::reason(args, 0, status, its, src)); }
+        return true;
+    }
+
     // Shows the message, and puts it behind those that are on their way.
     void go(Parcel@ p, const byte[] text, int n) {
         int at = try Bytes::put(more, 0, ",\"attachments\":[");
@@ -290,15 +312,18 @@ module Uploads {
         n = try Bytes::put(Api::large_type, 0, "Content-Type: multipart/form-data; boundary="); n = try Bytes::put(Api::large_type, n, boundary); try Bytes::put(Api::large_type, n, "\n");
         try line("--"); try line(boundary);
         try line("\nContent-Disposition: form-data; name=\"payload_json\"\n\n");
-        n = try Discord::payload(p.m) - 1;                          // without its last }
-        try add_text(Discord::body, n);
-        try line(",\"attachments\":[");
-        for (int i = 0; i < try p.n; i++) {
-            n = try Bytes::put(words, 0, i > 0 ? ",{\"id\":\"" : "{\"id\":\""); n = try Bytes::put_number(words, n, i); n = try Bytes::put(words, n, "\",\"filename\":");
-            n = try Json::put(words, n, p.files[i].name, 0, try Bytes::length(p.files[i].name)); n = try Bytes::put(words, n, "}");
-            try add_text(words, n);
+        if (try p.path != 0) { Api::nlarge = try Store::get(p.json, Api::large, Api::nlarge, len(Api::large)); }
+        else {
+            n = try Discord::payload(p.m) - 1;                      // without its last }
+            try add_text(Discord::body, n);
+            try line(",\"attachments\":[");
+            for (int i = 0; i < try p.n; i++) {
+                n = try Bytes::put(words, 0, i > 0 ? ",{\"id\":\"" : "{\"id\":\""); n = try Bytes::put_number(words, n, i); n = try Bytes::put(words, n, "\",\"filename\":");
+                n = try Json::put(words, n, p.files[i].name, 0, try Bytes::length(p.files[i].name)); n = try Bytes::put(words, n, "}");
+                try add_text(words, n);
+            }
+            try line("]}");
         }
-        try line("]}");
         try p.file = -1;
         try next_file(p);
     }
@@ -324,8 +349,9 @@ module Uploads {
         if (len(waiting) == 0) { return; }
         Parcel@ p = try waiting[0];
         if (alive(try p.call)) { return; }
-        bool gone_from_here = !alive(try p.m);
-        if (try p.call != null || gone_from_here) { try over(p, gone_from_here); return; }
+        bool shown = try p.path == 0;
+        bool gone_from_here = shown && !alive(try p.m);
+        if (try p.call != null || gone_from_here) { try over(p, shown ? gone_from_here : try p.good); return; }
         if (try p.file < try p.n) {                                 // a piece at a time, so that no frame waits
             int i = try p.file;
             Upload u = try p.files[i];
@@ -337,6 +363,12 @@ module Uploads {
             return;
         }
         fill(words, 0);
+        if (!shown) {
+            try Store::get(try p.path, words, 0, len(words) - 1);
+            Call@ b = try Api::ask(CALL_ASKED, "POST", words, "", 0);
+            try b.large = true; try p.number = try b.number; try p.call = b;
+            return;
+        }
         int at = try Bytes::put(words, 0, "/api/v9/channels/"); at = try Bytes::put_number(words, at, try p.c.id); try Bytes::put(words, at, "/messages");
         Call@ a = try Api::ask(CALL_SEND, "POST", words, "", 0);
         try a.large = true;
@@ -345,6 +377,7 @@ module Uploads {
     }
 
     void spoilt(Parcel@ p, const byte[] why) {
+        if (try p.path != 0) { try p.why = try Store::put(why, 0, len(why)); try over(p, false); return; }
         try p.m.state = MESSAGE_FAILED; try p.m.why = try Store::put(why, 0, len(why));
         Model::changed++;
         try over(p, false);
@@ -358,10 +391,11 @@ module Uploads {
             for (int i = 0; i < try p.n; i++) { try remove(try p.files[i]); }
         } else {
             fill(args, 0);
-            if (try Store::get(try p.m.why, args, 0, len(args) - 1) == 0) { copy(args, "Discord did not answer."); }
-            if (App::chat == try p.c && Editor::n == 0 && count == 0 && !alive(Prompt::reply_to) && !alive(Prompt::editing) && !Prompt::composing) { try restore(p); Discord::unsent = null; }
+            if (try Store::get(try p.path != 0 ? try p.why : try p.m.why, args, 0, len(args) - 1) == 0) { copy(args, "Discord did not answer."); }
+            if (App::chat == try p.c && Editor::n == 0 && count == 0 && !alive(Prompt::reply_to) && !alive(Prompt::editing) && !Prompt::composing) { try restore(p); if (try p.path == 0) { Discord::unsent = null; } }
             if (try p.command) { Discord::unsent = null; try refused(args); }
         }
+        if (try p.path != 0) { try ServerCommands::posted(sent, args); }
         try forget(p);
         if (len(waiting) > 0) { try begin(try waiting[0]); }
     }
@@ -371,18 +405,21 @@ module Uploads {
         int n = 0;
         if (try p.command) { n = try Bytes::put(more, 0, "/upload "); }
         else { for (int i = 0; i < try p.n; i++) { try list[i] = try p.files[i]; } count = try p.n; }
+        if (try p.path != 0) { try App::redraw(); return; }          // the command's words are put back by ServerCommands
         n = try Store::get(try p.draft, more, n, len(more));
         try Editor::set(more, 0, n);
         if (alive(try p.to)) { Prompt::reply_to = try p.to; Prompt::ping = try p.ping; }
         try App::redraw();
     }
 
-    void forget(Parcel@ p) { try Store::drop(try p.draft); try free p; }
+    void forget(Parcel@ p) { try Store::drop(try p.draft); try Store::drop(try p.path); try Store::drop(try p.json); try Store::drop(try p.why); try free p; }
 
     // ---- the clipboard ----
 
     pub void paste() { try Pasted::ask(); }
 }
+
+module UploadAnswers : Answers { bool answered(long number, int status, const Json1[] list, const byte[] src) { return try Uploads::answered(number, status, list, src); } }
 
 module UploadWork : Works(22) {
     void begin() { }
