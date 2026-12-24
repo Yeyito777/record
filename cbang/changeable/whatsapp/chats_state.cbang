@@ -38,7 +38,7 @@ module Syncs {
 
     // "lists.synced": 1 once all of it has come, 0 while it is on its way: if that was cut short, it is done next time.
     pub void opened() { byte b[4]; int k = try Keep::read("lists.synced", b); waiting = k < 1 || b[0] == 0; came = came || k == 1 && b[0] == 0; wait = 0; }
-    pub void history_came() { if (waiting) { came = true; } }
+    pub void history_came() { came = true; }                          // that may be before opened()
     pub bool coming() { return waiting || len(runs) > 0 && (try runs[0]).all; }
     pub bool busy() { return waiting || len(runs) > 0; }
     void first() {

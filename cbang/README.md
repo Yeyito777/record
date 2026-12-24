@@ -38,7 +38,7 @@ In the demo, `curl -sk -X POST -H "authorization: $(cat DIR/changeable/assets/to
 
 Instagram in the demo is logged in. `ig-says`, `ig-reacts`, `ig-down`, `ig-refuses`, `ig-stranger` (the session is over), ... in `tricks` have it do something.
 
-WhatsApp in the demo: `/login whatsapp` shows a code; `zbarimg -q --raw SCREENSHOT` reads it, and posting that to `https://127.0.0.1:WAPORT/test/scan` is the phone scanning it (WAPORT is in `DIR/changeable/assets/whatsapp.txt`). `/test/cut`, `/test/replace` and `/test/unlink` cut the connection, take it over and throw the device out.
+WhatsApp in the demo: `/login whatsapp` shows a code; `zbarimg -q --raw SCREENSHOT` reads it, and posting that to `https://127.0.0.1:WAPORT/test/scan` is the phone scanning it (WAPORT is in `DIR/changeable/assets/whatsapp.txt`). `/test/cut`, `/test/replace` and `/test/unlink` cut the connection, take it over and throw the device out; `/test/incoming` has somebody write. The phone sends the newest 40 messages of each chat and has older ones when asked.
 
 ## Things to know about C!
 

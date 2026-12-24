@@ -7,9 +7,10 @@ import { processHistoryMessage } from "@whiskeysockets/baileys/lib/Utils/history
 import { chatModificationToAppPatch } from "@whiskeysockets/baileys/lib/Utils/chat-utils.js";
 import { PhoneOf, WhatsApp, child, type Line, type Node } from "../lib-whatsapp";
 import { Account } from "../lib-whatsapp-lists";
+import { Post, type Came } from "../lib-whatsapp-mail";
 
 const [dir, pid] = [process.argv[2]!, Number(process.argv[3])];
-const phone = new PhoneOf(); const it = new Account(phone);
+const phone = new PhoneOf(); const it = new Account(phone); const post = new Post(phone, it);
 const NOW = Math.floor(Date.now() / 1000); const DAY = 86400;
 const wrongs: string[] = []; let rights = 0;
 const check = (ok: unknown, what: string) => { if (ok) rights++; else wrongs.push(what); };
@@ -57,7 +58,8 @@ const has = (jid: string) => all.filter((x) => one(x.jid) === one(jid)).map((x) 
 const conversation = (id: string, list: Said[], more: proto.IConversation | Record<string, unknown> = {}) => (keeps(id, list), { id, messages: list.map((m) => web(id, m)), ...more }) as any;
 
 let line: Line | null = null;
-const tell = (content: Uint8Array) => line!.send({ tag: "x-phone", attrs: {}, content });
+// In a message of our phone, encrypted for the client.
+const tell = async (content: Uint8Array) => { while (!post.keys) await wait(5); await post.write(post.me.devices[0]!, post.me.jid(false), { protocolMessage: proto.Message.ProtocolMessage.decode(content) }, { attrs: { category: "peer" } }); };
 
 // What baileys makes of a piece, put into our lists as dc is to do it.
 function understood(piece: any) {
@@ -85,21 +87,22 @@ function understood(piece: any) {
     if (Object.hasOwn(c, "muteEndTime")) o.muted = Number(c.muteEndTime) < 0 ? -1 : Number(c.muteEndTime) > 0 ? 1 : 0;
   }
 }
-async function piece(p: any, how = {}) { understood(p); tell(await it.history(p, how)); }
+async function piece(p: any, how = {}) { understood(p); await tell(await it.history(p, how)); }
 
 // What the phone has of a chat, and how it answers when it is asked for more: with silence for some messages.
 const silent = new Set<string>(); const questions: string[] = [];
-async function asked(node: Node) {
-  const m = proto.Message.ProtocolMessage.decode(node.content); const q = m.peerDataOperationRequestMessage!.historySyncOnDemandRequest!;
+async function asked(each: Came) {
+  const m = each.by.get(post.me.jid(false))?.deviceSentMessage?.message?.protocolMessage; const q = m?.peerDataOperationRequestMessage?.historySyncOnDemandRequest;
+  check(q && each.by.size === 1 && each.node.attrs.category === "peer" && each.node.attrs.push_priority === "high_force", `what goes to the phone: ${JSON.stringify([each.node.attrs, each.wrong])}`); if (!q) return;
   // as baileys' fetchMessageHistory and sendPeerDataOperationMessage make it
   const theirs = proto.Message.ProtocolMessage.encode({ peerDataOperationRequestMessage: { historySyncOnDemandRequest: { chatJid: q.chatJid, oldestMsgFromMe: q.oldestMsgFromMe, oldestMsgId: q.oldestMsgId, oldestMsgTimestampMs: q.oldestMsgTimestampMs, onDemandMsgCount: q.onDemandMsgCount }, peerDataOperationRequestType: 3 }, type: 16 } as any).finish();
-  check(Buffer.from(theirs).equals(Buffer.from(node.content)), "the question to the phone");
+  check(Buffer.from(theirs).equals(Buffer.from(proto.Message.ProtocolMessage.encode(m as any).finish())), "the question to the phone");
   const list = has(q.chatJid!); const from = list.find((x) => x.id === q.oldestMsgId!);
   check(from && from.at * 1000 === Number(q.oldestMsgTimestampMs) && !!from.mine === q.oldestMsgFromMe && q.onDemandMsgCount! > 0 && q.onDemandMsgCount! <= 50, "which messages it asks for");
   const at = list.indexOf(from!); questions.push(`${at}`);
   if (silent.has(from!.id)) return;
   await wait(30);
-  await piece({ syncType: 6, conversations: [conversation(q.chatJid!, list.slice(Math.max(0, at - q.onDemandMsgCount!), at).reverse())] }, { request: node.attrs.id });
+  await piece({ syncType: 6, conversations: [conversation(q.chatJid!, list.slice(Math.max(0, at - q.onDemandMsgCount!), at).reverse())] }, { request: each.id });
 }
 
 const notified: Record<string, { ready: () => boolean }> = {};
@@ -125,7 +128,7 @@ const story: Step[] = [
     await it.set({ mute: -1 }, CLIMB); await it.set({ mute: Date.now() + 3600_000 }, JON);
     for (const jid of [MIA, WORK]) await it.set({ pin: true }, jid);
     await it.set({ archive: true, lastMessages: [] }, SHOP); await it.set({ pin: false }, WORK);
-    tell(it.share());
+    await tell(it.share());
     const list = many(20, NOW - 2 * DAY, 300);
     await piece({ syncType: 0, conversations: [
       conversation(MIA, list.reverse(), { unreadCount: 2, name: "Mia" }),
@@ -147,7 +150,7 @@ const story: Step[] = [
   { what: "names, and more of the same chats", does: async () => {
     await piece({ syncType: 4, pushnames: [{ id: EVE_LID, pushname: "eve ✨" }, { id: MIA, pushname: "mimi" }, { id: ANA, pushname: "ana" }] } as any, { inline: true });
     await piece({ syncType: 3, conversations: [conversation(MIA, many(60, NOW - 9 * DAY, 500).reverse(), { unreadCount: 50 }), conversation(ANA, many(5, NOW - 6 * DAY, 60).reverse())] });
-    tell(await it.history({ syncType: 2, conversations: [conversation(NEW, [said(NOW)])] } as any));      // the full history is not taken, as now
+    await tell(await it.history({ syncType: 2, conversations: [conversation(NEW, [said(NOW)])] } as any));      // the full history is not taken, as now
   } },
   { what: "a LID turns out to be somebody we know", does: async () => {
     await piece({ syncType: 5, conversations: [], phoneNumberToLidMappings: [{ lidJid: EVE_LID, pnJid: NEW }] } as any);
@@ -166,7 +169,7 @@ const story: Step[] = [
   { what: "and on again too", does: async () => { it.refuse = 1; notice = "Failed to unmute Jon Berg."; return `unmute ${JON}`; }, until: () => it.refuse === 0 },
   ...((): Step[] => { let node: Node; return [
     { what: "a change under a key that we have not got", does: async () => { it.rekey(); await it.set({ mute: -1 }, MIA); notify(node = it.tell("regular_high")); }, until: () => acked(node) },
-    { what: "the key comes", does: async () => { chat(MIA).muted = -1; tell(it.share(it.key)); } }]; })(),
+    { what: "the key comes", does: async () => { chat(MIA).muted = -1; await tell(it.share(it.key)); } }]; })(),
   ...((): Step[] => { let node: Node; return [{ what: "cut off while the lists change, and said again", does: async () => {
     it.silent = true; const was = asks("w:sync:app:state").length; await it.set({ archive: true, lastMessages: [] }, SHOP); chat(SHOP).archived = true; notify(node = it.tell("regular_low"));
     while (asks("w:sync:app:state").length === was) await wait(20);
@@ -219,7 +222,7 @@ const story: Step[] = [
 ];
 // With LISTS_BIG=CHATS only a lot of history comes, to see with `tools/cbang perf` how long ticks take then.
 if (process.env.LISTS_BIG) story.splice(0, story.length, { what: "a lot of history", does: async () => {
-  tell(it.share());
+  await tell(it.share());
   const list = Array.from({ length: Number(process.env.LISTS_BIG) }, (_, i) => conversation(i % 5 ? `4915${1000000 + i * 7919 % 900000}@s.whatsapp.net` : `12036${10000000000 + i}@g.us`, many(100, NOW - (i * 7 % 300) * DAY - 9000 - i, 60, (k) => i % 5 ? { mine: k % 3 === 0 } : { from: `4915${1000000 + k}@s.whatsapp.net` }).reverse(), { name: `Friend ${i}`, unreadCount: i % 3 }));
   for (let i = 0; i < list.length; i += 200) await piece({ syncType: i ? 3 : 0, conversations: list.slice(i, i + 200) });
 } });
@@ -227,26 +230,12 @@ const mutes: Array<{ action: any; index: string[] }> = []; it.changed = (action,
 
 // ---- the server ----
 
-async function serve(each: Line) {
-  line = each;
-  const send = (tag: string, attrs: Record<string, string>, content?: Node[]) => each.send({ tag, attrs, ...(content ? { content } : {}) });
-  send("success", { t: String(Math.floor(Date.now() / 1000)), lid: phone.lid });
-  send("ib", { from: "@s.whatsapp.net" }, [{ tag: "offline", attrs: { count: "0" } }]);
-  for (;;) {
-    const node = await each.hear(() => true, "anything", 1e9).catch(() => null);
-    if (!node) return;
-    if (node.tag === "x-peer") { void asked(node).catch((e) => wrongs.push(`a question to the phone: ${e.stack}`)); continue; }
-    if (node.tag !== "iq" || !node.attrs.id || node.attrs.type === "result") continue;
-    if (child(node, "remove-companion-device")) { send("stream:error", { code: "401" }, [{ tag: "conflict", attrs: { type: "device_removed" } }]); each.end(); return; }
-    if (child(node, "count")) { each.answer(node, [{ tag: "count", attrs: { value: "100" } }]); continue; }
-    if (child(node, "digest")) { each.answer(node, [{ tag: "digest", attrs: {}, content: [] }]); continue; }
-    try {
-      const a = await it.answer(node);
-      if (typeof a === "number") each.send({ tag: "iq", attrs: { from: "@s.whatsapp.net", type: "error", id: node.attrs.id }, content: [{ tag: "error", attrs: { code: `${a}`, text: "no" } }] });
-      else if (a !== "silence") each.answer(node, a ?? []);
-    } catch (e: any) { wrongs.push(`${node.attrs.xmlns}: ${e.stack}`); each.answer(node, []); }
-  }
-}
+const answer = post.answer.bind(post);
+post.answer = async (node) => {
+  if (child(node, "remove-companion-device")) { line!.send({ tag: "stream:error", attrs: { code: "401" }, content: [{ tag: "conflict", attrs: { type: "device_removed" } }] }); line!.end(); return "silence"; }
+  try { return await answer(node); } catch (e: any) { wrongs.push(`${node.attrs.xmlns}: ${e.stack}`); return []; }
+};
+setInterval(() => { for (const each of post.came.splice(0)) void asked(each).catch((e) => wrongs.push(`a question to the phone: ${e.stack}`)); }, 5);
 
 let at = -1; let since = 0; let doing = false; let calm = 0; let failed = 0;
 async function look(body: Buffer): Promise<string> {
@@ -263,12 +252,12 @@ async function look(body: Buffer): Promise<string> {
     if (!same && ++failed > 0) at = 1e9;                               // what follows would only be wrong because of that
   }
   at++; calm = 0;
-  if (!story[at]) { check(it.wrongs.length === 0 && wa.wrongs.length === 0, [...it.wrongs, ...wa.wrongs].join("\n")); return `end${wrongs.map((w) => `WRONG ${w}\n`).join("")}lists: ${rights} right, ${wrongs.length} wrong`; }
+  if (!story[at]) { check(it.wrongs.length + wa.wrongs.length + post.wrongs.length === 0, [...it.wrongs, ...wa.wrongs, ...post.wrongs].join("\n")); return `end${wrongs.map((w) => `WRONG ${w}\n`).join("")}lists: ${rights} right, ${wrongs.length} wrong`; }
   doing = true;
   try { return `${(await story[at]!.does()) ?? ""}\n`; } catch (e: any) { wrongs.push(`${story[at]!.what}: ${e.stack}`); return "\n"; } finally { doing = false; since = Date.now(); }
 }
 
-const wa = new WhatsApp({ key: readFileSync(`${dir}/../../data/key.pem`), cert: readFileSync(`${dir}/../../data/cert.pem`) }, async (each) => { await (each.payload.devicePairingData ? phone.link(each) : serve(each)); });
+const wa = new WhatsApp({ key: readFileSync(`${dir}/../../data/key.pem`), cert: readFileSync(`${dir}/../../data/cert.pem`) }, async (each) => { await (each.payload.devicePairingData ? phone.link(each) : (line = each, post.serve(each))); });
 wa.other = (path, body) => path === "/test/scan" ? (phone.code = body.toString(), "") : path === "/test/look" ? look(body) : it.file(path);
 await wa.listen();
 writeFileSync(`${dir}/whatsapp-root.bin`, wa.root);

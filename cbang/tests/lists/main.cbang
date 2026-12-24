@@ -1,5 +1,5 @@
 // The lists of WhatsApp chats against the phone and the server of serve.ts, which tells what to do here, and looks at
-// what the sidebar and the chats are then. What the phone sends comes as <x-phone>, what it is asked goes as <x-peer>.
+// what the sidebar and the chats are then.
 module Test {
     Http@ h; byte b[4000000]; int size; int sent; byte answer[200000]; int got; int asked;
     byte jid[128]; int n;
@@ -75,7 +75,6 @@ module Test {
     }
 
     pub void step() {
-        try Mail::step();
         SideRows::older = try Homes::place(try Homes::id(HOME_WHATSAPP, 0L)); if (SideRows::recent != 0) { SideRows::recent = 0; try SideRows::stir(); }
         if (SideRows::server != SideRows::older) { SideRows::server = SideRows::older; try SideRows::stir(); }
         if (alive(picture) && try picture.state != FETCH_WAITS) {
@@ -97,19 +96,6 @@ module Test {
         }
         try acts();
     }
-}
-
-module FromPhone : Hears(2) {
-    byte own[2000000];
-    bool heard(int node) {
-        if (!try Nodes::is(node, "x-phone")) { return false; }
-        Part p = try Nodes::content(node); byte id[20]; try Bytes::move(own, 0, Nodes::b, p.at, p.n);
-        try Lists::protocol(own, try Proto::whole(0, p.n), id);
-        return true;
-    }
-    void answered(Asked what, long about, int node) { }
-    void opened() { }
-    void closed() { }
 }
 
 void init() {
