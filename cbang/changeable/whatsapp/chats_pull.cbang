@@ -39,7 +39,7 @@ module Pulls {
     }
 
     // The address is what somebody has written to us: we go to WhatsApp's own servers only.
-    bool ours(const byte[] name) {
+    pub bool ours(const byte[] name) {
         byte end[] = { '.', 'w', 'h', 'a', 't', 's', 'a', 'p', 'p', '.', 'n', 'e', 't' };
         int n = try Bytes::length(name);
         for (int i = 0; i < n; i++) { int c = try name[i]; if (!(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.')) { return false; } }

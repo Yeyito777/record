@@ -39,10 +39,7 @@ module VoiceNote : Overlays(1) {
     bool allowed(byte[] why) {
         Channel@ c = App::chat;
         int s = alive(c) ? try Homes::service(c) : -1;
-        if (s >= 0) {
-            if (try Services::may_send(s, c, 0, 1, why)) { fill(why, 0); byte name[32]; try Services::name(s, name); int n = try Bytes::put(why, 0, "dc cannot send voice messages to "); try Bytes::put(why, try Bytes::put(why, n, name), " yet."); }
-            return false;
-        }
+        if (s >= 0) { return try Services::may_send(s, c, 0, 1, why); }
         if (Hosts::token[0] == 0) { copy(why, "Login first with /login <token|username> before recording a voice message."); return false; }
         if (!alive(c)) { copy(why, "Open a channel before recording a voice message."); return false; }
         if (!alive(try c.guild)) { return true; }

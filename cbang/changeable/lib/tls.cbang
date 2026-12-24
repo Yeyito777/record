@@ -176,9 +176,8 @@ module Tlsc {
         try Bytes::move(t.out, at + 5, src, from, n);
         try t.out[at + 5 + n] = (byte)kind;
         try nonce(t.ours.iv, t.ours.number, mix);
-        try t.ours.number += 1;
         try Aead::seal(t.ours.key, mix, head, 5, t.out, at + 5, n + 1);
-        try t.out_n = at + 22 + n;
+        try t.ours.number += 1; try t.out_n = at + 22 + n;           // both or neither, should the tick's budget end
     }
 
     // Takes as much of src[from..from + n) as there is room for, and says how much that was.

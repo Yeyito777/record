@@ -6,11 +6,12 @@
 //     await side.quiet()                                    until it has said all it has to say; what that was, in words
 //     await side.shows()                                    what it shows, a line for each message
 import { Agent } from "node:https";
+import { connect } from "node:tls";
 import makeWASocket, { initAuthCreds } from "@whiskeysockets/baileys";
 import { RecordWhatsAppBackend } from "../../src/whatsapp/backend";
 import { applyWhatsAppReactions, createWhatsAppUiState, registerWhatsAppLidMapping, updateWhatsAppChats, upsertWhatsAppChats, upsertWhatsAppContacts, upsertWhatsAppMessages, whatsAppMessageToTimeline } from "../../src/whatsapp/integration";
 import { toWhatsAppMessage } from "../../src/whatsapp/converters";
-import { buildWhatsAppSendOptions, resolveWhatsAppEphemeralExpiration, sendWhatsAppReaction } from "../../src/whatsapp/sending";
+import { buildWhatsAppSendOptions, resolveWhatsAppEphemeralExpiration, sendWhatsAppImages, sendWhatsAppReaction } from "../../src/whatsapp/sending";
 import { sanitizeTerminalText } from "../../src/whatsapp/sanitize";
 import { PhoneOf, WhatsApp, child, type Line, type Node } from "./lib-whatsapp";
 import { Account } from "./lib-whatsapp-lists";
@@ -24,7 +25,7 @@ const sizes = new Set(["registration", "identity", "value", "signature", "device
 
 export abstract class Side {
   wa: WhatsApp; phone = new PhoneOf(); it = new Account(this.phone); post = new Post(this.phone, this.it); code = ""; heard = 0; printed = 0; abstract name: string; tls: any;
-  constructor(tls: { key: Buffer; cert: Buffer }) { this.tls = tls; this.wa = new WhatsApp(tls, (line) => line.payload.devicePairingData ? this.pair(line) : this.post.serve(line)); this.wa.other = (path, body) => this.other(path, body); }
+  constructor(tls: { key: Buffer; cert: Buffer }) { this.tls = tls; this.wa = new WhatsApp(tls, (line) => line.payload.devicePairingData ? this.pair(line) : this.post.serve(line)); this.wa.other = (path, body, head) => path.startsWith("/test/") ? this.other(path, body) : this.post.media(path, body, head); }
   listen() { return this.wa.listen(); }
   other(_path: string, _body: Buffer): Promise<string> | string { return ""; }
   private async pair(line: Line) {
@@ -65,10 +66,13 @@ export abstract class Side {
 }
 // A message as JSON, without what is random in it.
 export function plainOf(m: any) {
-  return JSON.stringify(m, (k, v) => ["messageSecret", "mediaKey", "senderTimestampMs", "timestampMs", "axolotlSenderKeyDistributionMessage"].includes(k) ? "?" : v?.type === "Buffer" ? Buffer.from(v.data).toString("hex").slice(0, 100) : k === "id" && /^3EB0/.test(v) ? "#" : typeof v === "object" && v && "low" in v ? Number(v) : v);
+  return JSON.stringify(m, (k, v) => ["messageSecret", "mediaKey", "fileEncSha256", "directPath", "url", "mediaKeyTimestamp", "jpegThumbnail", "senderTimestampMs", "timestampMs", "axolotlSenderKeyDistributionMessage"].includes(k) ? "?" : v?.type === "Buffer" ? Buffer.from(v.data).toString("hex").slice(0, 100) : k === "id" && /^3EB0/.test(v) ? "#" : typeof v === "object" && v && "low" in v ? Number(v) : v);
 }
 
 const agent = new Agent({ rejectUnauthorized: false });
+// Whatever the library asks of a server goes to the fake one, and never to WhatsApp's.
+class Home extends Agent { port: () => number; constructor(port: () => number) { super({ keepAlive: true }); this.port = port; } createConnection(o: any) { return connect({ host: "127.0.0.1", port: this.port(), rejectUnauthorized: false, servername: o.servername || o.host }); } }
+globalThis.fetch = async (url: any) => { throw new Error(`the library asks for ${url}`); };
 export class Now extends Side {
   name = "the current client"; backend!: RecordWhatsAppBackend; state = createWhatsAppUiState(); keys = new Map<string, any>(); creds = initAuthCreds();
   start() {
@@ -79,7 +83,7 @@ export class Now extends Side {
         set: async (data: any) => { for (const type of Object.keys(data)) for (const [id, v] of Object.entries(data[type])) if (v) keys.set(`${type}.${id}`, v); else keys.delete(`${type}.${id}`); },
       } as any }, saveCreds: async () => {} }),
       versionFetcher: async () => [2, 3000, this.wa.revision],
-      socketFactory: (config) => makeWASocket({ ...config, getMessage: async (key: any) => this.sent.get(key.id), waWebSocketUrl: `wss://127.0.0.1:${this.wa.port}/ws/chat`, agent }) as any,
+      socketFactory: (config) => makeWASocket({ ...config, fetchAgent: new Home(() => this.wa.port) as any, getMessage: async (key: any) => this.sent.get(key.id), waWebSocketUrl: `wss://127.0.0.1:${this.wa.port}/ws/chat`, agent }) as any,
       callbacks: { onQr: ({ qr }: any) => { this.code = qr; } },
     });
     const { state } = this;
@@ -104,13 +108,30 @@ export class Now extends Side {
   async send(chat: string, text: string, reply?: string) {
     const socket = this.backend.getSocket(); const lid = this.it.groups.get(chat)?.lid; const mentions: string[] = [];
     text = text.replace(/{(.*?)}/g, (_, jid) => { const as = lid ? this.post.whose(jid)!.jid(true) : jid; mentions.push(as); return `@${as.split("@")[0]}`; });
-    const after = await resolveWhatsAppEphemeralExpiration(socket, chat, this.state.chatsById[chat]?.ephemeralExpirationSeconds ?? this.timers.get(chat)); if (after !== undefined) this.timers.set(chat, after);
-    const q = reply ? this.message(chat, reply) : undefined;
-    const quoted: any = q && { key: { id: q.key.id, remoteJid: q.key.chatId, fromMe: q.key.fromMe ?? q.fromMe, participant: q.key.participantId }, message: q.content.kind === "text" ? { conversation: q.content.text } : q.content.kind === "media" && q.content.caption ? { extendedTextMessage: { text: q.content.caption } } : { conversation: "" }, messageTimestamp: Math.floor((q.timestampMs ?? 0) / 1000) };
+    const after = await this.expires(chat);
+    const quoted = reply ? this.quoted(chat, reply) : undefined;
     const sent = await socket.sendMessage(chat, { text, ...(mentions.length ? { mentions } : {}) }, buildWhatsAppSendOptions(quoted, after));
-    // It means to remember that they have our token, but writes that where it is lost (into a transaction that is over).
-    if (chat.endsWith("@s.whatsapp.net")) { await wait(20); const name = this.keys.get(`lid-mapping.${chat.split("@")[0]}`), key = `tctoken.${name ? `${name}@lid` : chat}`; this.keys.set(key, { token: Buffer.alloc(0), senderTimestamp: Math.floor(Date.now() / 1000), ...this.keys.get(key) }); }
+    await this.remembers(chat);
     this.sent.set(sent!.key.id!, sent!.message); this.mine.push(sent!.key.id!); upsertWhatsAppMessages(this.state, [toWhatsAppMessage(sent!, { selfId: socket.user?.id })!], { preferExisting: true });
+  }
+  async expires(chat: string) {
+    const after = await resolveWhatsAppEphemeralExpiration(this.backend.getSocket(), chat, this.state.chatsById[chat]?.ephemeralExpirationSeconds ?? this.timers.get(chat)); if (after !== undefined) this.timers.set(chat, after);
+    return after;
+  }
+  // It means to remember that they have our token, but writes that where it is lost (into a transaction that is over).
+  async remembers(chat: string) {
+    if (chat.endsWith("@s.whatsapp.net")) { await wait(20); const name = this.keys.get(`lid-mapping.${chat.split("@")[0]}`), key = `tctoken.${name ? `${name}@lid` : chat}`; this.keys.set(key, { token: Buffer.alloc(0), senderTimestamp: Math.floor(Date.now() / 1000), ...this.keys.get(key) }); }
+  }
+  // Pictures as it sends them; and what it does not send, as baileys would.
+  async pictures(chat: string, all: Array<{ data: Buffer; type: string }>, caption = "", reply?: string) {
+    const socket = this.backend.getSocket(); const after = await this.expires(chat);
+    for (const sent of await sendWhatsAppImages(socket, chat, all.map(({ data, type }) => ({ mediaType: type as any, base64: data.toString("base64"), sizeBytes: data.length })), caption, reply ? this.quoted(chat, reply) : undefined, after)) { this.sent.set(sent.key.id!, sent.message); this.mine.push(sent.key.id!); upsertWhatsAppMessages(this.state, [toWhatsAppMessage(sent, { selfId: socket.user?.id })!], { preferExisting: true }); }
+    await this.remembers(chat);
+  }
+  async upload(chat: string, content: any) { const sent = await this.backend.getSocket().sendMessage(chat, content, buildWhatsAppSendOptions(undefined, await this.expires(chat))); await this.remembers(chat); this.mine.push(sent!.key.id!); upsertWhatsAppMessages(this.state, [toWhatsAppMessage(sent!, { selfId: this.backend.getSocket().user?.id })!], { preferExisting: true }); }
+  quoted(chat: string, reply: string): any {
+    const q = this.message(chat, reply);
+    return { key: { id: q.key.id, remoteJid: q.key.chatId, fromMe: q.key.fromMe ?? q.fromMe, participant: q.key.participantId }, message: q.content.kind === "text" ? { conversation: q.content.text } : q.content.kind === "media" && q.content.caption ? { extendedTextMessage: { text: q.content.caption } } : { conversation: "" }, messageTimestamp: Math.floor((q.timestampMs ?? 0) / 1000) };
   }
   timers = new Map<string, number>();
   sent = new Map<string, any>();                                    // the current client has no such memory, and so says something again only to the first that asks, and to nobody's second device
@@ -133,8 +154,8 @@ export class Dc extends Side {
     if (path !== "/test/look") return "";
     this.looks++;
     for (const each of this.told.splice(0)) each(body.toString());
-    this.told = this.asked.splice(0);
-    return this.orders.splice(0).join("\n");
+    this.told = this.asked.splice(0, 1);
+    return this.orders.splice(0, 1).join("");
   }
   // Has it done; what comes back is the test program's own.
   do(verb: string, ...args: string[]) { this.orders.push([verb, ...args].map((s) => s.replace(/\n/g, "\x01")).join("\t")); return new Promise<string>((done) => this.asked.push(done)); }

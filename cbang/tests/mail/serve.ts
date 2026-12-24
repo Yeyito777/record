@@ -3,7 +3,7 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { proto } from "@whiskeysockets/baileys/WAProto/index.js";
 import { Dc, Now, lineOf, wait, type Shown, type Side } from "../lib-whatsapp-sides";
-import { Device, type Person } from "../lib-whatsapp-mail";
+import { Device, Person } from "../lib-whatsapp-mail";
 
 const dir = process.argv[2]!;
 for (const each of ["info", "warn", "debug", "log", "error"] as const) console[each] = () => {};       // libsignal tells its keys
@@ -198,6 +198,17 @@ function compare(step: string, what: string, a: string[], b: string[]) {
   for (const line of a) { const i = left.indexOf(line); if (i >= 0) { left.splice(i, 1); rights++; } else tell(`the current client has ${line}`); }
   for (const line of left) tell(`dc has ${line}`);
 }
+// A thousand people in a group: no tick may take long, and the second message goes to them all without keys.
+async function crowd() {
+  const chat = "120363000000001000@g.us", { post, it } = dc, all = Person.crowd(new Device("4917700000000@s.whatsapp.net"), 1000); post.people.push(...all); post.lids = false;
+  it.groups.set(chat, { subject: "All of them", members: [dc.phone.jid.replace(/:\d+/, ""), ...all.map((p) => p.jid(false)), post.people[0]!.jid(false)] });
+  await post.write(post.people[0]!.devices[0]!, chat, { conversation: "so many" }, { id: "CROWD" }); await dc.quiet(300); await dc.open(chat);
+  for (const [text, many] of [["hello all", 1000], ["and again", 0]] as const) {
+    await dc.do("slowest"); const n = post.came.length, at = Date.now(); await dc.do("send", chat, "", text); while (post.came.length === n && Date.now() - at < 15000) await wait(10);
+    const c = post.came[n]; right((c?.crowd ?? 0) === many && [...c?.by.values() ?? []].some((m) => m.conversation === text), `${text}: ${c?.crowd} got a key`);
+    const took = Number(await dc.do("slowest")); say(`crowd, ${text}: ${Date.now() - at} ms, the longest tick ${took} us`); right(took < 50_000, `${text}: a tick took ${took} us`);
+  }
+}
 let us = "Me"; const meant: Array<(all: Shown[]) => Shown[]> = [];
 if (process.env.MAIL_SAY) setInterval(() => { for (const side of [dc, now]) { for (; side.printed < side.post.said.length; side.printed++) say(`  ${side.name === "dc" ? "dc " : "now"} ${side.words(side.post.said[side.printed]!).slice(0, 600)}`); } }, 20);
 const story = (async () => {
@@ -215,6 +226,7 @@ const story = (async () => {
     compare(step.name, "shown", meant.reduce((all, f) => f(all), theirs).map(lineOf), ours.map(lineOf));
     say(`${step.name}: ${Date.now() - at} ms`);
   }
+  if (!process.env.MAIL_STEP || process.env.MAIL_STEP === "crowd") await crowd();
 })().catch((e) => right(false, `it stopped: ${e.stack}`));
 
 writeFileSync(`${dir}/whatsapp-root.bin`, dc.wa.root); writeFileSync(`${dir}/whatsapp.txt`, `port ${dc.wa.port}\n`);

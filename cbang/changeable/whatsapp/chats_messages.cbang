@@ -42,7 +42,7 @@ module Mail : Hears(10) {
             case ASKED_KEYS: try Devices::given(node);
             case ASKED_MEMBERS: try Posts::grouped(about, node);
             case ASKED_TRUST: try Trust::issued(about, node);
-            case ASKED_HOSTS: try Posts::hosted(node);
+            case ASKED_HOSTS: try Attached::hosted(node);
             default: { }
         }
     }
@@ -50,7 +50,6 @@ module Mail : Hears(10) {
         online = Linked::name[0] != 0;
         if (online) { try Cable::unified(); try present(true); }
         try Seen::opened();
-        try Posts::opened();
     }
     void closed() { online = false; try Devices::closed(); try Posts::closed(); try Missed::closed(); }
 
@@ -393,7 +392,8 @@ module Mail : Hears(10) {
     // Whether the next tick has something to do, in ms; -1: not that we know.
     pub int due() {
         for (int i = 0; i < len(wants); i++) { if (!try wants[i].phone) { return 0; } }
-        int a = try Devices::due(); return a == 0 ? a : try Posts::due();
+        if (try Devices::due() == 0 || try Posts::due() == 0) { return 0; }
+        return try Attached::due();
     }
     pub void forget() { try resize(wants, 0); online = false; try Missed::forget(); try Devices::forget(); try Posts::forget(); try Attached::forget(); try Seen::forget(); }
 

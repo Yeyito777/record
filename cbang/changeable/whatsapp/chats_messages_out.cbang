@@ -1,6 +1,6 @@
 // What we send: one after another, each a little further every tick.
 //
-//     try Posts::send(m, c);                               a message the screen shows as being sent
+//     try Posts::send(m, c);                               a message the screen shows as being sent, with one file or none
 //     try Posts::edit(m, c, words, n, was); try Posts::revoke(c, id, was); try Posts::react(m, c, emoji, n);
 //     try Posts::dropped(m, c);                            one that was not sent is thrown away
 //     try Posts::peer(src, from, n, id);                   a question to our own phone
@@ -13,12 +13,13 @@
 // itself. If the connection goes before it could be told, or dc ends, it is LETTER_UNSURE. "sent.ID" has the Message for
 // a day, for devices that ask for it once more.
 enum PostKind { POST_NEW, POST_CHANGE, POST_AGAIN, POST_ALL, POST_PEER }        // CHANGE: of another message. AGAIN: the same to one device that could not read it, ALL: to all
-enum PostStep { POST_WAITS, POST_MEMBERS, POST_DEVICES, POST_LISTS, POST_SESSIONS, POST_KEYS, POST_SEALS, POST_SAID, POST_FAILED, POST_UNSURE }
+enum PostStep { POST_WAITS, POST_FILE, POST_MEMBERS, POST_DEVICES, POST_LISTS, POST_SESSIONS, POST_KEYS, POST_SEALS, POST_SAID, POST_FAILED, POST_UNSURE }
 
 struct Post {
     PostKind kind; PostStep step;
     int chat; int wa;                       // texts of Store: the jid it goes to, its id
-    int body; int media;                    // the Message, once it is made; the fields of its file
+    int body; int media;                    // the Message, once it is made; the fields of its file, once that is up
+    int file; int type; int name; int wave; int w; int h; int ms;       // the file: texts, and its size or how long it is if it is a voice message
     int who; int count;                     // AGAIN: the device, and which time it asks
     int edit;                               // what WhatsApp is told: 1 an edit, 7 a deletion, 8 one as an admin
     long shown; long letter;                // the id the screen shows it with, and that of the letter: its own, or the one it changes
@@ -64,7 +65,7 @@ module Posts {
         for (int i = 0; i < len(line); i++) { if (try line[i] != p) { try line[k] = try line[i]; k++; } }
         try resize(line, k);
         if (current == p) { current = null; }
-        try Store::drop(try p.chat); try Store::drop(try p.wa); try Store::drop(try p.body); try Store::drop(try p.media); try Store::drop(try p.who); try Store::drop(try p.was);
+        try Store::drop(try p.chat); try Store::drop(try p.wa); try Store::drop(try p.body); try Store::drop(try p.media); try Store::drop(try p.file); try Store::drop(try p.type); try Store::drop(try p.name); try Store::drop(try p.wave); try Store::drop(try p.who); try Store::drop(try p.was);
         try free p;
     }
 
@@ -77,6 +78,7 @@ module Posts {
         int from = Proto::n;
         try Proto::text(1, id); try Proto::flag(2, true); try Proto::number(4, try p.at);
         try Drafts::letter(m, c);
+        if (try Drafts::file(p)) { try p.step = POST_FILE; }
         try Proto::number(12, (int)LETTER_WAITS);
         try Mail::keep(c, from, true);
         try p.letter = try Pages::id(Mail::spot);
@@ -100,6 +102,7 @@ module Posts {
         int from = Proto::n;
         if (!try Drafts::revoke(c, id)) { try Store::drop(was); return; }
         Field key = try Proto::field(Proto::b, try Proto::field(Proto::b, try Proto::whole(from, Proto::n - from), 12), 1); Field ours = try Proto::field(Proto::b, key, 2);
+        if (ours.value == 0 && !try c.group) { Proto::n = from; try Discord::not_deleted(try c.channel, was, id); try Lists::tell("Only messages of your own can be deleted.", "", ""); return; }
         Post@ p = try change(c, id, from); try p.edit = try c.group && ours.value == 0 ? 8 : 7; try p.was = was;
     }
     // It shows at once, and is taken back if it could not be sent.
@@ -127,8 +130,34 @@ module Posts {
 
     // The first that can go. Those of one chat keep their order.
     Post@ next_one() {
-        for (int i = 0; i < len(line); i++) { Post@ p = try line[i]; if (try p.step == POST_WAITS) { return p; } }
+        for (int i = 0; i < len(line); i++) { Post@ p = try line[i]; if (try p.step == POST_WAITS && !try behind(i)) { return p; } }
         return null;
+    }
+    // Whether one before it in its chat still has a file to upload.
+    bool behind(int i) {
+        byte to[128]; byte other[128]; bool asked = false; PostKind kind = try line[i].kind;
+        if (kind != POST_NEW) { return false; }
+        for (int k = 0; k < i; k++) {
+            if (try line[k].step != POST_FILE) { continue; }
+            if (!asked) { try Devices::name(try line[i].chat, to); asked = true; }
+            try Devices::name(try line[k].chat, other); if (try Bytes::same(to, 0, other, 0, 128)) { return true; }
+        }
+        return false;
+    }
+    pub Post@ with_file() { for (int i = 0; i < len(line); i++) { if (try line[i].step == POST_FILE) { return try line[i]; } } return null; }
+    // The file is where it belongs. `media`: what WhatsApp's message says of it, `place`: what we keep to see it ourselves. Both ours now.
+    pub void uploaded(Post@ p, int media, int place) {
+        byte to[128]; try Devices::name(try p.chat, to); Talk@ c = try Chats::get(to); Found f;
+        try p.media = media; try p.step = POST_WAITS;
+        if (c != null) { f = try Pages::by_id(c, try p.letter); }
+        if (f.page != null) {
+            int n = try Pages::body(f, own); Letter l = try Written::open(own, n); int from = Proto::n;
+            try Written::without(own, n, 8);
+            int at = try Proto::open(8); copy(Proto::b, Proto::n, own, l.file.at, l.file.n); Proto::n += l.file.n; Proto::n = try Store::get(place, Proto::b, Proto::n, len(Proto::b)); try Proto::close(at);
+            int k = Proto::n - from; Proto::n = from;
+            try Pages::change(f, true, Proto::b, from, k);
+        }
+        try Store::drop(place);
     }
     pub void step() {
         int now = time_ms();
@@ -137,7 +166,7 @@ module Posts {
         if (try Cable::joined()) {
             if (current == null) { current = try next_one(); cursor = 0; round = 0; }
             long until = time_us() + 1000; Post@ p = current;
-            while (p != null && time_us() < until) {
+            for (int i = 0; i < 100 && p != null && time_us() < until; i++) {       // without a window the time stands still in a tick
                 bool more = further(p) catch (e) {
                     if (e == OutOfBudget) { fail e; }
                     Cable::odd = e; Cable::odd_ones++; try Out::tidy(); try failed(p, "The message could not be encrypted."); break;
@@ -150,7 +179,7 @@ module Posts {
         for (int i = len(line) - 1; i >= 0; i--) {
             Post@ p = try line[i]; PostStep s = try p.step;
             if (s == POST_SAID && now - try p.since > patience) { try unsure(p, "WhatsApp has not confirmed it. Check your phone before resending."); }
-            else if ((int)s < (int)POST_SAID && !try Cable::joined() && now - lost > patience / 2) { try failed(p, "Connection Closed"); }
+            else if ((int)s < (int)POST_SAID && s != POST_FILE && !try Cable::joined() && now - lost > patience / 2) { try failed(p, "Connection Closed"); }
         }
         if (utc_ms() - tidied > 3600000) { tidied = utc_ms(); try tidy(); }
     }
@@ -421,7 +450,7 @@ module Posts {
         }
         if (p != null) { try drop(p); }
     }
-    void failed(Post@ p, const byte[] why) {
+    pub void failed(Post@ p, const byte[] why) {
         if (current == p) { current = null; }
         if (try p.kind == POST_CHANGE) { try undo(p, why); return; }
         if (try p.kind != POST_NEW) { try drop(p); return; }
@@ -489,14 +518,12 @@ module Posts {
         try Mail::erase(true);
     }
 
-    pub void hosted(int node) { }
-    pub void opened() { }
     pub void closed() {
         lost = time_ms();
         for (int i = len(line) - 1; i >= 0; i--) {
             Post@ p = try line[i]; PostStep s = try p.step;
             if (s == POST_SAID) { try unsure(p, "The connection was lost before delivery was confirmed. Check your phone before resending."); }
-            else if ((int)s < (int)POST_SAID) { if (try p.kind == POST_PEER) { try drop(p); } else { try p.step = POST_WAITS; } }        // none of it has gone out
+            else if ((int)s < (int)POST_SAID && s != POST_FILE) { if (try p.kind == POST_PEER) { try drop(p); } else { try p.step = POST_WAITS; } }        // none of it has gone out
         }
         current = null;
     }

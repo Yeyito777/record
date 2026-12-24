@@ -13,6 +13,7 @@ module Test {
         return true;
     }
 
+    Fetch@ gets[*];
     void add(const byte[] text) { n = try Bytes::put(b, n, text); }
     void number(long x) { n = try Bytes::put_number(b, n, x); }
     // Everything that is kept, chat by chat from the newest message on, and then what the open chat shows.
@@ -63,6 +64,8 @@ module Test {
     // Of the newest that the screen has in the state `s`.
     Message@ newest(MessageState s) { if (!alive(App::chat)) { return null; } Message@ m = try App::chat.newest; while (m != null && try m.state != s) { m = try m.older; } return m; }
 
+    int named(int i) { int x = 0; for (int k = 0; k < try long_[i]; k++) { x = x * 10 + (int)(try word[i][k]) - '0'; } return x; }
+    pub int slowest;                                // tick of dc, in us
     bool verb(const byte[] what) { return try Bytes::is(word[0], 0, long_[0], what); }
     void act() {
         byte jid[128]; copy(jid, 0, word[1], 0, long_[1] < 127 ? long_[1] : 127);
@@ -73,13 +76,25 @@ module Test {
         else if (try verb("send")) {
             byte no[300];
             if (!try Services::may_send(try Homes::serving(HOME_WHATSAPP), App::chat, long_[3], 0, no)) { try add(no); return; }
+            if (Uploads::count > 0) { try Uploads::send(App::chat, own, try written(3), long_[2] > 0 ? try message(c, 2) : null, true); return; }
             try Discord::send(App::chat, own, try written(3), long_[2] > 0 ? try message(c, 2) : null, true);
         }
+        else if (try verb("paste")) { try Uploads::pasted_one(word[2], "", word[3]); }
+        else if (try verb("upload")) { try Uploads::add(word[2], 0, long_[2]); try add(App::notice); }
+        else if (try verb("voice")) { int k = disk_read(word[2], 0L, own) catch 0; byte wave[345]; fill(wave, 0); copy(wave, 0, word[4], 0, long_[4]); try Uploads::recorded(own, k, 3210, wave, true); }
+        else if (try verb("get")) {
+            Message@ m = try message(c, 2); int k = try Store::get(try m.raw, own, 0, len(own)); int at = 0;
+            while (at < k && !try Bytes::is(own, at, 14, "whatsapp:file/")) { at++; }
+            int to = at; while (to < k && try own[to] != '"') { to++; }
+            try push(gets, try Fetches::ask(own, at, to - at)); try number(len(gets) - 1);
+        }
+        else if (try verb("got")) { Fetch@ f = try gets[try named(1)]; if (try f.state != FETCH_WAITS && try System::written(try f.after)) { try add(try f.state == FETCH_THERE ? "there " : "no "); int k = try Store::get(try f.what, own, 0, 1000); copy(b, n, own, 0, k); n += k; } }
         else if (try verb("edit")) { try Discord::edit(try message(c, 2), own, try written(3)); }
         else if (try verb("delete")) { try Discord::delete(try message(c, 2)); }
         else if (try verb("react")) { try Discord::react(try message(c, 2), 0L, word[3], long_[3], long_[3] > 0); }
         else if (try verb("drop")) { Message@ m = try newest(MESSAGE_UNSURE); if (m == null) { m = try newest(MESSAGE_FAILED); } if (m != null) { try Discord::delete(m); } }
-        else if (try verb("patience")) { Posts::patience = 0; for (int i = 0; i < long_[1]; i++) { Posts::patience = Posts::patience * 10 + (int)(try word[1][i]) - '0'; } }
+        else if (try verb("patience")) { Posts::patience = try named(1); }
+        else if (try verb("slowest")) { try number(slowest); slowest = 0; }
         else if (try verb("stop")) { try Cable::stop(); }
         else if (try verb("start")) { try Cable::join(); }
         else if (try verb("end")) { print(word[1]); over = true; quit(); }
@@ -88,7 +103,7 @@ module Test {
     void acts() {
         int at = 0;
         while (at < got) {
-            words = 0; fill(long_, 0); for (int i = 0; i < 4; i++) { try fill(word[i], 0, 0, 200); }
+            words = 0; fill(long_, 0); for (int i = 0; i < 6; i++) { try fill(word[i], 0, 0, 200); }
             while (at < got && try answer[at] != '\n') {
                 int k = 0;
                 while (at < got && try answer[at] != '\n' && try answer[at] != '\t') { try word[words][k] = (byte)(try answer[at] == 1 ? '\n' : try answer[at]); k++; at++; }
@@ -121,4 +136,4 @@ void init() {
     Screen::cols = 120; Screen::rows = 40;
     try App::begin();
 }
-void tick() { try App::step(); tick_wait(1); try Test::step(); }
+void tick() { long from = time_us(); try App::step(); int took = (int)(time_us() - from); if (took > Test::slowest) { Test::slowest = took; } tick_wait(1); try Test::step(); }

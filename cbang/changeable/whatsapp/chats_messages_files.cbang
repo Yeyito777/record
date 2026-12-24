@@ -1,5 +1,362 @@
+// The files of messages: those of others are fetched when somebody wants to see them, ours go up before the
+// message does. All of it in pieces, a little each tick.
+//
+//     try Attached::get(f);                        a Fetch of "whatsapp:file/CHAT/MESSAGE"
+//     try Attached::told(node);                    the phone has put a file there again that had gone
+//     try Attached::hosted(node);                  where files go, and what allows us to
+//     Post p, step POST_FILE, with p.file:         ends in Posts::uploaded or Posts::failed
+//
+// One that has gone from the servers, where they are kept for some weeks, is asked of the phone, once.
+//
+// A file of ours is encrypted twice: the address it goes to has the sum of what goes there, so that has to be known
+// first, and to keep it until then would take as much room again.
+enum GetStep { GET_WAITS, GET_COMES, GET_ASKED, GET_WRITTEN, GET_JOINED }
+struct Getting {
+    Fetch@ f; GetStep step; Pull@ pull; int slot;                   // slot: in `parts`, -1 if it has none
+    byte kind[12]; byte key[32]; byte chat[128]; byte who[128]; bool mine;
+    int url; int path; int wa;                                      // texts of Store
+    int got; int pieces; long name; bool again; int since; long after; Running@ join;
+}
+enum GiveStep { GIVE_SUM, GIVE_HOST, GIVE_UP, GIVE_ANSWER }
+struct Giving {
+    Post@ p; GiveStep step; byte path[1024]; byte kind[12]; byte key[32]; byte type[64];
+    MediaFile@ m; long at; long size; byte sum[32]; byte sealed_sum[32];            // at: how much of it has been read
+    Running@ look; byte thumb[8192]; int nthumb; int seconds;                       // a small picture of it, or how long it is
+    int host; Http@ h; int since; int from; int to; bool last;                      // out[from .. to) has not gone yet
+}
+
 module Attached {
-    pub void told(int node) { }
-    pub void step() { }
-    pub void forget() { }
+    const int SLOTS = 4; const int PART = 1048576; const int BIT = 16384;
+    Getting@ gets[*]; byte parts[SLOTS][1200000]; bool taken[SLOTS]; long made; bool swept;
+    Giving@ giving; byte bit[BIT]; byte out[32768]; byte answer[16384]; int nanswer; byte line[8192];
+    byte own[262144]; byte args[2200];
+    byte hosts[8][256]; int nhosts; byte auth[2048]; int until; bool asking;        // of media_conn
+    JsonReader@ reader; Json1 list[200];
+
+    // ---- those of others ----
+
+    pub void get(Fetch@ f) {
+        byte url[100]; int n = try Store::get(try f.url, url, 0, 99); int at = 14; long chat = 0; long id = 0;
+        while (at < n && try url[at] != '/') { chat = chat * 10 + try url[at] - '0'; at++; }
+        for (at++; at < n; at++) { id = id * 10 + try url[at] - '0'; }
+        Talk@ c = try Chats::of(chat); Found found;
+        if (c != null) { found = try Pages::by_id(c, id); }
+        if (found.page == null) { try Fetches::failed(f, "The message is gone.", true); return; }
+        int k = try Pages::body(found, own); Letter l = try Written::open(own, k);
+        Field key = try Proto::field(own, l.file, 8); Field path = try Proto::field(own, l.file, 9); Field link = try Proto::field(own, l.file, 10);
+        if (key.n != 32 || path.n == 0 && link.n == 0) { try Fetches::failed(f, "WhatsApp did not say where this file is.", true); return; }
+        if (!try Cable::joined()) { try Fetches::failed(f, "WhatsApp is not connected.", false); return; }
+        Getting@ g = try new Getting;
+        made++; try g.f = f; try g.slot = -1; try g.name = utc_ms() * 1000 + made % 1000;
+        try kind_of(l.kind, g.kind); try copy(g.key, 0, own, key.at, 32);
+        try g.path = try Store::put(own, path.at, path.n); try g.url = try Store::put(own, link.at, link.n); try g.wa = try Store::put(own, l.wa.at, l.wa.n);
+        try g.mine = l.mine; try Chats::jid(c, g.chat);
+        if (!l.mine && try c.group) { try copy(g.who, 0, own, l.from.at, l.from.n); try Seen::called(g.who, try Proto::field(own, try Proto::whole(0, k), 17).id != 0); }
+        try push(gets, g);
+    }
+    void kind_of(LetterKind k, byte[] dst) { copy(dst, k == LETTER_VIDEO ? "Video" : k == LETTER_AUDIO ? "Audio" : k == LETTER_FILE ? "Document" : "Image"); }
+
+    void let_go(int i) {
+        Getting@ g = try gets[i];
+        if (alive(try g.pull)) { try Pulls::drop(try g.pull); }
+        if (alive(try g.join)) { try Run::stop(try g.join); try free g.join; }
+        if (try g.slot >= 0) { try taken[g.slot] = false; }
+        try Store::drop(try g.url); try Store::drop(try g.path); try Store::drop(try g.wa);
+        try free g;
+        for (int k = i + 1; k < len(gets); k++) { try gets[k - 1] = try gets[k]; }
+        try resize(gets, len(gets) - 1);
+    }
+    int name(Getting@ g, int piece, byte[] dst) {
+        fill(dst, 0); int n = try Bytes::put(dst, 0, "fetched/"); n = try Bytes::put_number(dst, n, try g.name);
+        return piece < 0 ? n : try Bytes::put_number(dst, try Bytes::put(dst, n, "."), piece);
+    }
+    // The full path of a file below data/.
+    int full(const byte[] below, byte[] dst) { fill(dst, 0); int n = env_read("DC_DATA", dst) catch 0; return try Bytes::put(dst, try Bytes::put(dst, n, "/"), below); }
+    void begin(Getting@ g) {
+        byte url[4096]; byte path[4096]; int nurl = try Store::get(try g.url, url, 0, 4096); int npath = try Store::get(try g.path, path, 0, 4096);
+        try g.got = 0; try g.pieces = 0; try g.step = GET_COMES;
+        try g.pull = try Pulls::start(g.kind, g.key, 0, url, nurl, path, npath);
+    }
+    void write(Getting@ g) {
+        byte called[80]; try name(g, try g.pieces, called);
+        try g.after = try System::write(called, parts[g.slot], try g.got);
+        try g.pieces += 1; try g.got = 0;
+    }
+
+    // Does the next bit of one. True: it is over.
+    bool more(Getting@ g, long until_us) {
+        byte called[80]; Fetch@ f = try g.f;
+        if (!alive(f)) { return true; }
+        switch (try g.step) {
+            case GET_WAITS: {
+                for (int i = 0; i < SLOTS; i++) { if (!try taken[i]) { try taken[i] = true; try g.slot = i; try begin(g); return false; } }
+                return false;
+            }
+            case GET_COMES: {
+                Pull@ p = try g.pull; int before = -1;
+                for (int i = 0; i < 8 && try p.state == PULL_ON && time_us() < until_us && before != try g.got; i++) {
+                    before = try g.got;
+                    try g.got = before + try Pulls::step(p, parts[g.slot], before);
+                    if (try g.got >= PART) { try write(g); before = -1; }
+                }
+                if (try p.state == PULL_ON) { return false; }
+                int status = try p.status; bool good = try p.state == PULL_DONE;
+                try Pulls::drop(p);
+                if (good) {
+                    if (try g.got == 0 && try g.pieces == 0) { try Fetches::failed(f, "WhatsApp returned an empty media file.", true); return true; }
+                    if (try g.got > 0) { try write(g); }
+                    try taken[g.slot] = false; try g.slot = -1; try g.step = GET_WRITTEN;
+                    return false;
+                }
+                if (status == 403 || status == 404 || status == 410) {
+                    if (try g.again || !try Cable::joined()) { try unrecovered(g); return true; }
+                    try ask(g); return false;
+                }
+                try Fetches::failed(f, status == 0 ? "The connection failed." : "WhatsApp's server did not give the file.", false);
+                return true;
+            }
+            case GET_ASKED: { if (time_ms() - try g.since < 30000 && try Cable::joined()) { return false; } try unrecovered(g); return true; }
+            case GET_WRITTEN: {
+                if (try g.pieces == 1) { int n = try name(g, 0, called); try Fetches::there(f, called, n); return true; }
+                if (!try System::written(try g.after)) { return false; }
+                try name(g, -1, called); int n = try full(called, args); n = try Bytes::put_number(args, n + 1, try g.pieces);
+                try g.join = try Run::start("i=0; while [ $i -lt $2 ]; do cat \"$1.$i\" || exit 1; rm -f \"$1.$i\"; i=$((i+1)); done > \"$1\"", args, n, "", 0, 120000);
+                try g.step = GET_JOINED;
+                return false;
+            }
+            case GET_JOINED: {
+                if (!try Run::over(try g.join)) { return false; }
+                if (try g.join.status != 0) { try Fetches::failed(f, "It could not be written.", false); return true; }
+                int n = try name(g, -1, called); try Fetches::there(f, called, n);
+                return true;
+            }
+        }
+        return true;
+    }
+    void unrecovered(Getting@ g) { try Fetches::failed(try g.f, "WhatsApp could not recover this expired media. Open WhatsApp on your phone and retry; the original file may no longer be available.", true); }
+
+    // Our phone is to put it there once more.
+    void ask(Getting@ g) {
+        byte wa[128]; byte me[128]; byte sealed[300]; byte iv[12]; try Devices::name(try g.wa, wa); try Acks::plain(Linked::jid, me);
+        int n = try Media::again_seal(g.key, 0, wa, sealed, iv);
+        try Out::open("receipt"); try Out::attr("id", wa); try Out::attr("to", me); try Out::attr("type", "server-error");
+            try Out::open("encrypt"); try Out::open("enc_p"); try Out::bytes(sealed, 0, n); try Out::close(); try Out::open("enc_iv"); try Out::bytes(iv, 0, 12); try Out::close(); try Out::close();
+            try Out::open("rmr"); try Out::attr("jid", g.chat); try Out::attr("from_me", try g.mine ? "true" : "false"); if (try g.who[0] != 0) { try Out::attr("participant", g.who); } try Out::close();
+        try Out::close();
+        try g.again = true; try g.step = GET_ASKED; try g.since = time_ms();
+    }
+    pub void told(int node) {
+        byte id[128]; byte wa[128]; byte iv[12]; try Nodes::copy_of(try Nodes::attr(node, "id"), id);
+        int e = try Nodes::child(node, "encrypt"); Part sealed = try Nodes::content(try Nodes::child(e, "enc_p")); Part dice = try Nodes::content(try Nodes::child(e, "enc_iv"));
+        for (int i = len(gets) - 1; i >= 0; i--) {
+            Getting@ g = try gets[i]; try Devices::name(try g.wa, wa);
+            if (try g.step != GET_ASKED || !try Bytes::same(wa, 0, id, 0, 128)) { continue; }
+            int n = 0;
+            if (try Nodes::child(node, "error") == 0 && dice.n == 12 && sealed.n < len(own)) {
+                copy(iv, 0, Nodes::b, dice.at, 12);
+                n = Media::again_open(g.key, 0, id, Nodes::b, sealed.at, sealed.n, iv, own) catch (e2) { if (e2 == OutOfBudget) { fail e2; } n = 0; }
+            }
+            Field all = try Proto::whole(0, n); Field path = try Proto::field(own, all, 2); Field how = try Proto::field(own, all, 3);
+            if (how.value != 1 || path.n == 0) { try unrecovered(g); try let_go(i); continue; }
+            try Store::drop(try g.path); try g.path = try Store::put(own, path.at, path.n);
+            try Store::drop(try g.url); int k = 0; if (nhosts > 0) { k = try Bytes::put(line, try Bytes::put(line, 0, "https://"), hosts[0]); } try g.url = try Store::put(line, 0, k);
+            try begin(g);
+        }
+    }
+
+    // ---- ours ----
+
+    // The kind that goes with a type, and what a document is.
+    pub LetterKind kind_for(const byte[] type, int n) {
+        if (try Bytes::is(type, 0, n, "image/jpeg") || try Bytes::is(type, 0, n, "image/png") || try Bytes::is(type, 0, n, "image/webp") || try Bytes::is(type, 0, n, "image/gif")) { return LETTER_IMAGE; }
+        if (try Bytes::is(type, 0, n, "video/mp4")) { return LETTER_VIDEO; }
+        return n > 6 && try Bytes::is(type, 0, 6, "audio/") ? LETTER_AUDIO : LETTER_FILE;
+    }
+
+    void take(Post@ p) {
+        Giving@ g = try new Giving;
+        giving = g; try g.p = p; try Store::get(try p.file, g.path, 0, 1023); try Store::get(try p.type, g.type, 0, 63);
+        LetterKind k = try kind_for(g.type, try Bytes::length(g.type)); try kind_of(k, g.kind);
+        try g.size = disk_size(g.path) catch 0L;
+        if (try g.size == 0) { try stop("The file cannot be read."); return; }
+        try g.m = try Media::make(g.kind); try copy(g.key, g.m.key);
+        int n = try Bytes::put(args, 0, g.path);
+        if (k == LETTER_IMAGE || k == LETTER_VIDEO) { try g.look = try Run::start("ffmpeg -v error -nostdin -i \"$1\" -vf scale=32:-1 -frames:v 1 -q:v 8 -f mjpeg - 2>/dev/null", args, n, "", 0, 20000); }
+        else if (k == LETTER_AUDIO && try p.ms == 0) { try g.look = try Run::start("ffprobe -v error -show_entries format=duration -of csv=p=0 \"$1\" 2>/dev/null", args, n, "", 0, 20000); }
+    }
+    void looked(Giving@ g) {
+        Running@ r = try g.look; int n = try r.n;
+        if (try r.status == 0 && n > 2 && try Bytes::is(g.kind, 0, 5, "Audio")) { for (int i = 0; i < n && try r.said[i] >= '0' && try r.said[i] <= '9'; i++) { try g.seconds = try g.seconds * 10 + try r.said[i] - '0'; } }
+        else if (n > 2 && n <= 8192 && try r.said[0] == 0xff && try r.said[1] == 0xd8) { try copy(g.thumb, 0, r.said, 0, n); try g.nthumb = n; }
+        try free g.look;
+    }
+    void stop(const byte[] why) {
+        Giving@ g = giving; Post@ p = try g.p; giving = null;
+        if (alive(try g.m)) { try free g.m; }
+        if (alive(try g.h)) { try Web::close(try g.h); }
+        if (alive(try g.look)) { try Run::stop(try g.look); try free g.look; }
+        try free g;
+        if (alive(p) && len(why) > 0) { try Posts::failed(p, why); }
+    }
+
+    // Encrypts the next bit of it into out[to ..). False: that was the end.
+    bool sealed(Giving@ g) {
+        int n = disk_read(g.path, try g.at, bit) catch -1;
+        if (n < 0 || try g.at + n > try g.size) { fail Refused; }
+        try g.at += n;
+        if (n > 0) { try g.to += try Media::write(try g.m, bit, 0, n, out, try g.to); }
+        if (n == BIT) { return true; }
+        if (try g.at != try g.size) { fail Refused; }
+        try g.to += try Media::write_end(try g.m, out, try g.to);
+        return false;
+    }
+
+    void send(long until_us) {
+        Giving@ g = giving;
+        if (!alive(try g.p)) { try stop(""); return; }
+        if (alive(try g.look) && try Run::over(try g.look)) { try looked(g); }
+        switch (try g.step) {
+            case GIVE_SUM: {
+                for (int i = 0; i < 32 && time_us() < until_us; i++) {
+                    try g.to = 0;
+                    if (try sealed(g)) { continue; }
+                    try copy(g.sum, g.m.sum); try copy(g.sealed_sum, g.m.sealed_sum); try free g.m; try g.step = GIVE_HOST; try g.since = time_ms();
+                    return;
+                }
+            }
+            case GIVE_HOST: {
+                if (alive(try g.look) || !try Cable::joined()) { return; }
+                if (nhosts == 0 || time_ms() - until >= 0) {
+                    if (!asking) { asking = true; nhosts = 0; try Out::open("iq"); try Out::attr("type", "set"); try Out::attr("xmlns", "w:m"); try Out::attr("to", "@s.whatsapp.net"); try Cable::ask(ASKED_HOSTS, 0L); try Out::empty("media_conn"); try Out::close(); }
+                    return;
+                }
+                if (try g.host >= nhosts) { try stop("Media upload failed on all hosts"); return; }
+                try up(g);
+            }
+            case GIVE_UP: {
+                Http@ h = try g.h;
+                for (int i = 0; i < 6 && time_us() < until_us; i++) {
+                    if (try g.from == try g.to) {
+                        if (try g.last) { if (!try Bytes::same(g.m.sealed_sum, 0, g.sealed_sum, 0, 32)) { fail Refused; } try free g.m; try g.step = GIVE_ANSWER; break; }
+                        try g.from = 0; try g.to = 0; try g.last = !try sealed(g);
+                    }
+                    int took = try Web::body(h, out, try g.from, try g.to - try g.from);
+                    if (took == 0) { break; }
+                    try g.from += took; try g.since = time_ms();
+                }
+                try hear(g);
+            }
+            case GIVE_ANSWER: try hear(g);
+        }
+    }
+    // What the server says, and that it says nothing.
+    void hear(Giving@ g) {
+        Http@ h = try g.h;
+        nanswer += try Web::read(h, answer, nanswer, len(answer));
+        if (try h.state == HTTP_DONE) {
+            if (reader == null) { reader = try new JsonReader; }
+            try Json::begin(reader, 0, nanswer); int url = 0; int path = 0;
+            bool well = Json::parse(reader, answer, list, len(list)) catch (e) { if (e == OutOfBudget) { fail e; } well = false; }
+            if (well) { url = try word("url"); path = try word("direct_path"); }
+            if (try g.step == GIVE_ANSWER && (url != 0 || path != 0)) { try there(g, url, path); try Store::drop(url); try Store::drop(path); return; }
+            try Store::drop(url); try Store::drop(path);
+            until = time_ms();                                      // the next host with a new permission
+            try next(g);
+        } else if (try h.state == HTTP_FAILED || time_ms() - try g.since > 60000) { try next(g); }
+    }
+    int word(const byte[] called) { int n = try Json::text(list, answer, try Json::get(list, answer, 1, called), line, 0, 4096); return n > 0 ? try Store::put(line, 0, n) : 0; }
+    void next(Giving@ g) { try Web::close(try g.h); if (alive(try g.m)) { try free g.m; } try g.host += 1; try g.step = GIVE_HOST; }
+
+    // The request, with node's lines in node's order.
+    void up(Giving@ g) {
+        byte sum[64]; byte b[64]; int n = try Base64::encode(g.sealed_sum, 0, 32, b, 0); int k = 0;
+        for (int i = 0; i < n && try b[i] != '='; i++) { int c = try b[i]; try sum[k] = (byte)(c == '+' ? '-' : c == '/' ? '_' : c); k++; }
+        LetterKind kind = try kind_for(g.type, try Bytes::length(g.type)); byte hexes[17]; copy(hexes, "0123456789ABCDEF");
+        fill(line, 0);
+        int at = try Bytes::put(line, 0, kind == LETTER_VIDEO ? "POST /mms/video/" : kind == LETTER_AUDIO ? "POST /mms/audio/" : kind == LETTER_FILE ? "POST /mms/document/" : "POST /mms/image/");
+        at = try Bytes::put(line, try Bytes::put(line, at, sum), "?auth=");
+        for (int i = 0; try auth[i] != 0; i++) {
+            int c = (int)(try auth[i]) & 255;
+            if (c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')') { try line[at] = (byte)c; at++; }
+            else { try line[at] = '%'; try line[at + 1] = try hexes[c >> 4]; try line[at + 2] = try hexes[c & 15]; at += 3; }
+        }
+        at = try Bytes::put(line, try Bytes::put(line, at, "&token="), sum);
+        at = try Bytes::put(line, at, " HTTP/1.1\nContent-Type: application/octet-stream\nOrigin: https://web.whatsapp.com\nContent-Length: ");
+        long size = try g.size - try g.size % 16 + 26;
+        at = try Bytes::put_number(line, at, size); at = try Bytes::put(line, at, "\nHost: "); at = try Bytes::put(line, at, hosts[g.host]); try Bytes::put(line, at, "\nConnection: keep-alive\n");
+        Http@ h = Hosts::open(hosts[g.host]) catch (e) { if (e == OutOfBudget) { fail e; } try g.host += 1; return; }
+        try Web::start_as(h, line); try h.owed = size;
+        try g.h = h; try g.m = try Media::take(g.kind, g.key, 0); try g.at = 0; try g.from = 0; try g.to = 0; try g.last = false; nanswer = 0; try g.since = time_ms(); try g.step = GIVE_UP;
+    }
+
+    pub void hosted(int node) {
+        asking = false; nhosts = 0;
+        int all = try Nodes::child(node, "media_conn");
+        if (all == 0) { if (giving != null && try giving.step == GIVE_HOST && try Cable::joined()) { try stop("WhatsApp did not say where files go."); } return; }
+        try Nodes::copy_of(try Nodes::attr(all, "auth"), auth); until = time_ms() + (int)(try Nodes::number(all, "ttl")) * 1000;
+        for (int i = try Nodes::first(all); i != 0; i = try Nodes::next(i)) {
+            Part name = try Nodes::attr(i, "hostname");
+            if (try Nodes::is(i, "host") && nhosts < 8 && name.n > 0 && name.n < 256) { try Nodes::copy_of(name, hosts[nhosts]); if (try Pulls::ours(hosts[nhosts])) { nhosts++; } }
+        }
+        if (nhosts == 0 && giving != null && try giving.step == GIVE_HOST) { try stop("Media upload failed on all hosts"); }
+    }
+
+    // It is there. The fields of WhatsApp's message about it, in their order.
+    void there(Giving@ g, int url, int path) {
+        Post@ p = try g.p; int from = Proto::n; LetterKind k = try kind_for(g.type, try Bytes::length(g.type)); long when = utc_ms() / 1000; byte name_[256]; int nname = try Store::get(try p.name, name_, 0, 255);
+        bool voice = try p.ms > 0; int s = voice ? try p.ms / 1000 : try g.seconds;
+        int ids[] = { 4, 5, 8, 9, 11, 12 };                         // fileSha256, fileLength, mediaKey, fileEncSha256, directPath, mediaKeyTimestamp
+        if (k == LETTER_VIDEO) { ids[0] = 3; ids[1] = 4; ids[2] = 6; ids[3] = 11; ids[4] = 13; ids[5] = 14; }
+        if (k == LETTER_AUDIO) { ids[0] = 3; ids[1] = 4; ids[2] = 7; ids[3] = 8; ids[4] = 9; ids[5] = 10; }
+        if (k == LETTER_FILE) { ids[2] = 7; ids[3] = 9; ids[4] = 10; ids[5] = 11; }
+        int n = try Store::get(url, line, 0, 4096); try Proto::bytes(1, line, 0, n);
+        try Proto::text(2, voice ? "audio/ogg; codecs=opus" : g.type);
+        try Proto::bytes(ids[0], g.sum, 0, 32); try Proto::number(ids[1], try g.size);
+        if (k == LETTER_IMAGE && try p.w > 0) { try Proto::number(6, try p.h); try Proto::number(7, try p.w); }
+        if (k == LETTER_AUDIO) { if (s > 0) { try Proto::number(5, s); } if (voice) { try Proto::flag(6, true); } }
+        try Proto::bytes(ids[2], g.key, 0, 32);
+        if (k == LETTER_FILE) { try Proto::bytes(8, name_, 0, nname); }
+        try Proto::bytes(ids[3], g.sealed_sum, 0, 32);
+        n = try Store::get(path, line, 0, 4096); try Proto::bytes(ids[4], line, 0, n); try Proto::number(ids[5], when);
+        if (try g.nthumb > 0) { try Proto::bytes(16, g.thumb, 0, try g.nthumb); }
+        if (voice) { byte loud[64]; try waves(p, loud); try Proto::bytes(19, loud, 0, 64); }
+        int media = try Store::put(Proto::b, from, Proto::n - from); Proto::n = from;
+        // and where it is for ourselves
+        try Proto::bytes(8, g.key, 0, 32); try Proto::bytes(9, line, 0, n); n = try Store::get(url, line, 0, 4096); try Proto::bytes(10, line, 0, n);
+        int place = try Store::put(Proto::b, from, Proto::n - from); Proto::n = from;
+        try stop(""); try Posts::uploaded(p, media, place);
+    }
+    // How loud it is, as Discord has it (up to 256 values, in base64), made into 64 from 0 to 100.
+    void waves(Post@ p, byte[] dst) {
+        byte text[400]; byte all[300]; int n = try Store::get(try p.wave, text, 0, 399); n = try Base64::decode(text, 0, n, all, 0); int top = 1; int sums[64];
+        if (n < 1) { fill(dst, 0); return; }
+        for (int i = 0; i < 64; i++) {
+            int a = i * n / 64; int b = (i + 1) * n / 64; if (b <= a) { b = a + 1; } int sum = 0;
+            for (int k = a; k < b; k++) { sum += (int)(try all[k]) & 255; }
+            try sums[i] = try sum / (b - a); if (try sums[i] > top) { top = try sums[i]; }
+        }
+        for (int i = 0; i < 64; i++) { try dst[i] = (byte)(try (try sums[i]) * 100 / top); }
+    }
+
+    // ---- each tick ----
+
+    pub void step() {
+        if (!swept) {                                               // what a crash has left
+            swept = true; byte dir[1024]; int n = try full("fetched", dir);
+            if (dir[0] == '/' && n > 9) { Run::off("find \"$1\" -type f -mmin +60 -delete", dir, n) catch { } }
+        }
+        long until_us = time_us() + 1500;
+        for (int i = 0; i < len(gets); i++) {
+            bool over = more(try gets[i], until_us) catch (e) { if (e == OutOfBudget) { fail e; } Cable::odd = e; Cable::odd_ones++; try Fetches::failed(try gets[i].f, "It could not be loaded.", false); over = true; }
+            if (over) { try let_go(i); i--; }
+        }
+        if (giving == null) { Post@ p = try Posts::with_file(); if (p != null) { try take(p); } }
+        if (giving != null) { send(until_us) catch (e) { if (e == OutOfBudget) { fail e; } Cable::odd = e; Cable::odd_ones++; if (giving != null) { try stop(e == Refused ? "The file changed while it was sent." : "The file could not be sent."); } } }
+    }
+    pub int due() {
+        if (len(gets) > 0) { return 4; }
+        if (giving == null) { return -1; }
+        return try giving.step == GIVE_SUM ? 0 : 4;
+    }
+    pub void forget() { while (len(gets) > 0) { try Fetches::failed(try gets[0].f, "WhatsApp is not connected.", false); try let_go(0); } if (giving != null) { try stop(""); } nhosts = 0; asking = false; }
 }

@@ -117,9 +117,9 @@ module ChatKeys {
     // Once marks it, twice deletes it.
     void remove(Message@ m) {
         if (!alive(m)) { doomed = 0; return; }
-        if (try Homes::service(try m.channel) >= 0 && try m.state != MESSAGE_NOTE) {
+        if (try Homes::service(try m.channel) >= 0 && try m.state != MESSAGE_NOTE && try m.state != MESSAGE_SENT) {
             doomed = 0;
-            if (try m.state == MESSAGE_SENT || try m.state == MESSAGE_SENDING) { try App::tell("Deleting external messages is not supported yet.", TONE_WARNING); } else { try Discord::delete(m); }
+            if (try m.state == MESSAGE_SENDING) { try App::tell("It is still being sent.", TONE_WARNING); } else { try Discord::delete(m); }
             return;
         }
         if (doomed != try m.id) { doomed = try m.id; return; }

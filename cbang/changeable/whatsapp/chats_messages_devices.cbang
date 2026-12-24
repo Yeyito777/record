@@ -169,7 +169,7 @@ module Devices {
     pub int due() { return begun < len(got) ? 0 : -1; }
     pub void step() {
         long until = time_us() + 1000;
-        while (begun < len(got)) {
+        for (int i = 0; i < 8 && begun < len(got); i++) {
             byte jid[128]; try name(try got_for[begun], jid); Bundle b = try got[begun]; begun++;
             Sessions::begin(jid, b) catch (e) { if (e == OutOfBudget) { fail e; } Cable::odd = e; Cable::odd_ones++; }
             if (time_us() >= until) { break; }

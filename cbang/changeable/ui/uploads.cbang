@@ -24,9 +24,10 @@ struct Parcel {
 }
 
 module Uploads {
-    const int MOST = 10; const long LIMIT = 8388608L; const int PIECE = 1048576;
-    pub Upload list[MOST]; pub int count; Upload away[MOST]; int naway;
+    const int MOST = 10; const int MOST_SERVED = 30; const long LIMIT = 8388608L; const int PIECE = 1048576;
+    pub Upload list[MOST_SERVED]; pub int count; Upload away[MOST_SERVED]; int naway;
     Parcel@ waiting[*];                                 // the first is the one being sent
+    Parcel@ served[*];                                  // those a service sends, each on its own: a message for each file
     Parcel@ unheard[*];                                 // voice messages that could not be sent, and not be put back yet
     pub Parcel@ shrinking; Running@ smaller;                // a file that is made smaller first
     int made; byte boundary[64];
@@ -123,7 +124,8 @@ module Uploads {
     pub void pasted_one(const byte[] path, const byte[] name, const byte[] format) {
         byte no[300];
         if (!(try taken(no))) { try App::tell(no, TONE_WARNING); return; }
-        if (count == MOST) { try App::tell("Discord takes at most 10 files with a message.", TONE_WARNING); return; }
+        if (alive(App::chat) && try Homes::service(App::chat) >= 0) { if (count == MOST_SERVED) { try App::tell("At most 30 files can be sent at once.", TONE_WARNING); return; } }
+        else if (count >= MOST) { try App::tell("Discord takes at most 10 files with a message.", TONE_WARNING); return; }
         Upload u;
         try word(path, u.path);
         u.size = disk_size(u.path) catch 0L;
@@ -217,7 +219,7 @@ module Uploads {
         try Bytes::move(p.files[0].name, 0, args, slash, end - slash < 256 ? end - slash : 255);
         try p.files[0].size = size;
         try kind_of(p.files[0].name, p.files[0].kind);
-        if (size > LIMIT) { try shrink(p); return; }
+        if (size > LIMIT && try Homes::service(App::chat) < 0) { try shrink(p); return; }
         try say("Uploading ", p);
         try go(p, "", 0);
     }
@@ -280,6 +282,13 @@ module Uploads {
     // ---- sending ----
 
     pub void send(Channel@ c, const byte[] text, int n, Message@ to, bool ping) {
+        if (count > 1 && try Homes::service(c) >= 0) {              // the text and what it answers go with the first
+            Upload all[MOST_SERVED]; int many = count;
+            for (int i = 0; i < many; i++) { try all[i] = try list[i]; }
+            for (int i = 0; i < many; i++) { list[0] = try all[i]; count = 1; if (i > 0) { Editor::n = 0; } try send(c, text, i > 0 ? 0 : n, i > 0 ? null : to, ping); }
+            return;
+        }
+        if (count > MOST) { try App::tell("Discord takes at most 10 files with a message.", TONE_WARNING); return; }
         Parcel@ p = try new Parcel;
         try p.c = c; try p.to = to; try p.ping = ping;
         try p.draft = try Store::put(Editor::words, 0, Editor::n);
@@ -315,7 +324,7 @@ module Uploads {
         long id = utc_ms();
         for (int i = 0; i < try p.n; i++) {
             Upload u = try p.files[i];
-            if (u.w == 0 && count < MOST && try Pictures::starts(u.kind, 0, 6, "image/")) { try list[count] = u; try measure(count); u = try list[count]; }
+            if (u.w == 0 && count < MOST_SERVED && try Pictures::starts(u.kind, 0, 6, "image/")) { try list[count] = u; try measure(count); u = try list[count]; }
             at = try Bytes::put(more, at, i > 0 ? ",{\"id\":\"" : "{\"id\":\""); at = try Bytes::put_number(more, at, id * 16 + i);
             at = try Bytes::put(more, at, "\",\"filename\":"); at = try Json::put(more, at, u.name, 0, try Bytes::length(u.name));
             at = try Bytes::put(more, at, ",\"size\":"); at = try Bytes::put_number(more, at, u.size);
@@ -328,9 +337,10 @@ module Uploads {
         }
         at = try Bytes::put(more, at, "]");
         try p.m = try Discord::made(try p.c, text, n, try p.to, try p.ping, more, at);
+        if (App::chat == try p.c) { try Chat::scroll(3, 1); }
+        if (try Homes::service(try p.c) >= 0) { try push(served, p); try Discord::post(try p.m); return; }
         try p.m.state = MESSAGE_SENDING;
         Model::changed++;
-        if (App::chat == try p.c) { try Chat::scroll(3, 1); }
         try push(waiting, p);
         if (len(waiting) == 1) { try begin(p); }
     }
@@ -386,11 +396,23 @@ module Uploads {
         try line(words);
     }
 
+    // How those went that a service sends: their files are ours until then.
+    void serve() {
+        for (int i = len(served) - 1; i >= 0; i--) {
+            Parcel@ p = try served[i]; Message@ m = try p.m; bool there = alive(m);
+            if (there && (try m.state == MESSAGE_SENDING || try m.state == MESSAGE_UNSURE)) { continue; }
+            for (int k = i + 1; k < len(served); k++) { try served[k - 1] = try served[k]; }
+            try resize(served, len(served) - 1);
+            try ended(p, !there || try m.state == MESSAGE_SENT);
+        }
+    }
+
     pub int due() { if (len(waiting) == 0) { return -1; } return alive(try waiting[0].call) ? -1 : 0; }
 
     pub void step() {
         if (alive(smaller) && try Run::over(smaller)) { try shrunk(); try free smaller; }
         if (len(unheard) > 0) { try put_back(); }
+        try serve();
         if (len(waiting) == 0) { return; }
         Parcel@ p = try waiting[0];
         if (alive(try p.call)) { return; }
@@ -438,6 +460,10 @@ module Uploads {
     void over(Parcel@ p, bool sent) {
         for (int i = 1; i < len(waiting); i++) { try waiting[i - 1] = try waiting[i]; }
         try resize(waiting, len(waiting) - 1);
+        try ended(p, sent);
+        if (len(waiting) > 0) { try begin(try waiting[0]); }
+    }
+    void ended(Parcel@ p, bool sent) {
         if (sent) {
             if (try p.command && try saying(p)) { try App::tell("", TONE_MUTED); }
             for (int i = 0; i < try p.n; i++) { try remove(try p.files[i]); }
@@ -450,7 +476,6 @@ module Uploads {
         }
         if (try p.path != 0) { try ServerCommands::posted(sent, args); }
         if (len(unheard) == 0 || try unheard[len(unheard) - 1] != p) { try forget(p); }
-        if (len(waiting) > 0) { try begin(try waiting[0]); }
     }
     // Whether nothing is being written where it was sent.
     bool idle(Parcel@ p) { return App::chat == try p.c && Editor::n == 0 && count == 0 && !alive(Prompt::reply_to) && !alive(Prompt::editing) && !Prompt::composing && !VoiceNote::on; }

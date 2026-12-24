@@ -89,7 +89,7 @@ module WhatsApp : Services(10) {
     void mute(Channel@ c, bool yes) { Talk@ t = try Chats::of(try c.id); if (t != null) { try Lists::mute(t, yes); } }
     void fetch(Fetch@ f) {
         byte url[20]; try Store::get(try f.url, url, 0, 17);
-        if (try Bytes::has(url, 20, "whatsapp:picture/")) { try Lists::picture(f); } else { try Fetches::failed(f, "WhatsApp is not connected.", false); }
+        if (try Bytes::has(url, 20, "whatsapp:picture/")) { try Lists::picture(f); } else if (try Bytes::has(url, 20, "whatsapp:file/")) { try Attached::get(f); } else { try Fetches::failed(f, "WhatsApp is not connected.", false); }
     }
 }
 

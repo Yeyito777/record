@@ -93,18 +93,15 @@ module Shown {
         Field type = try Proto::field(b, l.file, 1); Field size = try Proto::field(b, l.file, 3);
         Field wide = try Proto::field(b, l.file, 4); Field tall = try Proto::field(b, l.file, 5); Field s = try Proto::field(b, l.file, 6); Field flags = try Proto::field(b, l.file, 7);
         bool sticker = l.kind == LETTER_STICKER;
-        if (sticker) { try put(",\"sticker_items\":[{\"name\":\"WhatsApp sticker\",\"format_type\":1,\"id\":\""); try number(id); }
-        else {
-            if ((flags.value & Written::VOICE) != 0) { try put(",\"flags\":8192"); }
-            try put(",\"attachments\":[{\"id\":\""); try number(id);
+        if (!sticker && (flags.value & Written::VOICE) != 0) { try put(",\"flags\":8192"); }
+        try put(sticker ? ",\"sticker_items\":[{\"name\":\"WhatsApp sticker\",\"format_type\":1,\"id\":\"" : ",\"attachments\":[{\"id\":\""); try number(id);
             try put("\",\"filename\":"); try name_of_file(b, l);
             if (type.n > 0) { try put(",\"content_type\":"); try quoted(b, type.at, type.n); }
             try put(",\"size\":"); try number(size.value);
             if (wide.value > 0 && tall.value > 0) { try put(",\"width\":"); try number(wide.value); try put(",\"height\":"); try number(tall.value); }
             if (s.id != 0) { try put(",\"duration_secs\":"); try number(s.value); }
             if ((flags.value & Written::LOOPS) != 0) { try put(",\"flags\":32"); }
-        }
-        try put(sticker ? "\",\"url\":\"whatsapp:file/" : ",\"url\":\"whatsapp:file/"); try number(chat); try put("/"); try number(id); try put("\"}]");
+        try put(",\"url\":\"whatsapp:file/"); try number(chat); try put("/"); try number(id); try put("\"}]");
     }
 
     void reactions(const byte[] b, Letter l) {

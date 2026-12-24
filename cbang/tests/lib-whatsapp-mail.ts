@@ -6,6 +6,7 @@
 //     await post.serve(line);                              a connection of the client, until it is over
 //     await post.write(mika.devices[0], chat, { conversation: "hello" })       a message; it is kept until the client has acknowledged it
 //     post.came                                            what the client has sent, decrypted by all it was for
+import { createDecipheriv, createHash, createHmac, hkdfSync } from "node:crypto";
 import { createRequire } from "node:module";
 import { proto } from "@whiskeysockets/baileys/WAProto/index.js";
 import { makeLibSignalRepository } from "@whiskeysockets/baileys/lib/Signal/libsignal.js";
@@ -56,11 +57,13 @@ export class Device {
 export class Person {
   phone: string; lid: string; name: string; devices: Device[];
   constructor(phone: string, lid: string, name: string, numbers: number[]) { this.phone = phone; this.lid = lid; this.name = name; this.devices = numbers.map((n) => { const d = new Device(n ? `${phone}:${n}@s.whatsapp.net` : `${phone}@s.whatsapp.net`); d.person = this; return d; }); }
+  // People who only have the keys of `d` to give out, and read nothing: there may be thousands.
+  static crowd(d: Device, n: number) { const keys = d.bundle(""); return Array.from({ length: n }, (_, i) => { const p = new Person(`49177${1000000 + i}`, `77${1000000 + i}`, `One of many ${i}`, []); p.devices = [{ jid: p.jid(false), number: 0, person: p, bundle: (jid: string) => ({ ...keys, attrs: { jid } }) } as any]; return p; }); }
   jid(lid: boolean, device = 0) { return `${lid ? this.lid : this.phone}${device ? `:${device}` : ""}@${lid ? "lid" : "s.whatsapp.net"}`; }
 }
 
 const num = (node: Node | undefined) => { let n = 0; for (const b of (node?.content ?? []) as Uint8Array) n = n * 256 + b; return n; };
-export type Came = { id: string; to: string; node: Node; by: Map<string, proto.IMessage>; wrong: string[] };
+export type Came = { id: string; to: string; node: Node; by: Map<string, proto.IMessage>; wrong: string[]; crowd?: number };
 export type How = { id?: string; at?: number; lid?: boolean; mine?: boolean; hide?: boolean; edit?: string; attrs?: Record<string, string>; spoil?: boolean; lost?: boolean; enc?: Record<string, string>; keyless?: boolean };
 
 export class Post {
@@ -152,10 +155,11 @@ export class Post {
   }
   private async message(node: Node) {
     const it: Came = { id: node.attrs.id!, to: node.attrs.to!, node, by: new Map(), wrong: [] }; const all = node.content as Node[]; const whole = all.find((n) => n.tag === "enc");
-    const take = async (jid: string, enc: Node) => { const d = this.device(jid); if (!d) { it.wrong.push(`nobody has ${jid}`); return; } try { it.by.set(jid, { ...it.by.get(jid), ...proto.Message.toObject(await this.open(d, enc, it.to) as any) }); } catch (e: any) { it.wrong.push(`${jid} cannot read ${enc.attrs.type}: ${e.message}`); } };
+    const take = async (jid: string, enc: Node) => { const d = this.device(jid); if (!d) { it.wrong.push(`nobody has ${jid}`); return; } if (!d.repo) { it.crowd = (it.crowd ?? 0) + 1; return; } try { it.by.set(jid, { ...it.by.get(jid), ...proto.Message.toObject(await this.open(d, enc, it.to) as any) }); } catch (e: any) { it.wrong.push(`${jid} cannot read ${enc.attrs.type}: ${e.message}`); } };
     for (const to of (child(node, "participants")?.content ?? []) as Node[]) if (to.attrs.jid !== this.phone.lid) await take(to.attrs.jid!, child(to, "enc")!);
     if (whole && whole.attrs.type !== "skmsg") await take(node.attrs.participant ?? it.to, whole);
     else if (whole) for (const jid of this.account.groups.get(it.to)?.members ?? []) for (const d of this.whose(jid)?.devices ?? []) if (d.repo && !node.attrs.participant) await take(this.whose(jid)!.jid(jid.endsWith("lid"), d.number), whole);
+    const one = [...it.by.values()].find((x) => !x.deviceSentMessage); const no = one ? this.unseal(one) : ""; if (no) it.wrong.push(no);
     const token = child(child(node, "reporting"), "reporting_token");
     if (token && !await this.reports(it, token.content as Buffer)) it.wrong.push("its report token is wrong");
     this.came.push(it); this.wrongs.push(...it.wrong.map((w) => `message ${it.id} to ${it.to}: ${w}`));
@@ -175,6 +179,34 @@ export class Post {
     return false;
   }
 
+  // ---- files ----
+
+  permits = ["A+permit/of==", "Another one"]; ups: Array<{ head: string; clear: Buffer | null; host: string }> = []; down = 0;   // down: so many uploads are refused
+  // What is under this address, or what an upload is answered with.
+  media(path: string, body: Buffer, head: string) {
+    if (!path.startsWith("/mms/")) return this.account.file(path);
+    const url = new URL(`https://x${path}`), sum = createHash("sha256").update(body).digest("base64url"); const host = /host: (.*)/i.exec(head)![1]!;
+    if (url.pathname.split("/")[3] !== sum || url.searchParams.get("token") !== sum || url.searchParams.get("auth") !== this.permits[0]) this.wrongs.push(`an upload that is not allowed: ${path}`);
+    this.ups.push({ head: head.replaceAll(sum, "SUM").replace(/content-length: \d+/i, (s) => s), clear: null, host });
+    if (this.down > 0) { this.down--; this.permits.push(this.permits.shift()!); return JSON.stringify({ error: "no" }); }
+    const directPath = `/v/t62.${this.account.files.size}/${sum.slice(0, 12)}?ccb=11-4&oh=01_x&oe=66`; this.account.files.set(directPath, body);
+    return JSON.stringify({ url: `https://mmg.whatsapp.net${directPath}&mms3=true`, direct_path: directPath });
+  }
+  // What a message says of its file, and whether that is what lies there.
+  private unseal(m: any): string {
+    const field = Object.keys(m).find((k) => m[k]?.mediaKey); if (!field) return ""; const f = m[field]; const kind = { imageMessage: "Image", videoMessage: "Video", audioMessage: "Audio", documentMessage: "Document" }[field]!;
+    const sealed = this.account.files.get(f.directPath); if (!sealed) return `nothing is at ${f.directPath}`;
+    const keys = Buffer.from(hkdfSync("sha256", f.mediaKey, Buffer.alloc(0), `WhatsApp ${kind} Keys`, 112)), iv = keys.subarray(0, 16), body = sealed.subarray(0, -10);
+    if (!createHash("sha256").update(sealed).digest().equals(Buffer.from(f.fileEncSha256))) return "its fileEncSha256 is wrong";
+    if (!createHmac("sha256", keys.subarray(48, 80)).update(iv).update(body).digest().subarray(0, 10).equals(sealed.subarray(-10))) return "its MAC is wrong";
+    const d = createDecipheriv("aes-256-cbc", keys.subarray(16, 48), iv), clear = Buffer.concat([d.update(body), d.final()]);
+    if (!createHash("sha256").update(clear).digest().equals(Buffer.from(f.fileSha256)) || Number(f.fileLength) !== clear.length) return "its fileSha256 or fileLength is wrong";
+    if (f.url !== `https://mmg.whatsapp.net${f.directPath}&mms3=true`) return `its url is ${f.url}`;
+    this.files.push(clear);
+    return "";
+  }
+  files: Buffer[] = [];                                                 // what has come, clear
+
   // ---- the server ----
 
   async answer(node: Node): Promise<Node[] | number | "silence"> {
@@ -188,6 +220,7 @@ export class Post {
       return { tag: "user", attrs: { jid: jid! }, content: [{ tag: "devices", attrs: {}, content: [{ tag: "device-list", attrs: {}, content: all.map((n) => ({ tag: "device", attrs: { id: `${n}`, ...(n ? { "key-index": `${n}` } : {}) } })) }] }, ...(this.lids ? [{ tag: "lid", attrs: { val: p.jid(true) } }] : [])] };
     }) }] }];
     if (xmlns === "privacy" && type === "set") return [];
+    if (xmlns === "w:m") return [{ tag: "media_conn", attrs: { auth: this.permits[0]!, ttl: "300", auth_ttl: "21600", max_buckets: "12" }, content: ["mmg.whatsapp.net", "mms.whatsapp.net"].map((hostname) => ({ tag: "host", attrs: { hostname, maxContentLengthBytes: "104857600" } })) }];
     return await this.account.answer(node) ?? [];
   }
   // One <iq> after the other, as they were asked; the rest as it comes.

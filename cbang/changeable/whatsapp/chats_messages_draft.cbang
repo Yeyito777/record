@@ -59,10 +59,38 @@ module Drafts {
         int n = try Json::text(list, raw, try get("content"), own, 0, len(own) - 1);
         long to = try Json::id(list, raw, try Json::get(list, raw, try get("message_reference"), "message_id"));
         try unmention(c, own, 0, n);
-        try Proto::number(6, (int)LETTER_TEXT);
+        int file = try Json::first(list, try get("attachments")); byte type[64];
+        LetterKind kind = LETTER_TEXT;
+        if (file != 0) { kind = try Attached::kind_for(type, try Json::text(list, raw, try Json::get(list, raw, file, "content_type"), type, 0, 63)); }
+        try Proto::number(6, (int)kind);
         if (nwords > 0) { try Proto::bytes(7, words, 0, nwords); }
+        if (file != 0) {
+            int at = try Proto::open(8); int k = try Json::text(list, raw, try Json::get(list, raw, file, "filename"), own, 0, 255); long s = try Json::number(list, raw, try Json::get(list, raw, file, "duration_secs"));
+            try Proto::text(1, type); if (kind == LETTER_FILE) { try Proto::bytes(2, own, 0, k); }
+            try Proto::number(3, try Json::id(list, raw, try Json::get(list, raw, file, "size")));
+            long w = try Json::number(list, raw, try Json::get(list, raw, file, "width")); if (w > 0) { try Proto::number(4, w); try Proto::number(5, try Json::number(list, raw, try Json::get(list, raw, file, "height"))); }
+            if (s > 0) { try Proto::number(6, s); }
+            if (try Json::get(list, raw, file, "waveform") != 0) { try Proto::number(7, Written::VOICE); }
+            try Proto::close(at);
+        }
         if (to != 0) { try quote(c, to); }
         for (int i = 0; i < nnamed; i++) { byte jid[128]; int k = try Known::name_of(named[i], jid); try Proto::bytes(13, jid, 0, k); }
+    }
+    // The file of the one that `letter` was asked for, whose address is "local:ID:PATH". False: it has none.
+    pub bool file(Post@ p) {
+        int f = try Json::first(list, try get("attachments")); int at = 6;
+        if (f == 0) { return false; }
+        int n = try Json::text(list, raw, try Json::get(list, raw, f, "url"), own, 0, 1200);
+        while (at < n && try own[at - 1] != ':') { at++; }
+        if (!try Bytes::is(own, 0, 6, "local:") || at >= n) { return false; }
+        for (at++; at < n && try own[at - 1] != ':'; at++) { }
+        try p.file = try Store::put(own, at, n - at);
+        n = try Json::text(list, raw, try Json::get(list, raw, f, "content_type"), own, 0, 63); try p.type = try Store::put(own, 0, n);
+        n = try Json::text(list, raw, try Json::get(list, raw, f, "filename"), own, 0, 255); try p.name = try Store::put(own, 0, n);
+        try p.w = try Json::number(list, raw, try Json::get(list, raw, f, "width")); try p.h = try Json::number(list, raw, try Json::get(list, raw, f, "height"));
+        int wave = try Json::get(list, raw, f, "waveform");
+        if (wave != 0) { try p.ms = (int)(try Json::real(list, raw, try Json::get(list, raw, f, "duration_secs")) * 1000.0); n = try Json::text(list, raw, wave, own, 0, 399); try p.wave = try Store::put(own, 0, n); }
+        return true;
     }
     void quote(Talk@ c, long to) {
         Found f = try Pages::by_id(c, to);

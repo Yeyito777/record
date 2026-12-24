@@ -614,6 +614,7 @@ module Lay {
         int all = try stickers(parts, raw, v); int n = 0;
         for (int s = try Json::first(parts, all); s != 0; s = try Json::next(parts, s)) {
             int format = try Json::number(parts, raw, try get(s, "format_type"));
+            if (try get(s, "url") != 0) { if (try shown(try id(s, "id"))) { try boxed(try still(s), 0, 72, 16); } continue; }          // one of a service's
             if ((format == 1 || format == 2 || format == 4) && !details && try shown(try id(s, "id"))) { continue; }
             if (n == 0) { try Rich::say(try Json::count(parts, all) == 1 ? "[sticker]" : "[stickers]", try Theme::ink(Theme::muted)); }
             try Rich::say(n == 0 ? " " : ", ", p);

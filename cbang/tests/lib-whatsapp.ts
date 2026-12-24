@@ -113,7 +113,7 @@ export class WhatsApp {
   port = 0; readonly server: Server; readonly rootPair: Pair = Curve.generateKeyPair(); readonly between: Pair = Curve.generateKeyPair(); readonly long: Pair = Curve.generateKeyPair();
   lines: Line[] = []; wrongs: string[] = []; versions = 0; heads: string[] = []; revision = 1044000123;
   packs = false; badChain = false; deaf = false;                // for the next connections; deaf: there are none
-  other: ((path: string, body: Buffer) => Promise<string | Buffer | undefined> | string | Buffer | undefined) | null = null;      // nothing: 404
+  other: ((path: string, body: Buffer, head: string) => Promise<string | Buffer | undefined> | string | Buffer | undefined) | null = null;      // nothing: 404
   private raws = new Map<Socket, string>();
   constructor(tls: { key: Buffer; cert: Buffer }, script: (line: Line, number: number) => Promise<void>) {
     this.server = createServer(tls);
@@ -122,7 +122,7 @@ export class WhatsApp {
       const parts: Buffer[] = [];
       req.on("data", (b) => parts.push(b)); req.on("end", async () => {
         if (req.url === "/sw.js") { this.versions++; this.heads.push(this.head(req)); res.end(`${"// words\n".repeat(20000)}self.x=JSON.parse("{\\"server_revision\\":17,\\"client_revision\\":${this.revision},\\"y\\":1}")`); return; }
-        const said = await this.other?.(req.url!, Buffer.concat(parts)); res.statusCode = said === undefined ? 404 : 200; res.end(said ?? "");
+        const said = await this.other?.(req.url!, Buffer.concat(parts), this.head(req)); res.statusCode = said === undefined ? 404 : 200; res.end(said ?? "");
       });
     });
     this.server.on("upgrade", (req, socket, rest) => {
