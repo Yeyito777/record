@@ -6,8 +6,8 @@ what comes out of the speakers is compared with it: how late it is, how even, an
     tests/hear.py [SECONDS]            needs pipewire, wireplumber, espeak-ng, ffmpeg, numpy; keeps its files in ~/.cache/dc-hear
     systemd-run --user --scope -q -p CPUWeight=10000 tests/hear.py      on a busy computer, where sound may still have gaps
 
-On a very busy computer (load 40 on 12 cores) this sound server itself loses time, also without dc: then only dc's own
-counters at the end of links.txt say something (lost, dry, skipped, late, gaps).
+On a busy computer this sound server itself stands still now and then, also without dc; what was on its way then does not
+count. dc's own counters are at the end of links.txt (lost, dry, skipped, late, gaps).
 """
 import fcntl, os, pty, re, select, shutil, signal, struct, subprocess, sys, termios, time
 import numpy as np
@@ -64,11 +64,25 @@ def find(x, s):
     c = np.cumsum(np.r_[0, x.astype('f8') ** 2]); e = c[len(s):] - c[: len(k)]
     q = np.where(e > 1e-3, k / np.sqrt((s.astype('f8') ** 2).sum() * np.maximum(e, 1e-3)), 0); j = int(np.argmax(q)); return j, float(q[j])
 
+def holes(mic):
+    """When the sound server stood still, which it does on a busy computer: from then on the recording of the microphone lacks some of what was played."""
+    played = np.fromfile(f'{home}/mic.wav', 'i2')[22:].astype('f4') / 32768; piece = RATE * 3 // 10; lacks = None; before = 0; found = []
+    for at in range(0, len(mic) - piece, piece):
+        s = mic[at: at + piece]
+        if level(s) < -45: continue
+        first = 0 if lacks is None else max(0, at + lacks - RATE); j, q = find(played[first: None if lacks is None else first + 3 * RATE], s); now = first + j - at
+        if q < 0.9: continue
+        if lacks is not None and abs(now - lacks) > RATE // 100: found.append((before / RATE, at / RATE + 0.3))
+        lacks = now; before = at
+    return found
+
 def compare():
     mic = read(f'{home}/mic.f32'); out = read(f'{home}/out.f32').reshape(-1, 2).mean(1)
     n = min(len(mic), len(out)); print(f'recorded: {len(mic) / RATE:.2f} s of the microphone, {len(out) / RATE:.2f} s of the speakers'); mic, out = mic[-n:], out[-n:]       # they end together, but may not begin so
-    piece = RATE * 3 // 10; found = []
+    piece = RATE * 3 // 10; found = []; stood = holes(mic)
+    if stood: print('the sound server stood still at', ', '.join(f'{b:.1f}' for _, b in stood), '(what was on its way then is left out)')
     for at in range(0, min(len(mic), len(out)) - 4 * RATE, piece):
+        if any(a - ECHO / 1000 - 0.8 < at / RATE < b for a, b in stood): continue
         s = mic[at: at + piece]
         if level(s) < -45: continue
         x = out[at: at + 3 * RATE + piece]; j, q = find(x, s); found.append((at / RATE, j * 1000 / RATE, q))
@@ -77,7 +91,7 @@ def compare():
     good = found[began:]; late = np.array([m for _, m, q in good if q > 0.6]) - ECHO; lost = [(round(a, 1), round(q, 2)) for a, _, q in good if q <= 0.6]
     print(f'{len(good)} pieces of 0.3 s: {len(lost)} not recognised {lost[:6]}; late by {np.median(late):.0f} ms, from {late.min():.0f} to {late.max():.0f}; alike {np.median([q for _, _, q in good]):.2f}')
     w = RATE // 100; e = np.array([level(out[i: i + w]) for i in range(0, len(out) - w, w)]); m = np.array([level(mic[i: i + w]) for i in range(0, len(mic) - w, w)])
-    ok = len(lost) <= len(good) * 0.04 and np.median(late) < 400 and late.max() - late.min() < 200
+    ok = len(good) >= 20 and len(lost) <= len(good) * 0.04 and np.median(late) < 400 and late.max() - late.min() < 200
     print(f'hear: {int(ok)} right, {int(not ok)} wrong'); return int(not ok)
 
 pid = 0
