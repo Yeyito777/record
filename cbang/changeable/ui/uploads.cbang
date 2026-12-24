@@ -18,7 +18,7 @@ struct Parcel {
     bool command;
     Upload files[10]; int n;
     int file; long done;                                // how much of them is in Api::large
-    Call@ call;
+    Call@ call; bool joining;                           // joining: it is to get us into the thread
 }
 
 module Uploads {
@@ -352,6 +352,11 @@ module Uploads {
         if (alive(try p.call)) { return; }
         bool shown = try p.path == 0;
         bool gone_from_here = shown && !alive(try p.m);
+        if (try p.call != null && shown && !gone_from_here && try p.m.state == MESSAGE_SENDING) {       // it can go now, or once more without its reply
+            try p.call = null;
+            if (!(try p.joining)) { try begin(p); return; }
+            try p.joining = false;
+        }
         if (try p.call != null || gone_from_here) { try over(p, shown ? gone_from_here : try p.good); return; }
         if (try p.file < try p.n) {                                 // a piece at a time, so that no frame waits
             int i = try p.file;
@@ -370,9 +375,11 @@ module Uploads {
             try b.large = true; try p.number = try b.number; try p.call = b;
             return;
         }
+        Call@ first = try Discord::join(p.m);
+        if (first != null) { try first.parcel = true; try p.call = first; try p.joining = true; return; }
         int at = try Bytes::put(words, 0, "/api/v9/channels/"); at = try Bytes::put_number(words, at, try p.c.id); try Bytes::put(words, at, "/messages");
         Call@ a = try Api::ask(CALL_SEND, "POST", words, "", 0);
-        try a.large = true;
+        try a.large = true; try a.parcel = true;
         try Discord::sending(p.m, a);
         try p.call = a;
     }

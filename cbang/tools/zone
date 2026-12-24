@@ -1,0 +1,5 @@
+#!/bin/sh
+# Prints this computer's time zone, such as America/Toronto.
+z=${TZ:-$(readlink /etc/localtime || cat /etc/timezone 2>/dev/null)}
+z=${z##*zoneinfo/}; z=${z#:}
+echo "${z:-UTC}"

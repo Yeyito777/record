@@ -18,6 +18,7 @@ let line: (FakeGatewaySocket & { ws: any }) | null = null;
 
 let firm = false;               // the next change of a mute is refused
 let invites = 0;
+const unjoined: string[] = world.guilds.flatMap((guild: any) => guild.threads.filter((each: any) => !each.member).map((each: any) => each.id));
 
 const dm = world.directMessages[3];
 const other = [...world.users.values()].find((user: any) => user.id === (dm.recipients?.[0]?.id));
@@ -73,6 +74,7 @@ const tricks: Record<string, () => Response | void> = {
   invalid: () => line?.deliver({ op: 9, d: false as any }),
   silent: () => { deaf = true; },
   slow: () => { refuse = [() => json({ message: "You are being rate limited.", retry_after: 0.3, global: false }, 429)]; },
+  system: () => { refuse = [() => json({ message: "Invalid Form Body", code: 50035, errors: { message_reference: { _errors: [{ code: "REPLIES_CANNOT_REPLY_TO_SYSTEM_MESSAGE", message: "Cannot reply to a system message" }] } } }, 400)]; },
   forbid: () => { refuse = [() => json({ message: "Missing Access", code: 50001 }, 403)]; },
   broken: () => { refuse = [1, 2].map(() => () => new Response("<html>bad gateway</html>", { status: 502 })); },
   logout: () => line?.serverClose(4004, "Authentication failed."),
@@ -128,6 +130,7 @@ const web = Bun.serve({
     if (called) { const { recipients } = JSON.parse(await request.text()); if (how === "ring") calls.ring(called, recipients); else { calls.stopped = recipients; calls.update(called, []); } return new Response(null, { status: 204 }); }
     if (path === "/api/v9/gateway") return json({ url: "wss://gateway.discord.gg" });
     if (request.headers.get("host") === "discord.com" && request.headers.get("authorization") !== DEMO_TOKEN) return json({ message: "401: Unauthorized" }, 401);
+    if (request.headers.get("host") === "discord.com" && request.headers.get("x-discord-timezone") !== Intl.DateTimeFormat().resolvedOptions().timeZone) return json({ message: "The wrong time zone" }, 400);
     if (path.startsWith("/api/v9/test/")) return tricks[path.slice(13)]!() ?? new Response(null, { status: 204 });
     if (request.method === "PATCH" && /\/messages\/\d+$/.test(path) && refuse.length > 0) return refuse.shift()!();
     if (path.startsWith("/api/v9/invites/")) {
@@ -137,6 +140,12 @@ const web = Bun.serve({
       return json({ code: path.slice(16), guild: { id: "4242", name: "Kiln Club" }, channel: { id: "4243", type: 0, name: "general" } });
     }
     if (/\/messages$/.test(path) && refuse.length > 0) return refuse.shift()!();
+    const [, thread, entered] = /\/channels\/(\d+)\/(thread-members\/@me|messages)$/.exec(path) ?? [];
+    if (request.method === "POST" && unjoined.includes(thread!)) {        // nobody writes in a thread before they are in it
+      if (entered === "messages") return json({ message: "Not in this thread" }, 403);
+      unjoined.splice(unjoined.indexOf(thread!), 1);
+      return new Response(null, { status: 204 });
+    }
     const form = request.headers.get("content-type")?.startsWith("multipart/form-data");
     const body = request.method === "GET" || (request.method === "DELETE" && !request.headers.has("content-type")) ? undefined : form ? await request.formData() : await request.text();
     if (/\/invites$/.test(path)) return invites++ === 0 ? json({ message: "Missing Permissions", code: 50013 }, 403) : json({ code: "sides" });
@@ -204,17 +213,23 @@ writeFileSync(`${dir}/truth.txt`, Object.entries({
   text: world.guilds[0].channels.find((channel: any) => channel.type === 0).id,
   someone: other.id,
   left: world.guilds[1].id,
+  thread: unjoined[0], thread2: unjoined[1],
 }).map(([name, value]) => `${name} ${value}\n`).join(""));
 // addresses of pictures, one in a line: a large attachment and its size, a server's icon, an emoji's id,
 // then of three GIFs: the still, its width and height, and where it moves; and of a video: its address, width and height
 const pictures = channels.flatMap((channel: any) => (server as any).history(channel.id) ?? []).flatMap((m: any) => m.attachments ?? []).filter((a: any) => a.content_type === "image/png" && a.width > 700);
 const iconed = world.guilds.find((guild: any) => guild.icon);
 const gifs = channels.filter((channel: any) => channel.name === "gifs").flatMap((channel: any) => (server as any).history(channel.id));
+const moves = "https://cdn.discordapp.com/attachments/1/4244/moves.webp";                // a WebP
 const films = [
   ...gifs.flatMap((m: any) => m.embeds ?? []).filter((e: any) => e.type === "gifv").slice(0, 1).map((e: any) => [e.thumbnail.proxy_url, e.thumbnail.width, e.thumbnail.height, e.video.proxy_url]),
-  ...gifs.flatMap((m: any) => m.attachments ?? []).filter((a: any) => /gif$/.test(a.filename)).slice(0, 2).map((a: any) => [a.url, a.width, a.height, a.url]),
+  ...gifs.flatMap((m: any) => m.attachments ?? []).filter((a: any) => /gif$/.test(a.filename)).slice(0, 1).map((a: any) => [a.url, a.width, a.height, a.url]),
+  [moves, 160, 120, moves],
   ...channels.flatMap((channel: any) => (server as any).history(channel.id) ?? []).flatMap((m: any) => m.attachments ?? []).filter((a: any) => a.content_type === "video/mp4").slice(0, 1).map((a: any) => [a.url, a.width, a.height]),
 ].flat();
+const strip = Bun.spawnSync(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=160x120:r=12:d=1", "-loop", "0", "-c:v", "libwebp_anim", "-f", "webp", "pipe:1"]).stdout;
+(server as any).uploads.set("4244", { bytes: Buffer.from(strip), contentType: "image/webp" });
+
 writeFileSync(`${dir}/pictures.txt`, [pictures[0].url, pictures[0].width, pictures[0].height, `https://cdn.discordapp.com/icons/${iconed.id}/${iconed.icon}.png?size=64`, [...world.emojisById.keys()][0], ...films].join("\n") + "\n");
 writeFileSync(`${dir}/token.txt`, DEMO_TOKEN);
 writeFileSync(`${dir}/ready`, "1");

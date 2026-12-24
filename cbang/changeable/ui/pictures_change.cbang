@@ -5,7 +5,7 @@ struct Change { Picture@ p; Running@ r; }
 module PictureChanges {
     const int MOST = 2;
     Change under_way[MOST]; Picture@ waiting[*];
-    byte script[2048]; int n; byte args[4096]; byte where[1024]; int nwhere;
+    byte script[4096]; int n; byte args[4096]; byte where[1024]; int nwhere;
     pub int done;
 
     // The full path of a file of the picture's in data/pictures, in `args` from `at` on. Returns where it ends.
@@ -32,6 +32,7 @@ module PictureChanges {
         try Bytes::put(file, at, ".raw");
         try p.photo = (PictureFiles::whole[0] == 0xff && PictureFiles::whole[1] == 0xd8) || try Bytes::same(PictureFiles::whole, 8, "WEBPVP8 ", 0, 8);
         try p.apng = PictureFiles::whole[0] == 0x89 && try Bytes::has(PictureFiles::whole, size < 4096 ? size : 4096, "acTL");
+        try p.strip = try Bytes::same(PictureFiles::whole, 8, "WEBPVP8X", 0, 8) && (PictureFiles::whole[20] & 2) != 0;
         try file_write(file, PictureFiles::whole, size);
         try p.loading = true;
         try push(waiting, p);
@@ -44,14 +45,22 @@ module PictureChanges {
     void start(int i, Picture@ p) {
         int w = try p.most_w > 0 ? try p.most_w : 2048; int h = try p.most_h > 0 ? try p.most_h : 2048;
         fill(script, 0); n = 0;
+        try put("i=$1 f=; ");
+        if (try p.strip) {                          // ffmpeg reads no WebP that moves, but ImageMagick does
+            try put("m='magick -limit memory 512MiB -limit map 1GiB'; ");
+            if (try p.film) {
+                try put("i=$1.d; mkdir -p \"$i\"; trap 'rm -r \"$1.d\"' EXIT; $m \"webp:$1\" -coalesce -define png:compression-level=1 \"$i/%05d.png\"; ");
+                try put("f=$(magick identify -format '%T\\n' \"webp:$1\" | awk -v l=\"$i/list\" '{ t = $1 > 1 ? $1 : 10; s += t; printf \"file %05d.png\\nduration %.2f\\n\", NR - 1, t / 100 > l } END { print NR * 100 \"/\" s }'); i=$i/list; ");
+            } else { try put("$m \"webp:$1[0]\" \"png:$1.png\" && mv \"$1.png\" \"$1\"; "); }
+        }
         if (try p.film) {
             w = w > 480 ? 480 : w; h = h > 480 ? 480 : h;
             // faster ones go down to 15 frames a second, slower ones keep their own times; what is transparent lies on the page
-            try put(try p.apng ? "k='-f apng'; " : "k=; ");
-            try put("f=$(ffprobe -v error $k -select_streams v:0 -show_entries stream=avg_frame_rate -of csv=p=0 \"$1\"); f=${f%%[!0-9/]*}; a=${f%/*}; b=${f#*/}; ");
+            try put(try p.apng ? "k='-f apng'; " : try p.strip ? "k='-f concat'; " : "k=; ");
+            try put("[ -n \"$f\" ] || f=$(ffprobe -v error $k -select_streams v:0 -show_entries stream=avg_frame_rate -of csv=p=0 \"$i\"); f=${f%%[!0-9/]*}; a=${f%/*}; b=${f#*/}; ");
             try put("[ $((${a:-0} * 2)) -gt $((${b:-1} * 31)) ] && r=fps=15, || r=; s=\"min(1,min(");
             try number(w); try put("/iw,"); try number(h); try put("/ih))\"; ");
-            try put("ffmpeg -v error -nostdin -y -t 30 $k -i \"$1\" -filter_complex \"[0:v]${r}scale='max(2,floor(iw*$s/2)*2)':'max(2,floor(ih*$s/2)*2)':flags=lanczos,format=rgba,split[a][b];[a]drawbox=x=0:y=0:w=iw:h=ih:color=0x");
+            try put("ffmpeg -v error -nostdin -y -t 30 $k -i \"$i\" -filter_complex \"[0:v]${r}scale='max(2,floor(iw*$s/2)*2)':'max(2,floor(ih*$s/2)*2)':flags=lanczos,format=rgba,split[a][b];[a]drawbox=x=0:y=0:w=iw:h=ih:color=0x");
             for (int s = 20; s >= 0; s -= 4) { int d = Theme::page >> s & 15; try script[n] = (byte)(d < 10 ? '0' + d : 'a' + d - 10); n++; }
             try put("@1:t=fill[c];[c][b]overlay=format=auto,format=yuv420p[v]\" -map '[v]' -an -sn -dn -fps_mode passthrough -c:v libx264 -preset veryfast -tune animation -crf 30 ");
             try put("-maxrate 60k -bufsize 60k -g 600 -keyint_min 600 -sc_threshold 0 -f mpegts \"$2\"");

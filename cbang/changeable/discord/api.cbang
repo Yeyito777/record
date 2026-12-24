@@ -3,7 +3,7 @@
 // as JSON. One that is refused for coming too fast is sent again when Discord
 // says it may be; one that is cut off is tried again if asking twice does no harm.
 
-enum CallKind { CALL_GATEWAY, CALL_NEWEST, CALL_OLDER, CALL_NEWER, CALL_AROUND, CALL_PINS, CALL_SEND, CALL_EDIT, CALL_DELETE, CALL_REACT, CALL_READ, CALL_TYPING, CALL_ASKED, CALL_MUTE, CALL_OTHER }
+enum CallKind { CALL_GATEWAY, CALL_NEWEST, CALL_OLDER, CALL_NEWER, CALL_AROUND, CALL_PINS, CALL_SEND, CALL_JOIN, CALL_EDIT, CALL_DELETE, CALL_REACT, CALL_READ, CALL_TYPING, CALL_ASKED, CALL_MUTE, CALL_OTHER }
 enum CallState { CALL_WAITING, CALL_ASKING }
 
 // Somebody outside this directory who wants to hear all that Discord sends: t is what it is called, d what it says.
@@ -20,6 +20,7 @@ struct Call {
     bool harmless;                  // to ask twice
     int tries;
     bool large;                     // its body is in Api::large
+    bool parcel;                    // it is for a message with files, which Uploads sends itself
     int from;                       // header lines that say where in Discord it is asked from (a text), if not from the messages
     int since;                      // time_ms() when it was last sent
     int not_before;                 // time_ms() before which it must not go out
@@ -50,6 +51,12 @@ module Hosts {
 
 // What the desktop app says it is. Discord turns away clients that look like nothing it knows.
 module Agent {
+    // The computer's time zone, such as America/Toronto (tools/zone).
+    byte zone[64];
+    pub int put_zone(byte[] dst, int at) {
+        if (zone[0] == 0) { int n = env_read("DC_ZONE", zone) catch 0; if (n == 0) { copy(zone, "UTC"); } }
+        return try Bytes::put(dst, at, zone);
+    }
     pub int put(byte[] dst, int at) {
         return try Bytes::put(dst, at, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) discord/0.0.115 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36");
     }
@@ -95,6 +102,7 @@ module Api {
         if (try c.from != 0) { at = try Store::get(try c.from, headers, at, 2048); } else { at = try Bytes::put(headers, at, "Referer: https://discord.com/channels/@me\n"); }
         at = try Bytes::put(headers, at, "Sec-Fetch-Dest: empty\nSec-Fetch-Mode: cors\nSec-Fetch-Site: same-origin\nX-Debug-Options: bugReporterEnabled\nX-Discord-Locale: en-US\nUser-Agent: ");
         at = try Agent::put(headers, at);
+        at = try Bytes::put(headers, at, "\nX-Discord-Timezone: "); at = try Agent::put_zone(headers, at);
         at = try Bytes::put(headers, at, "\nX-Super-Properties: ");
         at = try Bytes::put(headers, at, coded);
         at = try Bytes::put(headers, at, "\n");

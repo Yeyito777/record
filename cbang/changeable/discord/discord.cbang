@@ -231,12 +231,38 @@ module Discord {
 
     // Sends one that is not Discord's yet, for the first time or once more.
     pub void post(Message@ m) {
-        if (try m.state == MESSAGE_SENDING) { return; }
+        if (try m.state == MESSAGE_SENDING || try join(m) != null) { return; }
         int at = try payload(m);
         try route("/channels/", try m.channel.id, "/messages");
         Call@ a = try Api::ask(CALL_SEND, "POST", path, body, at);
         try sending(m, a);
     }
+
+    // We have to be in a thread before we write in it. Null if we are; else the message can go once this is answered.
+    pub Call@ join(Message@ m) {
+        Channel@ c = try m.channel;
+        if (try c.sort != SORT_THREAD || try c.joined) { return null; }
+        try route("/channels/", try c.id, "/thread-members/@me?location=Sidebar%20Overflow");
+        Call@ a = try Api::ask(CALL_JOIN, "POST", path, "", 0);
+        try sending(m, a);
+        return a;
+    }
+
+    // Whether Discord does not let one reply to such a message, as to one that says somebody called.
+    bool no_reply_to_it(Message@ m, int status, const Json1[] list, const byte[] src) {
+        if (status != 400 || try m.plain || try Json::number(list, src, try Json::get(list, src, 1, "code")) != 50035) { return false; }
+        byte words[64]; copy(words, "cannot reply to a system message");
+        int from = try list[1].at; int end = try Model::span(list, src, 1);
+        for (int i = from; i + 32 <= end; i++) {
+            int k = 0;
+            while (try words[k] != 0 && try Bytes::lower(try src[i + k]) == try words[k]) { k++; }
+            if (try words[k] == 0) { return true; }
+        }
+        return false;
+    }
+
+    // It is as if it had not been sent yet. One with files is sent by Uploads.
+    void post_again(Message@ m, Call@ a) { if (!(try a.parcel)) { try m.state = MESSAGE_FAILED; try post(m); } }
 
     pub void sending(Message@ m, Call@ a) {
         try a.about = m.channel.id; try a.more = m.id;
@@ -253,6 +279,7 @@ module Discord {
         at = try Bytes::put(body, at, ",\"tts\":false,\"nonce\":\"");
         at = try Bytes::put_number(body, at, try m.id);
         at = try Bytes::put(body, at, "\"");
+        if (try m.plain) { return try Bytes::put(body, at, "}"); }
         if (try Json::get(small, text, 1, "message_reference") != 0) {
             at = try Bytes::put(body, at, ",\"message_reference\":");
             at = try copy_value(at, "message_reference");
@@ -408,7 +435,12 @@ module Discord {
             if (good) { try pinned(c, list, src); return; }
             pinning = false;
             try refused("Could not load pinned messages", status, list, src);
-        } else if (k == CALL_SEND) {
+        } else if (k == CALL_SEND || k == CALL_JOIN) {
+            if (good && k == CALL_JOIN) {
+                if (alive(c)) { try c.joined = true; }
+                if (alive(m)) { try post_again(m, a); }
+                return;
+            }
             if (good) {
                 if (alive(m)) { try Model::drop_message(m); }
                 Message@ real = try Model::message_from(list, src, 1);
@@ -416,6 +448,7 @@ module Discord {
                 return;
             }
             if (!alive(m)) { try refused("Not sent", status, list, src); return; }
+            if (k == CALL_SEND && try no_reply_to_it(m, status, list, src)) { try m.plain = true; try post_again(m, a); return; }
             try m.state = MESSAGE_FAILED;
             try Store::drop(try m.why);
             try m.why = try Store::put(text, 0, try reason(text, 0, status, list, src));

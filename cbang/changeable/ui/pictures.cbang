@@ -27,7 +27,7 @@ struct Picture {
     int far;                        // rows it is away from what can be seen
     bool loading; int tries; int not_before;
     bool film;                      // not a picture but a silent H.264 stream, for pictures_play.cbang
-    bool photo; bool apng;          // of what came, before it was made into what we want
+    bool photo; bool apng; bool strip;      // of what came, before it was made into what we want. strip: a WebP that moves
     Picture@ moves; int rows; int seen_in;       // the film of it, and in how many rows it could be seen in the frame seen_in
     int id; bool there;             // its number in the terminal, and whether that has all of it
 }

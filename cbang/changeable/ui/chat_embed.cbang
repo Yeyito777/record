@@ -318,7 +318,7 @@ module Embed {
         else {
             for (int k = 0; k < nmore; k++) {
                 Mark m = try media(try more[k], "image", false);
-                if (try gif(v)) { m.moves = try Store::put(text, 0, try words(try more[k], try there(try more[k], "proxy_url") ? "proxy_url" : "url", true)); }
+                if (try gif(v) || (try is(v, "type", "image") && try Lay::animated(try more[k]))) { m.moves = try Store::put(text, 0, try words(try more[k], try there(try more[k], "proxy_url") ? "proxy_url" : "url", true)); }
                 try picture(m, "🖼 image", try more[k], 60, 10);
             }
         }

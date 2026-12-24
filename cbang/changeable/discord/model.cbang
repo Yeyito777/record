@@ -73,6 +73,7 @@ struct Message {
     Message@ older; Message@ newer;
     bool gap;                       // there may be more between the older one and this, not loaded. If not, and there is no older one, it is the first there is
     int why;                        // it could not be sent, in Discord's words: a text
+    bool plain;                     // Discord takes no reply to what it answers, so it goes without that
     int laid; int tall; int facts;  // what Chat made of it
 }
 

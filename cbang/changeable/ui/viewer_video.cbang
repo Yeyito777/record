@@ -171,20 +171,18 @@ module Watch : Overlays(11) {
         return try Bytes::put_number(words, n, s);
     }
 
-    int status(bool tight) {
+    int status() {
         int n = 0;
         if (alive(file)) {
             n = try Bytes::put(words, 0, "Downloading video…");
             if (try file.size > 0 && try file.all > 0) { try words[n] = ' '; n = try Bytes::put_number(words, n + 1, try file.all * 100 / file.size); n = try Bytes::put(words, n, "%"); }
-            return try Bytes::put(words, n, " · Esc to close");
+            return n;
         }
-        if (shown == 0) { return try Bytes::put(words, 0, tight ? "Loading…" : "Loading video… · Esc to close"); }
+        if (shown == 0) { return try Bytes::put(words, 0, "Loading video…"); }
         if (state != 2) { n = try Bytes::put(words, 0, state == 0 ? "⋯ " : paused ? "❚❚ " : "▶ "); }
         n = try clock(n, pos);
-        if (lasts > 0) { n = try Bytes::put(words, n, tight ? "/" : " / "); n = try clock(n, lasts); }
-        if (tight) { return try Bytes::put(words, n, state == 2 ? " · Space again" : state == 0 ? "" : paused ? " · Space" : " · Space · h/l"); }
-        if (state == 2) { return try Bytes::put(words, n, " · Space: play again · Esc to close"); }
-        return try Bytes::put(words, n, paused ? " · Space: play · h / l: seek · Esc to close" : " · Space: pause · h / l: seek · Esc to close");
+        if (lasts > 0) { n = try Bytes::put(words, n, " / "); n = try clock(n, lasts); }
+        return n;
     }
 
     pub void draw(Rect all, Rect chat, int prompt_row) {
@@ -194,8 +192,7 @@ module Watch : Overlays(11) {
         byte title[1200];
         try Bytes::move(title, 0, name, 0, nname);
         int m = try Bytes::put(title, nname, " · "); m = try Bytes::put_number(title, m, wide); m = try Bytes::put(title, m, "×"); m = try Bytes::put_number(title, m, tall);
-        int n = try status(false);
-        if (try Width::of(words, 0, n) > r.w + 2) { n = try status(true); }
+        int n = try status();
         r = try ViewerFrame::draw(all, r, title, m, words, n);
         if (alive(screen)) { try Pictures::place(screen, r.row, r.col, r.h, r.w, false); }
     }

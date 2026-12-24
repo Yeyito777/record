@@ -552,6 +552,9 @@ module Lay {
         return try Store::put(text, 0, n);
     }
 
+    // Whether Discord says of a file or a picture that it moves.
+    pub bool animated(int a) { return (try Json::number(parts, raw, try get(a, "flags")) & 32) != 0; }
+
     // The pictures of a message, under its text.
     void pictures(int v) {
         for (int a = try Json::first(parts, try get(v, "attachments")); a != 0; a = try Json::next(parts, a)) {
@@ -561,7 +564,7 @@ module Lay {
             m.wide = try Json::number(parts, raw, try get(a, "width")); m.tall = try Json::number(parts, raw, try get(a, "height"));
             byte name[512];
             int n = try Store::get(m.name, name, 0, len(name));
-            if (try ends(name, n, ".gif")) { m.moves = try kept(a, "url"); }
+            if (try ends(name, n, ".gif") || try animated(a)) { m.moves = try kept(a, "url"); }
             try boxed(m, 0, 72, 16);
         }
         for (int s = try Json::first(parts, try get(v, "sticker_items")); s != 0; s = try Json::next(parts, s)) {
