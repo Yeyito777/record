@@ -173,7 +173,7 @@ module Test {
             case 11:                                                // the same with a picture
                 if (try Look::first()) { return; }
                 if (time_ms() - Look::since < 300) { return; }
-                try Uploads::pasted_one("/etc/hostname", "called.png", "png");
+                try Uploads::pasted_one("/etc/hosts", "called.png", "png");
                 try Prompt::reply(mine, true);
                 try enter("and with this");
                 try Look::next();
@@ -200,7 +200,7 @@ module Test {
                 try Prompt::reply(try newest(), true);
                 try Look::check(!alive(Prompt::reply_to) && try Bytes::has(App::notice, 200, "Select a message to reply."), "a note is no message to answer");
                 try Prompt::leave();
-                try Uploads::pasted_one("/etc/hostname", "here.png", "png");
+                try Uploads::pasted_one("/etc/hosts", "here.png", "png");
                 try Look::check(Prompt::mode == MODE_INSERT, "a pasted picture is there to be written about");
                 try enter("");
                 try Look::next();
@@ -285,7 +285,7 @@ module Test {
                 try Look::press("see /etc/hostna", 0); try Look::tap(Keys::TAB, 0);
                 try Look::next();
             case 29:                                                // files
-                if (!(try prompt_is("see /etc/hostname"))) { return; }
+                if (!(try prompt_is("see /etc/hosts"))) { return; }
                 try Look::check(true, "a file's name");
                 try Editor::clear();
                 try Look::next();
@@ -368,7 +368,7 @@ module Test {
             case 45:
                 if (!(try said((try newest()), "play song=\"a \\\"b\\\" c\" loop=true volume=3"))) { return; }
                 try Look::check(true, "options as they are meant");
-                try Uploads::pasted_one("/etc/hostname", "cover.png", "png");
+                try Uploads::pasted_one("/etc/hosts", "cover.png", "png");
                 try enter("/tune_box play --song=y");
                 try Look::next();
             case 46:                                                 // and with a picture

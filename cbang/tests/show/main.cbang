@@ -32,7 +32,7 @@ module Test {
     void act(int s) {
         asked = false;
         if (s == 0) { try type("/stream"); }
-        if (s == 1) { try Shortcuts::to(FOCUS_SIDE); try Look::press("gg/lounge", 0); try Look::tap(Keys::ENTER, 0); try Look::tap(Keys::ENTER, 0); }
+        if (s == 1) { try Shortcuts::to(FOCUS_SIDE); try Look::press("gg/lounge", 0); for (int i = 0; i < 3; i++) { try Look::tap(Keys::ENTER, 0); } }          // finds it, goes to it, joins
         if (s == 2) { try type("/stream"); }
         if (s == 4) { try Look::trick("wantskey"); }
         if (s == 5) { try Look::trick("wantsfull"); }

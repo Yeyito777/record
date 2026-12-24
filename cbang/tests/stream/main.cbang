@@ -40,7 +40,7 @@ module Test {
 
     void act(int s) {
         got = 0; gaps = 0; if (s < 3) { behind = 1000; }
-        if (s == 0) { many = 0; size = try asset_read("clip.bin", clip); many = try get_int(clip, 0); try Shortcuts::to(FOCUS_SIDE); try Look::press("gg/lounge", 0); try Look::tap(Keys::ENTER, 0); try Look::tap(Keys::ENTER, 0); }
+        if (s == 0) { many = 0; size = try asset_read("clip.bin", clip); many = try get_int(clip, 0); try Shortcuts::to(FOCUS_SIDE); try Look::press("gg/lounge", 0); for (int i = 0; i < 3; i++) { try Look::tap(Keys::ENTER, 0); } }          // finds it, goes to it, joins
         if (s == 1) { try Look::trick("shows"); }
         if (s == 2) { them = try theirs.user; try type("/watch"); }
         if (s == 3) { try ask(); }

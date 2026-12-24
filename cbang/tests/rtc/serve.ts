@@ -31,7 +31,7 @@ const fresh = () => server.person(String(900000000000000000n + next++));
 const short = (p: Person) => Number(BigInt(p.id) % 200n);
 let expected = new Map<string, string>();   // what the client must hear, and from whom
 let steady = false;                         // nothing is changing
-let doubled = 0; let foreign = 0; let kept = 0; let echoes = 0; let deaf = 0;
+let cuts = 0; let doubled = 0; let foreign = 0; let kept = 0; let echoes = 0; let deaf = 0;
 const answered = new Set<string>();
 
 // -- the client under test, which tells us what it hears
@@ -122,7 +122,8 @@ async function run() {
     const goes = server.people.filter(() => random(100) < 25).slice(0, server.people.length - 1 + Math.min(1, comes.length));
     if (what === "change") await server.change(goes, comes, "stays");
     else if (what === "cut") {
-      // cut, with news waiting for when it is back
+      // cut, with news waiting for when it is back; but not a fourth time without a heartbeat between: then it rightly gives up
+      if (++cuts > 2) { await server.next((op) => op === 3); await sleep(100); cuts = 0; }
       const back = server.next((op) => op === 7); server.ws.terminate(); server.ws = null;
       const all = server.change(goes, comes, "stays");
       await back; await all;

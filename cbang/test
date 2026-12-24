@@ -12,7 +12,7 @@ one() {
     d="$T/$1"; a="$d/changeable/assets"; server=; fps=0
     mkdir -p "$a" "$d/data"
     for each in changeable/assets/*; do case "$each" in */roots.bin) ;; *) cp "$each" "$a/" ;; esac; done
-    rm -rf "$d/changeable/lib" "$a/ready"
+    rm -rf "$d/changeable/lib" "$a/ready" "$d/data/settings.json"           # what the last run left open would make this one another
     cp -r changeable/lib "$d/changeable/lib"
     for each in $(cat "tests/$1/needs" 2>/dev/null); do rm -rf "$d/changeable/$each"; cp -r "changeable/$each" "$d/changeable/"; done
     rm -f "$d/changeable"/*.cbang
