@@ -11,12 +11,6 @@ module Calls {
         if (try c.sort != SORT_VOICE && App::chat != c) { try App::go(c); }
     }
 
-    // Somebody's name where the call is.
-    pub int name(Guild@ g, User@ u, byte[] dst, int at, int limit) {
-        Member@ m = g == null ? null : try Model::member(g, u);
-        return m != null && try m.nick != 0 ? try Store::get(try m.nick, dst, at, limit) : try Model::user_name(u, dst, at, limit);
-    }
-
     // What somebody's name is followed by: muted, not heard by our wish, deaf, how loud.
     pub int marks(Voice@ v, byte[] dst, int at) {
         long id = try v.user.id; bool us = try v.user == Model::me; bool here = us && Phone::state != PHONE_OFF && Phone::channel == try v.channel;
@@ -186,7 +180,7 @@ module CallPeople {
         try Screen::block(y, x, 1, w, p);
         bool speaks = try Calls::speaks(v);
         if (speaks) { Pen bar = p; bar.fg = Theme::success; try Screen::cell(y, x, 0x258c, 1, bar); }
-        int n = try Calls::name(g, u, words, 0, 900);
+        int n = try Model::name_in(g, u, words, 0, 900);
         byte url[256];
         int m = try Side::address(url, "avatars/", try u.id, try u.avatar);
         Picture@ q = m > 0 ? try Pictures::of(url, 0, m) : null;

@@ -1,0 +1,177 @@
+// Puts the pictures of a stream together. Each comes in many packets, of which some get
+// lost, come twice or in the wrong order. What is missing is asked for again; if it does
+// not come, only a picture that needs no other can go on from there, a key picture.
+//
+//     Frames::arrive(seq, stamp, marked, src, at, n, now)      a packet has come
+//     while (try Frames::take(dst, now)) { ... n, stamp, key, gap }      the pictures that are whole, in order
+//     Frames::missing(numbers, now, again)                     those to be asked for now
+//
+// A picture is given as H.264 with 00 00 00 01 before each of its units, which is also
+// what those who encrypted it had before them (Dave).
+
+const int SLOTS = 4096;             // packets that are kept, by the last bits of their numbers
+const int GIVEN_UP = 700;           // ms after which a missing packet is not waited for any more
+
+module Frames {
+    byte body[SLOTS][1400]; int size[SLOTS]; int stamps[SLOTS]; bool marks[SLOTS]; bool there[SLOTS];
+    int since[SLOTS]; int asked_at[SLOTS]; int asked[SLOTS];                // of a missing one: since when, and how often it was asked for
+    bool going; int next; int newest;       // next: where the next picture begins, or what is left of a broken one
+    int seen;                               // everything from next up to here has been looked at
+    bool broken; int broken_stamp;          // what next is in has lost its beginning
+    pub bool waiting;                       // for a key picture
+    bool some_key; int key_first; int key_seen;         // the first packet of a key picture that lies further on
+
+    pub int n; pub int stamp; pub bool key; pub bool gap;               // what `take` found
+    pub int came; pub int lost; pub int repaired; pub int skipped;      // packets, and pictures
+
+    pub int apart(int a, int b) { return ((a - b) << 16) >> 16; }       // how far number a is ahead of b
+    int after(int seq) { return (seq + 1) & 0xffff; }
+
+    pub void begin() { going = false; waiting = true; some_key = false; broken = false; came = 0; lost = 0; repaired = 0; skipped = 0; }
+
+    // The next picture must be a key picture, as what was before is not known to the decoder.
+    pub void renew() { waiting = true; }
+
+    void from(int seq) { next = seq; seen = seq; newest = (seq - 1) & 0xffff; going = true; waiting = true; some_key = false; broken = true; broken_stamp = 0; }
+
+    pub void arrive(int seq, int when, bool marked, const byte[] src, int at, int many, int now) {
+        if (many < 0 || many > 1400) { return; }
+        if (!going) { try from(seq); }
+        int far = try apart(seq, next);
+        if (far >= SLOTS || far < -SLOTS) { try from(seq); far = 0; }           // they began anew
+        if (far < 0) { return; }                                                // too late
+        int slot = seq & (SLOTS - 1);
+        if (try apart(seq, newest) > 0) {
+            for (int s = try after(newest); s != seq; s = try after(s)) {
+                int k = s & (SLOTS - 1);
+                try there[k] = false; try since[k] = now; try asked_at[k] = now; try asked[k] = 0;
+            }
+            newest = seq;
+        } else if (try there[slot]) { return; }                                 // came twice
+        else if (try asked[slot] > 0) { repaired++; }
+        try Bytes::move(body[slot], 0, src, at, many);
+        try size[slot] = many; try stamps[slot] = when; try marks[slot] = marked; try there[slot] = true;
+        came++;
+        if (try begins_key(slot) && (!some_key || try apart(seq, key_first) < 0)) {
+            while (try apart(seq, next) > 0) {              // it may begin with units that say little
+                int before = (seq - 1) & 0xffff; int k = before & (SLOTS - 1);
+                if (!(try there[k]) || try stamps[k] != when) { break; }
+                seq = before;
+            }
+            some_key = true; key_first = seq; key_seen = seq;
+        }
+    }
+
+    // Whether a packet has the beginning of a key picture in it: the settings that come before one, or one without them.
+    bool begins_key(int slot) {
+        int many = try size[slot];
+        if (many < 2) { return false; }
+        int kind = try body[slot][0] & 31;
+        if (kind == 7 || kind == 5) { return true; }
+        if (kind == 28) { return try body[slot][1] == 0x85; }
+        int at = 1;
+        while (kind == 24 && at + 2 < many) {
+            int inside = try body[slot][at + 2] & 31;
+            if (inside == 7 || inside == 5) { return true; }
+            at += 2 + try Bytes::get16(body[slot], at);
+        }
+        return false;
+    }
+
+    // Looks from `at` on for the end of the picture that begins at `first`. What it returns is the number after its
+    // last packet if it is whole, else that of the first one that is missing, with `whole` false.
+    bool whole;
+    int look(int first, int at) {
+        whole = false;
+        int when = try stamps[first & (SLOTS - 1)];
+        while (try apart(at, newest) <= 0) {
+            int slot = at & (SLOTS - 1);
+            if (!(try there[slot])) { return at; }
+            if (at != first && try stamps[slot] != when) { whole = true; return at; }       // its end was not marked
+            at = try after(at);
+            if (try marks[slot]) { whole = true; return at; }
+        }
+        return at;
+    }
+
+    // The next picture into dst, if there is one that can be shown.
+    pub bool take(byte[] dst, int now) {
+        while (going && try apart(next, newest) <= 0) {
+            if (some_key && try apart(key_first, next) < 0) { some_key = false; }
+            if (some_key && key_first == next) { broken = false; }
+            seen = try look(next, seen);
+            if (whole) {
+                int first = next; int end = seen; bool good = !broken;
+                next = end; broken = false;
+                if (good && try put(first, end, dst) && n > 0) {
+                    if (key || !waiting) { gap = waiting; waiting = false; return true; }
+                    skipped++;
+                } else if (good && n > 0) { waiting = true; skipped++; }
+                continue;
+            }
+            // held up. If a key picture lies whole further on, everything before it is not needed any more
+            if (some_key && key_first != next) {
+                key_seen = try look(key_first, key_seen);
+                if (whole) { skipped++; next = key_first; seen = key_first; broken = false; waiting = true; some_key = false; continue; }
+            }
+            if (try apart(seen, newest) > 0) { return false; }
+            if (now - try since[seen & (SLOTS - 1)] < GIVEN_UP) { return false; }
+            lost++;
+            next = try after(seen); seen = next; broken = true; waiting = true;
+        }
+        return false;
+    }
+
+    // Copies the picture in the packets from first up to end into dst. False if it makes no sense.
+    bool put(int first, int end, byte[] dst) {
+        n = 0; key = false; stamp = try stamps[first & (SLOTS - 1)];
+        bool open = false;
+        for (int s = first; s != end; s = try after(s)) {
+            int slot = s & (SLOTS - 1); int many = try size[slot];
+            if (many == 0) { continue; }
+            int head = try body[slot][0]; int kind = head & 31;
+            if (n + many + 1024 > len(dst)) { return false; }
+            if (kind >= 1 && kind <= 23) { try unit(dst, head); try Bytes::move(dst, n, body[slot], 1, many - 1); n += many - 1; open = false; }
+            else if (kind == 24) {
+                int at = 1;
+                while (at + 2 < many) {
+                    int m = try Bytes::get16(body[slot], at);
+                    at += 2;
+                    if (m < 1 || at + m > many) { return false; }
+                    try unit(dst, try body[slot][at]); try Bytes::move(dst, n, body[slot], at + 1, m - 1); n += m - 1;
+                    at += m;
+                }
+                open = false;
+            } else if (kind == 28 && many > 2) {
+                int part = try body[slot][1];
+                if (part >= 128) { try unit(dst, (head & 0xe0) | (part & 31)); open = true; } else if (!open) { return false; }
+                try Bytes::move(dst, n, body[slot], 2, many - 2); n += many - 2;
+                if ((part & 64) != 0) { open = false; }
+            } else { return false; }
+        }
+        return !open;
+    }
+    void unit(byte[] dst, int head) {
+        try dst[n] = 0; try dst[n + 1] = 0; try dst[n + 2] = 0; try dst[n + 3] = 1; try dst[n + 4] = (byte)head;
+        n += 5;
+        if ((head & 31) == 5) { key = true; }
+    }
+
+    // The numbers of what is to be asked for now, at most as many as there is room for: after a moment, in which it may
+    // still come by itself, and then again and again.
+    pub int missing(int[] numbers, int now, int again) {
+        int many = 0;
+        if (!going) { return 0; }
+        for (int s = next; try apart(s, newest) < 0 && many < len(numbers); s = try after(s)) {
+            int slot = s & (SLOTS - 1);
+            if (try there[slot]) { continue; }
+            int tried = try asked[slot]; int wait = tried == 0 ? 10 : again;
+            if (tried > 9 || now - try asked_at[slot] < wait || now - try since[slot] >= GIVEN_UP) { continue; }
+            try asked[slot] = tried + 1; try asked_at[slot] = now;
+            try numbers[many] = s; many++;
+        }
+        return many;
+    }
+
+    pub int newest_number() { return newest; }
+}

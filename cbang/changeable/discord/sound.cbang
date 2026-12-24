@@ -60,6 +60,13 @@ module Sound {
         return who == try Model::me.id && open;
     }
 
+    // Whether somebody on this line is heard now; `played`: the stamp of what comes out of the speakers.
+    pub int played;
+    pub bool plays(int line) {
+        for (Talker@ t in Talker) { if (try t.line == line && try t.playing) { played = try t.stamp + try t.at - audio_queued() - 512; return true; } }
+        return false;
+    }
+
     int apart(int a, int b) { return ((a - b) << 16) >> 16; }           // how far number a is ahead of b
 
     void clear(Talker@ t) { for (int i = 0; i < HELD; i++) { try t.size[i] = 0; } try t.some = false; try t.playing = false; }

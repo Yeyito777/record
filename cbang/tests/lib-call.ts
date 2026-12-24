@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { SILENCE, VoiceServer, type Person } from "./lib-voice";
+import { Stream, clip } from "./lib-stream";
 
 /** What people say, as packets of 20 ms: made by ../tools/sounds.ts. */
 const file = readFileSync(new URL("./voices.bin", import.meta.url));
@@ -62,7 +63,7 @@ export class Calls {
       if (there.length > 0) await server.change([], [], "comes");
     });
   }
-  private end(code: number): void { const c = this.call; this.call = null; c?.server.ws?.close(code, "Disconnected."); setTimeout(() => c?.server.udp.close(), 500); }
+  private end(code: number): void { const c = this.call; this.stream?.stop(); this.stream = null; this.call = null; c?.server.ws?.close(code, "Disconnected."); setTimeout(() => c?.server.udp.close(), 500); }
 
   // -- private calls: who is in the one the demo has
   inside: string[] = []; private place = "";
@@ -102,7 +103,39 @@ export class Calls {
   /** Somebody mutes themselves. */
   hushes(id: string, on: boolean): void { const c = this.call; if (c) this.state(c.guild, c.channel, id, `s${id}`, { self_mute: on }); }
 
-  socket(host: string): VoiceServer | null { return this.call && host.startsWith(`demo-${this.call.number}.`) ? this.call.server : null; }
+  // -- streams
+  stream: Stream | null = null; private streams = 0;
+  /** What they show; read only when somebody watches. */
+  shape: Parameters<typeof clip> = (process.env.DC_DEMO_CLIP?.split(",").map((v, i) => i ? Number(v) : v) ?? []) as never;
+  /** Somebody begins to show their screen, or ends it. */
+  shows(id: string, on: boolean): void {
+    const c = this.call; if (!c) return;
+    this.state(c.guild, c.channel, id, `s${id}`, { self_stream: on });
+    if (!on && this.stream?.owner.id === id) this.unwatch("stream_ended", id);
+  }
+  /** Ops 20 and 19 of the gateway: we want to watch, and do not any more. */
+  watch(op: number, name: string): void {
+    const [owner, channel] = name.split(":").reverse();
+    if (op === 19) { this.unwatch("user_requested", owner!); return; }
+    const c = this.call; if (!c || c.channel !== channel) { this.told("STREAM_DELETE", { stream_key: name, reason: "stream_not_found" }); return; }
+    this.stream?.stop();
+    const id = String(700000000000000000n + BigInt(++this.streams)); const s = this.stream = new Stream(this.me, id, owner!, clip(...this.shape)); const token = randomBytes(8).toString("hex");
+    s.sound = this.reads(VOICES[2]!);
+    this.told("STREAM_CREATE", { stream_key: name, rtc_server_id: id, rtc_channel_id: channel, region: "toronto", viewer_ids: [this.me], paused: false });
+    s.start(c.server.session, token, () => this.told("STREAM_SERVER_UPDATE", { stream_key: name, guild_id: null, token, endpoint: `demo-s${this.streams}.discord.media:2083` })).catch((e) => console.error("stream:", e));
+    this.streamed = name;
+  }
+  private streamed = "";
+  private unwatch(reason: string, owner: string, unavailable = false): void {
+    if (!this.stream || this.stream.owner.id !== owner) return;
+    this.stream.stop(); this.stream = null; this.told("STREAM_DELETE", { stream_key: this.streamed, reason, unavailable });
+  }
+  pauses(on: boolean): void { if (this.stream) { this.stream.paused = on; this.told("STREAM_UPDATE", { stream_key: this.streamed, region: "toronto", viewer_ids: [this.me], paused: on }); } }
+  /** The stream's server is lost: it is to be asked for again. */
+  loses(): void { this.stream?.stop(4006); this.stream = null; }
+  private reads(words: Buffer[]): () => Buffer | null { let at = 0; return () => { const one = at < words.length ? words[at]! : SILENCE; at = (at + 1) % (words.length + 30); return one; }; }
+
+  socket(host: string): VoiceServer | null { return this.stream && host.startsWith(`demo-s${this.streams}.`) ? this.stream.server : this.call && host.startsWith(`demo-${this.call.number}.`) ? this.call.server : null; }
 
   // -- talking
   private turns = 0; private memory: Array<{ at: number; opus: Buffer }> = [];

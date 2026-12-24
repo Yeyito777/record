@@ -1,0 +1,116 @@
+// Watching a stream: what is given to be shown must be, byte for byte, what they send, over a line that loses
+// packets and swaps them, with a server that goes away.
+module Test {
+    byte clip[1000000]; int many; int size;
+    User@ them; Voice@ theirs; int turns; bool asked;
+    int which; long was_at; int got; int gaps; int wrong; int behind; bool synced;     // which: the unit of the clip that came last
+
+    void type(const byte[] what) { try Prompt::focus(false); try Look::press(what, 0); try Look::tap(Keys::ENTER, 0); }
+    int start_of(int i) { return 4 + many * 4 + (i == 0 ? 0 : try get_int(clip, i * 4)); }
+    int size_of(int i) { return try get_int(clip, 4 + i * 4) - (i == 0 ? 0 : try get_int(clip, i * 4)); }
+    bool is_unit(int i) { return Stream::n == try size_of(i) && try Bytes::same(Stream::unit, 0, clip, try start_of(i), Stream::n); }
+
+    void look() {
+        while (try Stream::next()) {
+            int step = (int)((Stream::at - was_at + 16666) / 33333);
+            if (step < 0) { synced = false; }              // another server, where time begins anew
+            if (Stream::gap) { gaps++; if (!Stream::key) { wrong++; print("WRONG: a gap without a key picture"); } }
+            else if (step != 1 && !Stream::key) { wrong++; print("WRONG:", step, "pictures on, and no gap"); }
+            if (!synced) { which = -1; for (int i = 0; i < many && which < 0; i++) { if (try is_unit(i)) { which = i; } } synced = which >= 0; }
+            else { which = try (which + step) % many; }
+            if (which < 0 || !(try is_unit(which))) { wrong++; print("WRONG: picture", which, "is not what was sent:", Stream::n, "bytes at", Stream::at); synced = false; }
+            was_at = Stream::at; got++;
+            long heard = try Stream::heard(); int by = (int)((Stream::at - heard) / 1000);
+            if (heard >= 0 && by < behind) { behind = by; }                  // the least of all: this computer may be busy
+        }
+    }
+
+    int count_of(const byte[] what) {
+        int n = try Bytes::length(Discord::notice); int m = len(what);
+        for (int i = 0; i + m < n; i++) {
+            if (!(try Bytes::same(Discord::notice, i, what, 0, m))) { continue; }
+            int v = 0; int at = i + m;
+            while (at < n && try Discord::notice[at] >= '0' && try Discord::notice[at] <= '9') { v = v * 10 + try Discord::notice[at] - '0'; at++; }
+            return v;
+        }
+        return -1;
+    }
+    void ask() { fill(Discord::notice, 0); try Api::ask(CALL_EDIT, "POST", "/api/v9/test/showed", "", 0); }
+
+    void act(int s) {
+        got = 0; gaps = 0; if (s < 3) { behind = 1000; }
+        if (s == 0) { many = 0; size = try asset_read("clip.bin", clip); many = try get_int(clip, 0); try Shortcuts::to(FOCUS_SIDE); try Look::press("gg/lounge", 0); try Look::tap(Keys::ENTER, 0); try Look::tap(Keys::ENTER, 0); }
+        if (s == 1) { try Look::trick("shows"); }
+        if (s == 2) { them = try theirs.user; try Stream::watch(them); }
+        if (s == 3) { try ask(); }
+        if (s == 4) { try Look::trick("leaky"); }
+        if (s == 5) { try ask(); }
+        if (s == 6) { try Look::trick("gone"); }
+        if (s == 7) { try Look::trick("loses"); }
+        if (s == 8) { try Look::trick("pauses"); }
+        if (s == 9) { try Look::trick("goeson"); }
+        if (s == 10) { try Stream::want_key(); }
+        if (s == 11) { try Look::trick("shuts"); }
+        if (s == 12) { try Look::trick("shows"); }
+        if (s == 13) { try Stream::watch(them); }
+        if (s == 14) { try Stream::stop(); }
+        if (s == 15) { try ask(); }
+    }
+
+    bool right(int s) {
+        if (s == 0) { return Phone::state == PHONE_ON && len(Phone::there) >= 3; }
+        if (s == 1) {
+            theirs = null;
+            for (Voice@ v in Voice) { if (try v.channel == Phone::channel && try v.streaming && try v.user != Model::me) { theirs = v; } }
+            if (theirs == null) { return false; }
+            try Look::check(try Look::shows("LIVE"), "somebody shows their screen");
+        }
+        if (s == 2) {
+            if (got < 100) { return false; }
+            if (behind == 1000 && time_ms() - Look::since < 7000) { return false; }          // they are silent for a moment
+            try Look::check(gaps == 1 && !Stream::joining && Stream::on, "it is shown from a key picture on");
+            try Look::check(Stream::width == 640 && Stream::height == 360, "its size");
+            try Look::check(behind > -40 && behind < 400, "sound and pictures are of the same time"); print("  the sound is", behind, "ms behind");
+        }
+        if (s == 3) {
+            int n = try count_of("wrong "); if (n < 0) { return false; }
+            try Look::check(n == 0 && try count_of("reports ") > 1 && try count_of("keys ") >= 1, "what the server is told"); print(" ", Discord::notice);
+        }
+        if (s == 4) {
+            if (time_ms() - Look::since < 6000) { return false; }
+            try Look::check(got > 120 && Frames::repaired > 20, "what gets lost is sent again"); print("  of 180 pictures", got, "in", gaps, "stretches, packets", Frames::came, "repaired", Frames::repaired, "given up", Frames::lost);
+        }
+        if (s == 5) { int n = try count_of("wrong "); if (n < 0) { return false; } try Look::check(n == 0, "what was asked for"); print(" ", Discord::notice); }
+        if (s == 6) {                                       // nothing comes for longer than anything is waited for
+            if (!asked && time_ms() - Look::since > 1500) { asked = true; got = 0; try Look::trick("tight"); }
+            if (!asked || got < 30) { return false; }
+            try Look::check(gaps > 0 && Frames::lost + Frames::skipped > 0, "after a long hole it goes on from a key picture");
+        }
+        if (s == 7) { if (Stream::tries == 0 || got < 30) { return false; } try Look::check(gaps == 1, "back after the server forgot us"); }
+        if (s == 8) { if (!Stream::paused || time_ms() - Look::since < 1200) { return false; } try Look::check(got < 20 && Stream::on, "a pause"); }
+        if (s == 9) { if (Stream::paused || got < 30) { return false; } try Look::check(gaps == 0, "it goes on without a gap"); }
+        if (s == 10) { if (got < 10 || gaps == 0) { return false; } try Look::check(true, "a key picture for whoever shows them anew"); }
+        if (s == 11) { if (Stream::on) { return false; } try Look::check(try Look::shows(" stopped streaming.") && try Rtc::state(STREAM_LINE) == RTC_OFF && Phone::state == PHONE_ON, "it is over"); }
+        if (s == 12) { return try theirs.streaming; }
+        if (s == 13) { if (got < 10) { return false; } try Look::check(gaps == 1, "watched again"); }
+        if (s == 14) { try Look::check(!Stream::on && try Rtc::state(STREAM_LINE) == RTC_OFF, "stopped"); }
+        if (s == 15) {
+            if (!(try Bytes::has(Discord::notice, len(Discord::notice), "no stream"))) { if (time_ms() - Look::since > 5000) { return true; } if (turns % 200 == 0) { try ask(); } return false; }
+            try Look::check(true, "and Discord knows that we do not watch any more");
+            try Look::check(wrong == 0 && Rtc::bad == 0 && Stream::bad == 0, "every picture was what they sent"); print("  could not be decrypted:", Stream::bad, "packets", Rtc::bad, "skipped", Frames::skipped);
+            try Look::done();
+            return false;
+        }
+        return true;
+    }
+
+    pub void step() {
+        if (Look::stage > 1) { try look(); }
+        if (try Look::first()) { turns = 0; try act(Look::stage); return; }
+        turns++;
+        if (time_ms() - Look::since > 7800) { print("stream", (int)Stream::state, "tries", Stream::tries, "line", (int)(try Rtc::state(STREAM_LINE)), try Rtc::code(STREAM_LINE), "got", got, "gaps", gaps, "came", Frames::came, "lost", Frames::lost, "waiting", Frames::waiting, "bad", Stream::bad, Discord::notice); }
+        if (turns > 3 && try right(Look::stage)) { try Look::next(); }
+    }
+}
+void init() { try Look::begin("stream", 120, 40); }
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

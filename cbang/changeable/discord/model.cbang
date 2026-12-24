@@ -402,6 +402,12 @@ module Model {
         return at;
     }
 
+    // Somebody's name in a server, or in general.
+    pub int name_in(Guild@ g, User@ u, byte[] dst, int at, int limit) {
+        Member@ m = g == null ? null : try member(g, u);
+        return m != null && try m.nick != 0 ? try Store::get(try m.nick, dst, at, limit) : try user_name(u, dst, at, limit);
+    }
+
     pub int user_name(User@ u, byte[] dst, int at, int limit) {
         return try Store::get(try u.shown != 0 ? try u.shown : try u.name, dst, at, limit);
     }

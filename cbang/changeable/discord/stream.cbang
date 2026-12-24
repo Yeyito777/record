@@ -1,0 +1,357 @@
+// The stream that we watch, one at most: somebody in the call we are in shows their screen.
+//
+//     Stream::watch(u)        joins their channel too, if we are not in it
+//     Stream::stop()
+//     while (try Stream::next()) { ... unit, n, key, gap, at ... }        the pictures, for whoever shows them (LiveView)
+//
+// A stream has a voice server of its own, in which whoever shows it is the only one who sends. Discord is asked for it
+// over Live and says where it is (STREAM_CREATE, STREAM_SERVER_UPDATE); it knows us there by the session of the call.
+
+enum StreamState { STREAM_OFF, STREAM_ASKING, STREAM_JOINING, STREAM_ON }
+
+const int STREAM_LINE = 1;              // of Rtc
+
+module Stream {
+    pub StreamState state; pub bool on;
+    pub User@ who; pub Channel@ channel;
+    pub bool paused; pub bool joining;              // joining: nothing was seen of it yet
+    pub int width; pub int height;                  // 0: not known
+    byte name[128]; long server; long place; byte token[256]; byte where[256];
+    bool has_place; bool has_server; bool asked; int asked_at; int not_before; int wanted_at; int on_at;
+    pub int tries;                                  // to get it back, since it last went well
+
+    // ---- wanting ----
+
+    Voice@ shown_by(User@ u) { for (Voice@ v in Voice) { if (try v.user == u && try v.streaming && alive(try v.channel)) { return v; } } return null; }
+
+    pub void watch(User@ u) {
+        if (!alive(u) || u == Model::me || (on && who == u)) { return; }
+        Voice@ v = try shown_by(u);
+        if (v == null) { try say_of(u, " is not streaming."); return; }
+        try stop();
+        Channel@ c = try v.channel; Guild@ g = try v.guild;
+        if (Phone::state == PHONE_OFF || Phone::channel != c) { try Phone::join(c); }
+        if (Phone::state == PHONE_OFF) { return; }
+        who = u; channel = c; on = true; joining = true; paused = false; tries = 0; width = 0; height = 0;
+        fill(name, 0);
+        int m = try Bytes::put(name, 0, g == null ? "call:" : "guild:");
+        if (g != null) { m = try Bytes::put_number(name, m, try g.id); m = try Bytes::put(name, m, ":"); }
+        m = try Bytes::put_number(name, m, try c.id); m = try Bytes::put(name, m, ":"); try Bytes::put_number(name, m, try u.id);
+        state = STREAM_ASKING; asked = false; not_before = time_ms(); wanted_at = not_before;
+        Model::changed++;
+    }
+
+    pub void stop() {
+        if (!on) { return; }
+        if (asked) { try Live::stream(19, name); }
+        try end();
+    }
+
+    void end() {
+        try cut();
+        on = false; state = STREAM_OFF; who = null; channel = null; joining = false; paused = false;
+        Model::changed++;
+    }
+    void cut() { try Rtc::close(STREAM_LINE); try Sound::end(STREAM_LINE); try Frames::begin(); has_sound = false; has_film = false; key_tries = 0; }
+
+    void say_of(User@ u, const byte[] what) {
+        byte text[512]; int m = try Model::name_in(Phone::guild, u, text, 0, 300);
+        try Bytes::put(text, m, what);
+        try Discord::tell(text);
+    }
+
+    // It is over, not by our wish.
+    void over(const byte[] why) { User@ u = who; try end(); if (alive(u)) { try say_of(u, why); } }
+
+    // Asks for it again.
+    void again(const byte[] why) {
+        tries++;
+        if (tries > 8) { try over(why); return; }
+        try cut();
+        int wait = 250;
+        for (int i = 1; i < tries && wait < 5000; i++) { wait = wait * 2; }
+        state = STREAM_ASKING; asked = false; not_before = time_ms() + wait; wanted_at = not_before;
+        Model::changed++;
+    }
+
+    // ---- going on ----
+
+    pub void step(int now) {
+        if (!on) { return; }
+        if (!alive(who) || !alive(channel) || Phone::state == PHONE_OFF || Phone::channel != channel) { try stop(); return; }
+        if (state == STREAM_ASKING) {
+            if (!asked) {
+                if (now - not_before < 0) { return; }
+                if (Phone::state != PHONE_ON || Live::state != LIVE_ON) {
+                    if (now - wanted_at > 30000) { try over("'s stream was given up: there is no connection to Discord."); }
+                    return;
+                }
+                has_place = false; has_server = false; asked = true; asked_at = now;
+                try Live::stream(20, name);
+                return;
+            }
+            if (has_place && has_server) {
+                try cut();
+                try Rtc::open(STREAM_LINE, server, place, Phone::session, token, where, true);
+                state = STREAM_JOINING;
+                return;
+            }
+            if (now - asked_at > 10000) { try again("'s stream cannot be watched: Discord did not answer."); }
+            return;
+        }
+        for (int i = 0; i < 1000 && try Rtc::hear(STREAM_LINE); i++) { try arrived(now); }
+        RtcState line = try Rtc::state(STREAM_LINE);
+        if (line == RTC_ENDED) { try again("'s stream was cut."); return; }
+        if (line != RTC_ON) { return; }
+        if (state == STREAM_JOINING) { state = STREAM_ON; on_at = now; Model::changed++; }
+        if (tries > 0 && !joining && now - on_at > 30000) { tries = 0; }
+        try reports(now);
+    }
+
+    void arrived(int now) {
+        Packet p = Rtc::it;
+        if (p.kind == SOUND) { try sound_came(p.stamp, now); try Sound::arrive(STREAM_LINE, p.ssrc, -try who.id, p.seq, p.stamp, Rtc::packet, p.n, now); return; }
+        int film = try Rtc::film(STREAM_LINE); int from = 0; int seq = p.seq;
+        if (film == 0) { return; }
+        if (p.kind == PICTURE_AGAIN) { if (p.n < 3) { return; } seq = try Bytes::get16(Rtc::packet, 0); from = 2; }     // shorter ones only try the line out
+        else if (p.kind != PICTURE || p.ssrc != film) { return; }
+        try film_came(p.stamp, now);
+        try Frames::arrive(seq, p.stamp, p.marked, Rtc::packet, from, p.n - from, now);
+    }
+
+    // ---- which moment of the stream it is: the clocks of sound and pictures begin anywhere ----
+
+    int sound_stamp; long sound_time; bool has_sound;       // of the newest sound, by its own clock, in µs
+    int film_stamp; long film_time; bool has_film;
+    long sound_base; long film_base;                        // how much later than by that clock the quickest packets came
+    int based_at;
+
+    void sound_came(int stamp, int now) {
+        if (!has_sound) { has_sound = true; sound_time = 0; sound_base = (long)now * 1000L; }
+        else { sound_time += (long)(stamp - sound_stamp) * 1000L / 48; }
+        sound_stamp = stamp;
+        long late = (long)now * 1000L - sound_time;
+        if (late < sound_base) { sound_base = late; }
+    }
+    void film_came(int stamp, int now) {
+        if (!has_film) { has_film = true; film_time = 0; film_base = (long)now * 1000L; }
+        else { film_time += (long)(stamp - film_stamp) * 100L / 9; }
+        film_stamp = stamp;
+        long late = (long)now * 1000L - film_time;
+        if (late < film_base) { film_base = late; }
+        if (now - based_at >= 1000) { based_at = now; sound_base += 100; film_base += 100; }        // no two clocks agree
+    }
+
+    // Which moment the speakers play, as `at` counts; -1 if there is no sound.
+    pub long heard() {
+        if (!on || !has_sound || !has_film || !(try Sound::plays(STREAM_LINE))) { return -1; }
+        long is = sound_time + (long)(Sound::played - sound_stamp) * 1000L / 48 + sound_base - film_base;
+        return is < 0 ? 0L : is;
+    }
+
+    // ---- pictures ----
+
+    pub byte unit[2097152]; pub int n;      // one picture: H.264 as decoders take it, with 00 00 00 01 before each part
+    pub bool key; pub bool gap;             // it needs no other; what was before it is not known
+    pub long at;                            // when it is to be seen: µs since the stream began for us
+    pub int bad;                            // pictures that could not be decrypted
+    byte settings[2048]; int nsps; int npps;
+
+    // The next picture. Only those are given that can be decoded after the ones before: after a loss, the next is a key picture.
+    pub bool next() {
+        if (!on || state != STREAM_ON) { return false; }
+        while (try Frames::take(unit, time_ms())) {
+            n = try Dave::open(STREAM_LINE, try who.id, unit, 0, Frames::n);
+            if (n <= 0) { bad++; try Frames::renew(); continue; }
+            key = Frames::key; gap = Frames::gap || joining;
+            if (key) { if (!(try prepare())) { try Frames::renew(); continue; } }
+            at = film_time + (long)(Frames::stamp - film_stamp) * 100L / 9;
+            if (at < 0) { at = 0; }
+            if (joining) { joining = false; Model::changed++; }
+            key_tries = 0;
+            return true;
+        }
+        return false;
+    }
+
+    // Learns the size from a key picture, and sees that it has the settings that decoders need with it. False if they are not known.
+    bool prepare() {
+        int sps = -1; int pps = -1; int sps_end = 0; int pps_end = 0; int p = 0;
+        while (p + 5 <= n) {
+            int kind = try unit[p + 4] & 31;
+            if (kind == 5 || kind == 1) { break; }
+            int q = p + 5;
+            while (q + 4 <= n && !(try unit[q] == 0 && try unit[q + 1] == 0 && try unit[q + 2] == 0 && try unit[q + 3] == 1)) { q++; }
+            if (q + 4 > n) { q = n; }
+            if (kind == 7) { sps = p; sps_end = q; }
+            if (kind == 8 && pps < 0) { pps = p; pps_end = q; }
+            p = q;
+        }
+        if (sps >= 0 && pps >= 0 && sps_end - sps + pps_end - pps <= len(settings)) {
+            nsps = sps_end - sps; npps = pps_end - pps;
+            try Bytes::move(settings, 0, unit, sps, nsps); try Bytes::move(settings, nsps, unit, pps, npps);
+            measure() catch { }
+            return true;
+        }
+        if (nsps == 0 || n + nsps + npps > len(unit)) { return false; }
+        for (int i = n - 1; i >= 0; i--) { try unit[i + nsps + npps] = try unit[i]; }
+        try Bytes::move(unit, 0, settings, 0, nsps + npps);
+        n += nsps + npps;
+        return true;
+    }
+
+    // ---- the settings: numbers of a few bits each ----
+
+    int bit;                                // the next one to read of settings[]
+    int bits(int many) {
+        int v = 0;
+        for (int i = 0; i < many; i++) {
+            int o = bit >> 3;
+            if ((bit & 7) == 0 && o >= 7 && try settings[o] == 3 && try settings[o - 1] == 0 && try settings[o - 2] == 0) { bit += 8; o++; }       // put in lest it look like a beginning
+            if (o >= nsps) { fail BadMessage; }
+            v = (v << 1) | ((try settings[o] >> (7 - (bit & 7))) & 1);
+            bit++;
+        }
+        return v;
+    }
+    int number() { int zeros = 0; while (try bits(1) == 0) { zeros++; if (zeros > 31) { fail BadMessage; } } return zeros == 0 ? 0 : (1 << zeros) - 1 + try bits(zeros); }
+
+    void measure() {
+        bit = 40;
+        int profile = try bits(8); try bits(16); try number();
+        int chroma = 1;
+        if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 || profile == 86 || profile == 118 || profile == 128) {
+            chroma = try number();
+            if (chroma == 3) { try bits(1); }
+            try number(); try number(); try bits(1);
+            if (try bits(1) == 1) {
+                for (int i = 0; i < (chroma == 3 ? 12 : 8); i++) {
+                    if (try bits(1) == 0) { continue; }
+                    int last = 8; int then = 8;
+                    for (int j = 0; j < (i < 6 ? 16 : 64) && then != 0; j++) {
+                        int v = try number();
+                        then = (last + ((v & 1) == 1 ? (v + 1) / 2 : -(v / 2)) + 256) & 255;
+                        if (then != 0) { last = then; }
+                    }
+                }
+            }
+        }
+        try number();
+        int order = try number();
+        if (order == 0) { try number(); }
+        else if (order == 1) { try bits(1); try number(); try number(); int m = try number(); for (int i = 0; i < m && i < 256; i++) { try number(); } }
+        try number(); try bits(1);
+        int w = (try number() + 1) * 16; int h = (try number() + 1) * 16;
+        if (try bits(1) == 0) { h = h * 2; try bits(1); }
+        try bits(1);
+        if (try bits(1) == 1) {
+            int x = chroma == 0 || chroma == 3 ? 1 : 2; int y = chroma == 1 ? 2 : 1;
+            w -= x * try number(); w -= x * try number(); h -= y * try number(); h -= y * try number();
+        }
+        if (w < 16 || h < 16 || w > 16384 || h > 16384) { fail BadMessage; }
+        if (w != width || h != height) { width = w; height = h; Model::changed++; }
+    }
+
+    // ---- telling the server how it goes ----
+
+    int key_tries; int key_at; int told_at; int first; long newest; int was_came; long was_newest; bool counting;
+    byte note[512]; int note_n; int numbers[100];
+
+    // Whoever shows them has decoded nothing yet, or lost the thread.
+    pub void want_key() { if (on) { try Frames::renew(); key_tries = 0; } }
+
+    void add16(int v) { try Bytes::put16(note, note_n, v); note_n += 2; }
+    void add32(int v) { try add16(v >> 16); try add16(v); }
+
+    // Asks for what is missing and, if nothing can be shown otherwise, for a key picture. Each report begins with how many packets came.
+    void reports(int now) {
+        int film = try Rtc::film(STREAM_LINE);
+        if (film == 0) { return; }
+        int trip = try Rtc::trip(STREAM_LINE); int wait = trip * 3 / 2 + 20;
+        int many = try Frames::missing(numbers, now, wait < 40 ? 40 : wait > 300 ? 300 : wait);
+        bool ask = Frames::waiting && !paused && (key_tries == 0 || now - key_at > (key_tries < 3 ? 500 : 1500));
+        if (many == 0 && !ask && now - told_at < 1000) { return; }
+        try begin_note(film);
+        if (many > 0) {
+            int head = note_n; int i = 0;
+            try add16(0x81cd); try add16(0); try add32(0); try add32(film);
+            while (i < many) {                              // a number, and which of the 16 after it are missing too
+                int one = try numbers[i]; int also = 0; i++;
+                while (i < many && try Frames::apart(try numbers[i], one) <= 16) { also |= 1 << (try Frames::apart(try numbers[i], one) - 1); i++; }
+                try add16(one); try add16(also);
+            }
+            try close_note(head);
+        }
+        if (ask) {
+            int head = note_n;
+            try add16(0x81ce); try add16(0); try add32(0); try add32(film);
+            try close_note(head);
+            key_at = now; key_tries++;
+        }
+        told_at = now;
+        try Rtc::report(STREAM_LINE, note, note_n);
+    }
+
+    void close_note(int head) {
+        int us = try Rtc::ssrc(STREAM_LINE);
+        try Bytes::put16(note, head + 2, (note_n - head) / 4 - 1);
+        try Bytes::put16(note, head + 4, us >> 16); try Bytes::put16(note, head + 6, us);
+    }
+
+    void begin_note(int film) {
+        int last = try Frames::newest_number();
+        note_n = 0;
+        if (Frames::came == 0) { counting = false; try add16(0x80c9); try add16(1); try add32(0); return; }
+        if (!counting) { counting = true; newest = last; first = last - Frames::came + 1; was_came = Frames::came; was_newest = last; }
+        newest += try Frames::apart(last, (int)(newest & 0xffff));
+        int due = (int)(newest - was_newest); int came = Frames::came - was_came; int short_of = due > came ? due - came : 0;
+        int all = (int)(newest - first) + 1 - Frames::came;
+        was_newest = newest; was_came = Frames::came;
+        try add16(0x81c9); try add16(7); try add32(0); try add32(film);
+        try add32(((due == 0 ? 0 : short_of * 255 / due) << 24) | (all < 0 ? 0 : all > 0x7fffff ? 0x7fffff : all));
+        try add32((int)newest); try add32(0); try add32(0); try add32(0);
+    }
+
+    // ---- news ----
+
+    bool ours(const Json1[] list, const byte[] src, int d) {
+        byte which[128];
+        int m = try Json::text(list, src, try Json::get(list, src, d, "stream_key"), which, 0, 127);
+        return m == try Bytes::length(name) && try Bytes::same(which, 0, name, 0, m);
+    }
+
+    pub void news(const Json1[] list, const byte[] src, int t, int d) {
+        if (!on || !(try ours(list, src, d))) { return; }
+        if (try Json::is(list, src, t, "STREAM_CREATE") || try Json::is(list, src, t, "STREAM_UPDATE")) {
+            bool was = paused;
+            paused = try Json::yes(list, try Json::get(list, src, d, "paused"));
+            if (paused != was) { Model::changed++; }
+            if (!(try Json::is(list, src, t, "STREAM_CREATE"))) { return; }
+            server = try Json::id(list, src, try Json::get(list, src, d, "rtc_server_id")); place = try Json::id(list, src, try Json::get(list, src, d, "rtc_channel_id"));
+            has_place = asked && server != 0;
+        } else if (try Json::is(list, src, t, "STREAM_SERVER_UPDATE")) {
+            byte n1[256]; byte n2[256];
+            int nw = try Json::text(list, src, try Json::get(list, src, d, "endpoint"), n1, 0, 255);
+            try Json::text(list, src, try Json::get(list, src, d, "token"), n2, 0, 255);
+            if (!asked) { return; }
+            has_server = nw > 0;                            // none for now: it will be said
+            try copy(where, n1); try copy(token, n2);
+            if (state != STREAM_ASKING) { try cut(); state = STREAM_ASKING; asked_at = time_ms(); }         // it moves
+        } else { try deleted(list, src, d); }
+    }
+
+    void deleted(const Json1[] list, const byte[] src, int d) {
+        byte why[64]; int m = try Json::text(list, src, try Json::get(list, src, d, "reason"), why, 0, 63);
+        if (!asked || try Bytes::is(why, 0, m, "user_requested")) { return; }          // an earlier wish of ours to stop
+        if (try Json::yes(list, try Json::get(list, src, d, "unavailable"))) { try again("'s stream was cut."); return; }
+        if (try Bytes::is(why, 0, m, "stream_full")) { try over("'s stream has as many viewers as it can have."); }
+        else if (try Bytes::is(why, 0, m, "unauthorized")) { try over("'s stream is not for you to watch."); }
+        else { try over(" stopped streaming."); }
+    }
+}
+
+module StreamNews : Listeners(21) {
+    void heard(const Json1[] list, const byte[] src, int t, int d) {
+        if (try Json::is(list, src, t, "STREAM_CREATE") || try Json::is(list, src, t, "STREAM_UPDATE") || try Json::is(list, src, t, "STREAM_SERVER_UPDATE") || try Json::is(list, src, t, "STREAM_DELETE")) { try Stream::news(list, src, t, d); }
+    }
+}

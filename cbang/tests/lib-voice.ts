@@ -81,6 +81,8 @@ export class VoiceServer {
   private waiting: Array<{ match: (op: number, d: any) => boolean; done: (d: any) => void }> = [];
   heard: (opus: Buffer, person: Person | null, seq: number, stamp: number) => void = () => {};
   events: (what: string, detail?: any) => void = () => {};
+  /** A report of the client's on what arrived (RTCP). */
+  reported: (b: Buffer) => void = () => {};
   speaking = 0;
   random: (n: number) => number = (n) => Math.floor(Math.random() * n);
 
@@ -138,6 +140,7 @@ export class VoiceServer {
     }
     if (b.length === 8) { this.events("kept"); return; }
     if (!this.back || from.port !== this.back.port) return;
+    if (b[1]! >= 200 && b[1]! <= 207) { const text = cipher(this.key, b.subarray(-4)).open(b.subarray(0, 8), b.subarray(8, -4)); if (text) this.reported(Buffer.concat([b.subarray(0, 8), text])); else this.events("badPacket"); return; }
     const body = cipher(this.key, b.subarray(-4)).open(b.subarray(0, 12), b.subarray(12, -4));
     if (!body || b.readUInt32BE(8) !== this.ssrc || b[1] !== 120) { this.events("badPacket"); return; }
     const seq = b.readUInt16BE(2); const stamp = b.readUInt32BE(4);
@@ -156,6 +159,9 @@ export class VoiceServer {
     if (trim & 1) { head[0]! |= 16; head = Buffer.concat([head, u16(0xbede), u16(2)]); body = Buffer.concat([randomBytes(8), body]); }
     if (trim & 2) { head[0]! |= 32; body = Buffer.concat([body, Buffer.from([0, 0, 0, 4])]); }
     if ((trim & 4) && this.version) body = Buffer.concat([body, Buffer.from([7, 7, 7])]);
+    return this.packed(head, body);
+  }
+  packed(head: Buffer, body: Buffer): Buffer {
     const count = Buffer.alloc(4); count.writeUInt32LE(this.count++);
     return Buffer.concat([head, cipher(this.key, count).seal(head, body), count]);
   }

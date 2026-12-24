@@ -1,0 +1,6 @@
+#!/bin/sh
+# The fake Discord with a small clip for its streams, which is put into clip.bin too, for the test to compare. Usage: serve DIR
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export DC_DEMO_CLIP=640x360,30,1500,4
+"${BUN:-bun}" "$here/clip.ts" "$1/clip.bin" || exit 1
+exec "$here/../discord/serve" "$1"

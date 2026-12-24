@@ -20,7 +20,7 @@ module Phone {
     long place; long server;            // the channel; and what its voice server knows it by, the guild or the channel itself
     bool asked; int asked_at; int not_before; int wanted_at; int on_at;
     pub int tries;                      // to get back in, since it last went well
-    byte session[128]; byte token[256]; pub byte where[256];
+    pub byte session[128]; byte token[256]; pub byte where[256];
     bool has_session; bool has_server;
     pub int login;                      // Live::joins when we asked: with another the voice server does not know us any more
     bool rings;                         // nobody was there, so they are to be told
@@ -113,10 +113,12 @@ module Phone {
     pub void step() {
         int now = time_ms();
         try ring_step(now);
+        try Rtc::step();
         if (state != PHONE_OFF) {
             if (!alive(channel)) { try Live::voice(0, 0, false, false); try over("The channel of the call is gone."); }
             else { try call_step(now); }
         }
+        try Stream::step(now);
         if (state == PHONE_ON || try Tunes::playing()) { try Sound::play(now); } else { try Sound::rest(); }
     }
 
@@ -141,7 +143,6 @@ module Phone {
             if (now - asked_at > 10000) { try again(true, "Discord did not let us into the call."); }
             return;
         }
-        try Rtc::step();
         for (int i = 0; i < 200 && try Rtc::hear(PHONE_LINE); i++) {        // also before it is on: this is how it finds its way
             Packet p = Rtc::it;
             if (p.kind == SOUND) { try Sound::arrive(PHONE_LINE, p.ssrc, p.who, p.seq, p.stamp, Rtc::packet, p.n, now); }

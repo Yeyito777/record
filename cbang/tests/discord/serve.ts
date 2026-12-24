@@ -65,6 +65,15 @@ const tricks: Record<string, () => Response | void> = {
   forgets: () => calls.forgets(),
   breaks: () => calls.breaks(),
   kick: () => calls.kick(),
+  shows: () => calls.shows(calls.call!.server.people[0]!.id, true),       // somebody in the call shows their screen, and ends it
+  shuts: () => calls.shows(calls.call!.server.people[0]!.id, false),
+  pauses: () => calls.pauses(true),
+  goeson: () => calls.pauses(false),
+  loses: () => calls.loses(),
+  leaky: () => { calls.stream!.loses = 5; calls.stream!.swaps = 5; },
+  gone: () => { calls.stream!.loses = 100; },
+  tight: () => { if (calls.stream!.loses === 100) calls.stream!.forget(); calls.stream!.loses = 0; calls.stream!.swaps = 0; },
+  showed: () => { const s = calls.stream; return json({ message: s ? `pictures ${s.pictures}, keys ${s.keys}, repeats ${s.repeats}, reports ${s.reports}, lost ${s.lost}, wrong ${s.wrong.length} ${s.wrong[0] ?? ""}` : "no stream" }, 400); },
   heard: () => json({ message: `heard ${calls.heard}, asked ${calls.asked}, rung ${calls.rung.length}, stopped ${calls.stopped.length}` }, 400),
   settings: () => json({ hex: settings.toString("hex") }),
   incoming: () => { const m = message(dm, "are you there?"); world.histories; server.dispatch("MESSAGE_CREATE", m); dm.last_message_id = m.id; },
@@ -181,6 +190,7 @@ const web = Bun.serve({
       const payload = JSON.parse(String(text));
       if (payload.op === 2) calls.login();
       if (payload.op === 4) { calls.request(payload.d); return; }
+      if (payload.op === 19 || payload.op === 20) { calls.watch(payload.op, payload.d.stream_key); return; }
       if (payload.op === 13) { if (calls.inside.length > 0 && payload.d.channel_id === dm.id) calls.update(dm.id, [], "CALL_CREATE"); return; }
       if (payload.op === 40) { if (!deaf) ws.data.line.deliver({ op: 11 }); return; }
       if (payload.op === 6 && missed) { missed = false; ws.data.line.identified = true; const m = message(dm, "sent while you were away"); server.dispatch("MESSAGE_CREATE", m); dm.last_message_id = m.id; }

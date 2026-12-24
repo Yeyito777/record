@@ -300,6 +300,13 @@ module Live {
         try say();
     }
 
+    // Asks to be shown the stream of this name, or says that we do not watch it any more.
+    pub void stream(int op, const byte[] name) {
+        if (state != LIVE_ON) { return; }
+        try begin("{\"op\":"); try add_number(op); try add(",\"d\":{\"stream_key\":\""); try add(name); try add("\"}}");
+        try say();
+    }
+
     // Asks who is in a private channel's call, if there is one; CALL_CREATE says it.
     pub void call_of(Channel@ c) {
         if (state != LIVE_ON) { return; }
