@@ -86,7 +86,7 @@ module Test {
                 try Look::same(b.w * 1000 + b.h, (try cases[i + 6]) * 1000 + try cases[i + 7], "columns and rows of a picture");
             }
             App::cell_w = 0; App::cell_h = 0;
-            App::side_open = false;             // its icons are pictures too
+            App::side_open = false; App::chat = null;       // they have pictures too
             Gallery::on = true; try App::redraw();
             try Look::next();
         } else if (Look::stage == 1) {
