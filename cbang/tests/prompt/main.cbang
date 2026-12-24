@@ -420,7 +420,17 @@ module Test {
                 try Look::check(Prompt::mode == MODE_NORMAL, "no typing in the sidebar");
                 try Look::press("j", Keys::CTRL);
                 try Look::next();
-            case 55:                                                // out, and in again
+            case 55:                                                // Ctrl-J while something is typed goes on too, and is no new line
+                if (App::focus != FOCUS_PROMPT) { return; }
+                try Look::check(Prompt::mode == MODE_NORMAL, "the prompt as it was left");
+                try Look::press("iabc", 0); try Look::press("j", Keys::CTRL);
+                try Look::next();
+            case 56:
+                if (App::focus != FOCUS_SIDE) { return; }
+                try Look::check(try prompt_is("abc") && Prompt::mode == MODE_NORMAL, "what was typed stays");
+                try Look::press("j", Keys::CTRL); try Editor::clear();
+                try Look::next();
+            case 57:                                                // out, and in again
                 if (App::focus != FOCUS_PROMPT) { return; }
                 copy(secret, Hosts::token);
                 try Look::press("i/logout", 0); try Look::tap(Keys::ENTER, 0);
@@ -431,17 +441,17 @@ module Test {
     // While nobody is logged in.
     pub void out() {
         switch (Look::stage) {
-            case 56:
+            case 58:
                 if (!(try Look::shows("Logged out."))) { return; }
                 try Look::check(Hosts::token[0] == 0 && !alive(App::chat) && count(Channel) == 0 && count(Message) == 0, "nothing stays");
                 try Look::press("/login not-a-token", 0); try Look::tap(Keys::ENTER, 0);
                 try Look::next();
-            case 57:
+            case 59:
                 if (!(try Look::shows("Discord rejected the token"))) { return; }
                 try Look::check(!(try Look::shows("not-a-token")), "it is not shown");
                 try Look::press("/login ", 0); try Look::press(secret, 0); try Look::tap(Keys::ENTER, 0);
                 try Look::next();
-            case 58:
+            case 60:
                 if (Live::state != LIVE_ON || Ready::busy || count(Channel) == 0) { return; }
                 try Look::check(try Look::shows("Logged In As: Demo User"), "in again");
                 try Look::check(len(Account::logins) == 1, "the login is remembered");
@@ -453,6 +463,6 @@ module Test {
 void init() { try Look::begin("prompt:", 120, 40); }
 void tick() {
     try App::step();
-    if (Look::stage > 55) { if (try Look::in_time()) { try Test::out(); } }
+    if (Look::stage > 57) { if (try Look::in_time()) { try Test::out(); } }
     else if (try Look::ready()) { try Test::step(); }
 }
