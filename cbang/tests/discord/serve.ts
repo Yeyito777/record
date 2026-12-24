@@ -142,6 +142,7 @@ const tricks: Record<string, () => Response | Promise<Response> | void> = {
   typing: () => server.dispatch("TYPING_START", { channel_id: dm.id, user_id: other.id, timestamp: Math.floor(Date.now() / 1000) }),
   cut: () => { missed = true; line?.ws.terminate(); },
   again: () => line?.deliver({ op: 7 }),
+  garbled: () => { line?.ws.send(Buffer.from([7, 7, 0, 0, 255, 255])); },
   invalid: () => line?.deliver({ op: 9, d: false as any }),
   silent: () => { deaf = true; },
   slow: () => { refuse = [() => json({ message: "You are being rate limited.", retry_after: 0.3, global: false }, 429)]; },

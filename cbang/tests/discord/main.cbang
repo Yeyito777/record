@@ -3,7 +3,7 @@ module Test {
     int good; int bad; int stage; int since; bool entered; bool entered_away;
     byte truth[4096]; int ntruth;
     byte words[4096]; int nwords; byte raw[262144]; Json1 parts[20000]; JsonReader@ reader;
-    Channel@ big; Channel@ direct; Message@ mine; Channel@ away; int had; int resumed; int joined; long latest;
+    Channel@ big; Channel@ direct; Message@ mine; Channel@ away; int had; int resumed; bool garbled; int joined; long latest;
 
     void check(bool right, const byte[] what) { if (right) { good++; } else { bad++; print("WRONG", what, "in stage", stage); } }
     void same(long got, long want, const byte[] what) { if (got != want) { print("  got", got, "not", want); } try check(got == want, what); }
@@ -231,7 +231,8 @@ module Test {
             try check(try says(try direct.newest, "sent while you were away"), "the missed one");
             try next();
         } else if (stage == 10) {
-            if (first) { resumed = Live::resumes; try trick("again"); }
+            if (first) { resumed = Live::resumes; garbled = false; try trick("again"); }
+            if (!garbled) { if (Live::resumes > resumed) { garbled = true; resumed = Live::resumes; try trick("garbled"); } return; }       // and then what comes cannot be unpacked
             if (Live::resumes == resumed) { return; }
             try same(Live::joins, 1, "told to reconnect");
             try next();
