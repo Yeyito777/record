@@ -1,0 +1,4 @@
+#!/bin/sh
+# Usage: make DIR
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+exec "${BUN:-bun}" "$here/make.ts" "$1"

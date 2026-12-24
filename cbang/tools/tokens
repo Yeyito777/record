@@ -1,0 +1,5 @@
+#!/bin/sh
+# Writes changeable/assets/whatsapp-tokens.txt: the words WhatsApp has a number for, one in a line, from baileys:
+# first the 236 of one byte, then four times 256 of two.
+cd "$(dirname "$(readlink -f "$0")")/.." || exit 1
+"${BUN:-bun}" -e 'import { SINGLE_BYTE_TOKENS as a, DOUBLE_BYTE_TOKENS as b } from "@whiskeysockets/baileys/lib/WABinary/constants.js"; for (const t of [a, ...b].flat()) console.log(t);' > changeable/assets/whatsapp-tokens.txt

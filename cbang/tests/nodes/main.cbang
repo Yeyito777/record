@@ -1,0 +1,61 @@
+// Reads nodes that baileys wrote, tells what is in them as baileys does, and writes them again, which must give
+// the same bytes. Then the same nodes damaged: nothing may come of it but BadNode.
+module Test {
+    byte all[14000000]; int at; int good; int bad; pub int number; byte told[1000000]; int n; byte hurt[100000]; long spent; long sizes;
+
+    void letter(int c) { try told[n] = (byte)c; n++; }
+    void hex(Part p) {
+        byte letters[17]; copy(letters, "0123456789abcdef");
+        for (int i = 0; i < p.n; i++) { int c = try Nodes::b[p.at + i]; try letter(try letters[c >> 4]); try letter(try letters[c & 15]); }
+        try letter('\n');
+    }
+    depth(24) void walk(int node) {
+        Part t = try Nodes::tag(node);
+        try letter('<'); try hex(t); try Out::open_of(Nodes::b, t.at, t.n);
+        for (int i = 0; i < try Nodes::attrs(node); i++) {
+            Pair p = try Nodes::pair(node, i);
+            Part name; name.at = p.name; name.n = p.nname; Part what; what.at = p.at; what.n = p.n;
+            byte words[1000]; try Nodes::copy_of(name, words);
+            try letter('='); try hex(name); try hex(what);
+            try Out::attr_of(words, Nodes::b, p.at, p.n);
+        }
+        Part c = try Nodes::content(node);
+        if (try Nodes::kind(node) == NODE_LIST) {
+            try Out::many();
+            for (int k = try Nodes::first(node); k != 0; k = try Nodes::next(k)) { try walk(k); }
+        }
+        else if (try Nodes::kind(node) != NODE_EMPTY) {
+            try letter(':'); try hex(c);
+            if (try Nodes::kind(node) == NODE_WORD) { try Out::text_of(Nodes::b, c.at, c.n); } else { try Out::bytes(Nodes::b, c.at, c.n); }
+        }
+        try Out::close();
+        try letter('>'); try letter('\n');
+    }
+
+    pub void begin() { try asset_read("cases.bin", all); }
+    pub void step() {
+        for (int j = 0; j < 3; j++) {
+            int kind = try get_int(all, at);
+            if (kind < 0) { print("nodes:", good, "right,", bad, "wrong"); quit(); return; }
+            int size = try get_int(all, at + 4); int from = at + 8; int nwant = try get_int(all, from + size); int want = from + size + 4;
+            at = want + nwant; number++; n = 0;
+            int node = try Nodes::take(all, from, size);
+            try Out::forget();
+            try walk(node);
+            bool right = n == nwant && try Bytes::same(told, 0, all, want, n);
+            if (right) { good++; } else { bad++; print("WRONG: read, number", number, kind); }
+            if (kind == 0) {
+                right = try get_int(Out::b, 0) == size && Out::n == size + 23 && try Bytes::same(Out::b, 7, all, from, size);
+                if (right) { good++; } else { bad++; print("WRONG: written, number", number, try get_int(Out::b, 0), size); }
+            }
+            for (int k = 0; k < 6; k++) {
+                copy(hurt, 0, all, from, size);
+                int hit = rand() % size catch 0; int cut = size - (k & 1) * (rand() % size catch 0);
+                try hurt[hit] = (byte)rand();
+                Nodes::take(hurt, 0, cut) catch (e) { if (e != BadNode && e != BadDeflate && e != DepthExceeded) { bad++; print("WRONG:", e, "from a damaged one"); } }
+            }
+        }
+    }
+}
+void init() { try Test::begin(); }
+void tick() { Test::step() catch (e) { print("nodes: stopped", e, "number", Test::number); quit(); } }

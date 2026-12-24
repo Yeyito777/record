@@ -1,0 +1,372 @@
+// What is said to WhatsApp and heard from it: nodes, which are like XML. Each has a tag, attributes, and in it
+// other nodes or bytes. They are written with a list of common words, which have numbers.
+//
+// Heard. One at a time is there, until the next comes; a node is a number, and 0 is none, in which there is nothing:
+//
+//     if (try Nodes::is(node, "iq") && try Nodes::says(node, "type", "get")) ...
+//     int e = try Nodes::child(node, "error");              // the first with this tag
+//     for (int c = try Nodes::first(node); c != 0; c = try Nodes::next(c)) { ... }
+//     Part p = try Nodes::attr(node, "id");                 // Nodes::b[p.at .. p.at + p.n); p.at is 0 if it is not there
+//     Part q = try Nodes::content(node);                    // its bytes
+//     long t = try Nodes::number(node, "t");
+//
+// Said, in the order in which it is written:
+//
+//     try Out::open("iq"); try Out::attr("to", "s.whatsapp.net"); try Out::attr_of("id", src, at, n);
+//         try Out::open("ping"); try Out::close();
+//         ... or, instead of nodes, Out::bytes(src, at, n) or Out::text("words") ...
+//     try Out::close();
+//
+// It goes out once the last node is closed. What an Error leaves half made is forgotten.
+struct Node {
+    int tag; int ntag;
+    int attrs; int nattrs;      // in Nodes::pairs, from the first on
+    int at; int n;              // its bytes
+    NodeKind kind;
+    int first; int next;
+}
+
+struct Pair { int name; int nname; int at; int n; }
+
+error BadNode;
+
+enum NodeKind { NODE_EMPTY, NODE_LIST, NODE_BYTES, NODE_WORD }     // what is in it: nothing, nodes (perhaps none), bytes, a text
+
+
+module Tokens {
+    pub byte b[16384]; pub int starts[1261];    // the word i is b[starts[i] .. starts[i + 1] - 1)
+    int table[4096];                            // its number + 1, by its hash
+    int seen;
+
+    int row(const byte[] src, int at, int n) { return (int)(try Homes::hash(src, at, n)) & 4095; }
+    pub void load() {
+        if (seen == asset_version("whatsapp-tokens.txt")) { return; }
+        int n = try asset_read("whatsapp-tokens.txt", b);
+        fill(table, 0);
+        int k = 0;
+        for (int i = 0; i < n && k < 1260; i++) { if (try b[i] == '\n') { k++; try starts[k] = i + 1; } }
+        for (int i = 1; i < k; i++) {
+            int h = try row(b, starts[i], starts[i + 1] - starts[i] - 1);
+            while (try table[h] != 0) { h = (h + 1) & 4095; }
+            try table[h] = i + 1;
+        }
+        seen = asset_version("whatsapp-tokens.txt");
+    }
+    // -1: it has none.
+    pub int find(const byte[] src, int at, int n) {
+        int h = try row(src, at, n);
+        while (try table[h] != 0) {
+            int i = try table[h] - 1; int from = try starts[i];
+            if (try starts[i + 1] - from - 1 == n && try Bytes::same(b, from, src, at, n)) { return i; }
+            h = (h + 1) & 4095;
+        }
+        return -1;
+    }
+}
+
+module Nodes {
+    pub const int LIST_EMPTY = 0; pub const int DICTIONARY = 236; pub const int INTEROP = 245; pub const int FB = 246; pub const int AD = 247;
+    pub const int LIST_8 = 248; pub const int LIST_16 = 249; pub const int JID = 250; pub const int HEX = 251;
+    pub const int BINARY_8 = 252; pub const int BINARY_20 = 253; pub const int BINARY_32 = 254; pub const int NIBBLE = 255;
+
+    pub byte b[16777216]; int n;            // the texts and bytes of all of them
+    Node list[*]; Pair pairs[*];
+    int r; int limit;                           // where we read
+    Inflater@ z; byte loose[16777216];
+
+    // Takes one that has come, src[at .. at + many), and returns it.
+    pub int take(const byte[] src, int at, int many) {
+        try Tokens::load();
+        try resize(list, 1); try resize(pairs, 0); n = 1;
+        if (many < 2) { fail BadNode; }
+        if ((try src[at] & 2) != 0) {
+            if (z == null) { z = try new Inflater; }
+            try Inflate::begin(z, INFLATE_ZLIB);
+            if (try Inflate::run(z, src, at + 1, at + many, loose, 0, len(loose)) != INFLATE_DONE) { fail BadNode; }
+            r = 0; limit = try z.wrote;
+            return try node(loose);
+        }
+        r = at + 1; limit = at + many;
+        return try node(src);
+    }
+
+    int one(const byte[] src) { if (r >= limit) { fail BadNode; } r++; return try src[r - 1]; }
+    int two(const byte[] src) { int a = try one(src); return a << 8 | try one(src); }
+    int size_of(const byte[] src, int kind) {
+        int k = kind == BINARY_8 ? try one(src) : 0;
+        if (kind == BINARY_20) { k = (try one(src) & 15) << 16; k = k | try two(src); }
+        if (kind == BINARY_32) { k = try two(src) << 16; k = k | try two(src); }
+        if (k < 0 || k > limit - r) { fail BadNode; }
+        return k;
+    }
+    void copied(const byte[] src, int many) {
+        if (n + many > len(b)) { fail BadNode; }
+        copy(b, n, src, r, many); n += many; r += many;
+    }
+    void letter(int c) { if (n >= len(b)) { fail BadNode; } try b[n] = (byte)c; n++; }
+
+    // A text of whatever kind goes to the end of b.
+    depth(6) void text(const byte[] src, int kind) {
+        if (kind == LIST_EMPTY) { return; }
+        if (kind < DICTIONARY + 4) {
+            int i = kind < DICTIONARY ? kind : DICTIONARY + (kind - DICTIONARY) * 256 + try one(src);
+            int from = try Tokens::starts[i]; int k = try Tokens::starts[i + 1] - from - 1;
+            if (n + k > len(b)) { fail BadNode; }
+            copy(b, n, Tokens::b, from, k); n += k;
+        }
+        else if (kind == BINARY_8 || kind == BINARY_20 || kind == BINARY_32) { try copied(src, try size_of(src, kind)); }
+        else if (kind == NIBBLE || kind == HEX) {
+            int k = try one(src);
+            for (int i = 0; i < (k & 127); i++) {
+                int c = try one(src);
+                for (int j = 0; j < 2; j++) {
+                    int d = j == 0 ? c >> 4 : c & 15;
+                    if (j == 1 && k > 127 && i == (k & 127) - 1) { break; }
+                    if (kind == NIBBLE && d > 11) { fail BadNode; }
+                    try letter(d < 10 ? '0' + d : kind == HEX ? 'A' + d - 10 : d == 10 ? '-' : '.');
+                }
+            }
+        }
+        else if (kind == JID) {
+            try text(src, try one(src)); try letter('@');
+            int was = n;
+            try text(src, try one(src));
+            if (n == was) { fail BadNode; }
+        }
+        else if (kind == AD) {
+            int where = try one(src); int device = try one(src);
+            try text(src, try one(src));
+            try at_device(device);
+            n = try Bytes::put(b, n, where == 1 ? "@lid" : where == 128 ? "@hosted" : where == 129 ? "@hosted.lid" : "@s.whatsapp.net");
+        }
+        else if (kind == FB) {
+            try text(src, try one(src)); try letter(':'); n = try Bytes::put_number(b, n, try two(src));
+            try letter('@'); try text(src, try one(src));
+        }
+        else if (kind == INTEROP) {
+            int from = n;
+            try text(src, try one(src));
+            int k = n - from; int device = try two(src); int which = try two(src);
+            byte user[256];
+            if (k > 256) { fail BadNode; }
+            copy(user, 0, b, from, k);
+            n = try Bytes::put_number(b, from, which); try letter('-'); copy(b, n, user, 0, k); n += k;
+            try letter(':'); n = try Bytes::put_number(b, n, device); try letter('@');
+            int back = r; int was = n;
+            text(src, try one(src)) catch { r = back; n = try Bytes::put(b, was, "interop"); }
+        }
+        else { fail BadNode; }
+    }
+    void at_device(int device) { if (device != 0) { try letter(':'); n = try Bytes::put_number(b, n, device); } }
+
+    int count_of(const byte[] src, int kind) { return kind == LIST_8 ? try one(src) : kind == LIST_16 ? try two(src) : 0; }
+
+    depth(24) int node(const byte[] src) {
+        int kind = try one(src);
+        if (kind != LIST_8 && kind != LIST_16) { fail BadNode; }
+        int size = try count_of(src, kind);
+        Node d;
+        d.tag = n; try text(src, try one(src)); d.ntag = n - d.tag;
+        if (size == 0 || d.ntag == 0) { fail BadNode; }
+        d.attrs = len(pairs); d.nattrs = (size - 1) / 2;
+        for (int i = 0; i < d.nattrs; i++) {
+            Pair p;
+            p.name = n; try text(src, try one(src)); p.nname = n - p.name;
+            p.at = n; try text(src, try one(src)); p.n = n - p.at;
+            try push(pairs, p);
+        }
+        int me = len(list);
+        d.at = n;
+        try push(list, d);
+        if ((size & 1) != 0) { return me; }
+        kind = try one(src);
+        if (kind == LIST_EMPTY || kind == LIST_8 || kind == LIST_16) {
+            int k = try count_of(src, kind); int last = 0;
+            try list[me].kind = NODE_LIST;
+            for (int i = 0; i < k; i++) {
+                int c = try node(src);
+                if (last == 0) { try list[me].first = c; } else { try list[last].next = c; }
+                last = c;
+            }
+            return me;
+        }
+        try text(src, kind);
+        try list[me].n = n - d.at;
+        try list[me].kind = kind < BINARY_8 || kind == NIBBLE ? NODE_WORD : NODE_BYTES;
+        return me;
+    }
+
+    pub bool is(int of, const byte[] tag) { return of != 0 && try same(try list[of].tag, try list[of].ntag, tag); }
+    bool same(int at, int k, const byte[] what) { return try Bytes::length(what) == k && try Bytes::same(b, at, what, 0, k); }
+    pub int first(int of) { return of == 0 ? 0 : try list[of].first; }
+    pub int next(int of) { return of == 0 ? 0 : try list[of].next; }
+    pub Part tag(int of) { Part p; if (of != 0) { p.at = try list[of].tag; p.n = try list[of].ntag; } return p; }
+    pub Part content(int of) { Part p; if (of != 0) { p.at = try list[of].at; p.n = try list[of].n; } return p; }
+    pub NodeKind kind(int of) { return of == 0 ? NODE_EMPTY : try list[of].kind; }
+    pub int child(int of, const byte[] which) {
+        int c = try first(of);
+        while (c != 0 && !try is(c, which)) { c = try next(c); }
+        return c;
+    }
+    pub int children(int of) { int k = 0; for (int c = try first(of); c != 0; c = try next(c)) { k++; } return k; }
+
+    // The attributes by their place, for one who wants them all.
+    pub int attrs(int of) { return of == 0 ? 0 : try list[of].nattrs; }
+    pub Pair pair(int of, int i) { return try pairs[try list[of].attrs + i]; }
+    pub Part attr(int of, const byte[] name) {
+        Part p;
+        for (int i = 0; i < try attrs(of); i++) {
+            Pair a = try pair(of, i);
+            if (try same(a.name, a.nname, name)) { p.at = a.at; p.n = a.n; }
+        }
+        return p;
+    }
+    pub bool says(int of, const byte[] name, const byte[] what) { Part p = try attr(of, name); return p.at != 0 && try same(p.at, p.n, what); }
+    // -1 if it is not there or no such number.
+    pub long number(int of, const byte[] name) { return try number_of(try attr(of, name)); }
+    pub long number_of(Part p) {
+        long v = 0;
+        if (p.n < 1 || p.n > 18) { return -1; }
+        for (int i = 0; i < p.n; i++) { int c = try b[p.at + i]; if (c < '0' || c > '9') { return -1; } v = v * 10 + c - '0'; }
+        return v;
+    }
+    // Copies as text, cut if it is longer than dst has room for, with zeros after it.
+    pub int copy_of(Part p, byte[] dst) { fill(dst, 0); return copy(dst, 0, b, p.at, p.n < len(dst) ? p.n : len(dst) - 1); }
+}
+
+module Out {
+    // Frames one after the other, each with its length in front, then 3 bytes for the head it goes out with and
+    // room for 16 behind it. Wire encrypts them where they are.
+    pub byte b[16000000]; pub int n;
+    int start; int level;                       // the frame being made, and how deep in it we are
+    int lists[32]; int attrs[32]; int kinds[32]; int kids[32]; int kids_at[32];
+
+    pub void forget() { n = 0; level = 0; }
+    pub void tidy() { if (level > 0) { level = 0; n = start; } }
+
+    void letter(int c) { try b[n] = (byte)c; n++; }
+    void plain(const byte[] src, int at, int k) { if (at < 0 || k < 0 || at + k > len(src) || n + k + 16 > len(b)) { fail TooBig; } copy(b, n, src, at, k); n += k; }
+    void size(int k) {
+        if (k < 256) { try letter(Nodes::BINARY_8); }
+        else if (k < 1 << 20) { try letter(Nodes::BINARY_20); try letter(k >> 16); try letter(k >> 8); }
+        else { try letter(Nodes::BINARY_32); try letter(k >> 24); try letter(k >> 16); try letter(k >> 8); }
+        try letter(k);
+    }
+    void raw(const byte[] src, int at, int k) { try size(k); try plain(src, at, k); }
+
+    // The kinds of packed text: 2 for digits, - and ., 1 for digits and A to F, 0 for neither.
+    int packs(const byte[] src, int at, int k) {
+        if (k > 127) { return 0; }
+        bool digits = true; bool hex = true;
+        for (int i = 0; i < k && (digits || hex); i++) {
+            int c = try src[at + i];
+            if (c >= '0' && c <= '9') { continue; }
+            if (c != '-' && c != '.') { digits = false; }
+            if (c < 'A' || c > 'F') { hex = false; }
+        }
+        return digits ? 2 : hex ? 1 : 0;
+    }
+    int packed(int c) { return c >= '0' && c <= '9' ? c - '0' : c == '-' ? 10 : c == '.' ? 11 : c - 'A' + 10; }
+
+    int find(const byte[] src, int at, int k, int c) { for (int i = 0; i < k; i++) { if (try src[at + i] == c) { return i; } } return -1; }
+    // A number up to 255, or -1.
+    int small(const byte[] src, int at, int k) {
+        int v = 0;
+        if (k < 1 || k > 3) { return -1; }
+        for (int i = 0; i < k; i++) { int c = try src[at + i]; if (c < '0' || c > '9') { return -1; } v = v * 10 + c - '0'; }
+        return v < 256 ? v : -1;
+    }
+
+    // Somebody's address, USER@SERVER or USER:DEVICE@SERVER, whose parts are written each by itself. False if it is none.
+    depth(3) bool address(const byte[] src, int at, int k) {
+        int cut = try find(src, at, k, '@');
+        if (cut < 0 || cut == k - 1 || try find(src, at, cut, '_') >= 0 || try find(src, at + cut + 1, k - cut - 1, '@') >= 0) { return false; }
+        int colon = try find(src, at, cut, ':'); int server = at + cut + 1; int ns = k - cut - 1;
+        if (colon < 0) {
+            try letter(Nodes::JID);
+            if (cut == 0) { try letter(Nodes::LIST_EMPTY); } else { try word(src, at, cut); }
+            try word(src, server, ns);
+            return true;
+        }
+        int device = try small(src, at + colon + 1, cut - colon - 1);
+        int where = try Bytes::is(src, server, ns, "s.whatsapp.net") ? 0 : try Bytes::is(src, server, ns, "lid") ? 1
+                  : try Bytes::is(src, server, ns, "hosted") ? 128 : try Bytes::is(src, server, ns, "hosted.lid") ? 129 : -1;
+        if (device < 0 || where < 0) { return false; }
+        try letter(Nodes::AD); try letter(where); try letter(device); try word(src, at, colon);
+        return true;
+    }
+
+    // A text the shortest way there is.
+    depth(3) void word(const byte[] src, int at, int k) {
+        if (k == 0) { try raw(src, at, 0); return; }
+        int i = try Tokens::find(src, at, k);
+        if (i >= Nodes::DICTIONARY) { try letter(Nodes::DICTIONARY + (i - Nodes::DICTIONARY) / 256); try letter(i - Nodes::DICTIONARY); return; }
+        if (i > 0) { try letter(i); return; }
+        int kind = try packs(src, at, k);
+        if (kind != 0) {
+            try letter(kind == 2 ? Nodes::NIBBLE : Nodes::HEX); try letter((k + 1) / 2 | (k & 1) << 7);
+            for (int j = 0; j < k; j += 2) { try letter(try packed(try src[at + j]) << 4 | (j + 1 < k ? try packed(try src[at + j + 1]) : 15)); }
+            return;
+        }
+        if (!try address(src, at, k)) { try raw(src, at, k); }
+    }
+
+    pub void open(const byte[] tag) { try open_of(tag, 0, try Bytes::length(tag)); }
+    pub void open_of(const byte[] src, int at, int k) {
+        try Tokens::load();
+        if (level == 0) { start = n; n += 7; try letter(0); }
+        else {
+            int up = level - 1;
+            try many();
+            try kids[up] += 1;
+        }
+        if (level >= 32) { fail BadNode; }
+        try lists[level] = n; try attrs[level] = 0; try kinds[level] = 0; try kids[level] = 0;
+        level++;
+        try letter(Nodes::LIST_8); try letter(0);
+        try word(src, at, k);
+    }
+    // There are nodes in this one, perhaps none: what `open` in it says too.
+    pub void many() {
+        int up = level - 1;
+        if (try kinds[up] == 1) { fail BadNode; }
+        if (try kinds[up] == 0) { try kinds[up] = 2; try kids_at[up] = n; try letter(Nodes::LIST_8); try letter(0); }
+    }
+
+    pub void attr(const byte[] name, const byte[] what) { try attr_of(name, what, 0, try Bytes::length(what)); }
+    pub void attr_number(const byte[] name, long v) { byte digits[24]; try attr_of(name, digits, 0, try Bytes::put_number(digits, 0, v)); }
+    pub void attr_of(const byte[] name, const byte[] src, int at, int k) {
+        if (level == 0 || try kinds[level - 1] != 0) { fail BadNode; }
+        try word(name, 0, try Bytes::length(name)); try word(src, at, k);
+        try attrs[level - 1] += 1;
+    }
+    // The same attribute as one of a node that has come, if it has it.
+    pub void attr_from(const byte[] name, int node, const byte[] theirs) { Part p = try Nodes::attr(node, theirs); if (p.at != 0) { try attr_of(name, Nodes::b, p.at, p.n); } }
+
+    void once() { if (level == 0 || try kinds[level - 1] != 0) { fail BadNode; } try kinds[level - 1] = 1; }
+    pub void bytes(const byte[] src, int at, int k) { try once(); try raw(src, at, k); }
+    pub void text(const byte[] words) { try text_of(words, 0, try Bytes::length(words)); }
+    pub void text_of(const byte[] src, int at, int k) { try once(); try word(src, at, k); }
+
+    pub void close() {
+        if (level == 0) { fail BadNode; }
+        int me = level - 1; int kind = try kinds[me];
+        int k = 2 * try attrs[me] + 1 + (kind == 0 ? 0 : 1);
+        if (k > 255) { fail BadNode; }
+        try b[try lists[me] + 1] = (byte)k;
+        if (kind == 2) {
+            int from = try kids_at[me]; k = try kids[me];
+            if (k == 0) { try b[from] = Nodes::LIST_EMPTY; n = from + 1; }
+            else if (k < 256) { try b[from + 1] = (byte)k; }
+            else {
+                if (n + 1 > len(b) || k > 65535) { fail TooBig; }
+                copy(b, from + 3, b, from + 2, n - from - 2); n++;
+                try b[from] = Nodes::LIST_16; try b[from + 1] = (byte)(k >> 8); try b[from + 2] = (byte)k;
+            }
+        }
+        level = me;
+        if (level == 0) { try put_int(b, start, n - start - 7); n += 16; }
+    }
+    // One with no more than that in it.
+    pub void empty(const byte[] tag) { try open(tag); try close(); }
+}
