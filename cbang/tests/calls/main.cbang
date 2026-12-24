@@ -1,0 +1,143 @@
+// Calls, by keyboard and mouse: with a voice server that has people in it who talk, moves, forgets us and is cut.
+module Test {
+    int turns; int spoken; float tone[960]; double phase; int began; int heard_before;
+    Channel@ dm; Channel@ lounge;
+
+    void type(const byte[] what) { try Prompt::focus(false); try Look::press(what, 0); try Look::tap(Keys::ENTER, 0); }
+    void click(const byte[] what) { int at = try Look::find(what); if (at < 0) { print("nothing to click:", what); fail NotFound; } try Look::click(at / 1000, at % 1000); }
+    bool plays(TuneKind k) { for (Tune@ t in Tune) { if (try t.kind == k) { return true; } } return false; }
+    Voice@ ours() { for (Voice@ v in Voice) { if (try v.user == Model::me) { return v; } } return null; }
+    // Whether everybody else who talks can be heard, and we were in the call for a moment.
+    bool well() {
+        if (Phone::state != PHONE_ON) { began = 0; return false; }
+        if (began == 0) { began = time_ms(); }
+        return time_ms() - began > 300 && try Look::shows("▌");
+    }
+    // What the fake Discord counted: "heard 12, asked 3, ..."
+    int count_of(const byte[] what) {
+        int n = try Bytes::length(Discord::notice); int m = len(what);
+        for (int i = 0; i + m < n; i++) {
+            if (!(try Bytes::same(Discord::notice, i, what, 0, m))) { continue; }
+            int v = 0; int at = i + m;
+            if (at == n || try Discord::notice[at] < '0') { return -1; }
+            while (at < n && try Discord::notice[at] >= '0' && try Discord::notice[at] <= '9') { v = v * 10 + try Discord::notice[at] - '0'; at++; }
+            return v;
+        }
+        return -1;
+    }
+
+    void act(int s) {
+        began = 0;
+        if (s == 0) { dm = try Model::channel(try Look::known("direct")); try App::go(dm); try type("/call"); }
+        if (s == 1) { }
+        if (s == 2) { spoken = 0; }
+        if (s == 3) { try Api::ask(CALL_EDIT, "POST", "/api/v9/test/heard", "", 0); }
+        if (s == 4) { try Look::trick("breaks"); }
+        if (s == 5) { try Look::trick("forgets"); }
+        if (s == 6) { try Look::trick("moves"); }
+        if (s == 7) { try Look::trick("comes"); }
+        if (s == 8) { try Look::trick("goes"); }
+        if (s == 9) { try click("🎙 on"); }
+        if (s == 10) { try type("/mute off"); try type("/deafen"); }
+        if (s == 11) { try type("/deafen off"); }
+        if (s == 12) { try click("Leave"); }
+        if (s == 13) { App::chat = null; try Look::trick("rings"); }
+        if (s == 14) { try click("Answer"); }
+        if (s == 15) { try Look::trick("over"); }
+        if (s == 16) { try Look::trick("rings"); }
+        if (s == 17) { try click("Decline"); began = time_ms(); }
+        if (s == 18) { try Look::trick("over"); try Shortcuts::to(FOCUS_SIDE); try Look::press("gg/lounge", 0); try Look::tap(Keys::ENTER, 0); try Look::tap(Keys::ENTER, 0); }
+        if (s == 19) { }
+        if (s == 20) { try Look::trick("invalid"); }
+        if (s == 21) { try Look::click(Screen::rows - 1, 8); }                      // the last of those in the call
+        if (s == 22) { try Look::press("jlL", 0); try Look::tap(Keys::ESCAPE, 0); try Look::click(Screen::rows - 1, 8); try Look::tap(Keys::ENTER, 0); }
+        if (s == 23) { try type("/speaker volume -6.5dB"); }
+        if (s == 24) { try Look::trick("kick"); }
+    }
+
+    bool right(int s) {
+        if (s == 0) {
+            if (Phone::state != PHONE_ON) { return false; }
+            try Look::check(try Look::shows("Calling…") && try plays(TUNE_CALLING), "it rings until they answer");
+            try Look::check(try Look::shows("🎙 on") && try Look::shows("Leave"), "the call in the status line");
+            try Look::check(try ours() != null && try (try ours()).channel == dm, "we are in the call");
+        }
+        if (s == 1) {
+            if (!(try well())) { return false; }
+            try Look::check(!(try plays(TUNE_CALLING)) && !(try Look::shows("Calling…")) && len(Phone::there) == 1, "they answered");
+            try Look::check(try Sound::speaking(try Look::known("someone")), "who speaks is lit");
+        }
+        if (s == 2) {                                       // 1.5 s of a tone, in real time
+            if (time_ms() - Look::since < spoken * 20) { return false; }
+            for (int i = 0; i < 960; i++) { try tone[i] = (float)(sin(phase) * 0.2); phase += 6.2831853 * 330 / 48000; }
+            try Sound::hear(PHONE_LINE, tone);
+            spoken++;
+            if (spoken == 20) { try Look::check(Sound::open && try Sound::speaking(try Model::me.id), "we speak"); }
+            return spoken == 75;
+        }
+        if (s == 3) {
+            int n = try count_of("heard "); if (n < 0) { return false; }
+            try Look::check(n >= 70, "they heard us"); if (n < 70) { print("  only", n); }
+        }
+        if (s == 4) {
+            if (time_ms() - Look::since < 500 || !(try well())) { return false; }
+            try Look::check(Phone::tries == 0, "a line that broke goes on by itself");
+        }
+        if (s == 5) { if (Phone::tries == 0 || !(try well())) { return false; } try Look::check(len(Phone::there) == 1, "back after the server forgot us"); }
+        if (s == 6) { if (time_ms() - Look::since < 700 || !(try well())) { return false; } try Look::check(try Bytes::is(Phone::where, 0, 7, "demo-3.") , "on another server"); }
+        if (s == 7) { if (len(Phone::there) != 2 || !(try well())) { return false; } try Look::check(try plays(TUNE_JOIN), "somebody comes"); }
+        if (s == 8) { if (len(Phone::there) != 1) { return false; } try Look::check(try plays(TUNE_LEAVE), "and goes"); }
+        if (s == 9) { if (try !(try ours()).muted) { return false; } try Look::check(Sound::muted && try Look::shows("🔇 muted"), "muted by a click"); }
+        if (s == 10) { if (try !(try ours()).deaf) { return false; } try Look::check(!Sound::muted && Sound::deaf && try Look::shows("🔇 off"), "deaf by a command"); }
+        if (s == 11) { return try !(try ours()).deaf; }
+        if (s == 12) {
+            if (try ours() != null) { return false; }
+            try Look::check(Phone::state == PHONE_OFF && !(try Look::shows("Leave")) && try plays(TUNE_HUNG_UP), "out of the call");
+        }
+        if (s == 13) { if (!(try Look::shows("is calling  Answer  Decline"))) { return false; } try Look::check(try plays(TUNE_RINGING), "somebody calls"); }
+        if (s == 14) { if (!(try well())) { return false; } try Look::check(App::chat == dm && !(try plays(TUNE_RINGING)) && !(try plays(TUNE_CALLING)) && !(try Look::shows("is calling")), "answered"); }
+        if (s == 15) { if (Phone::state != PHONE_OFF) { return false; } try Look::check(try Look::shows("The call has ended.") && try ours() == null, "it is over"); }
+        if (s == 16) { return try Look::shows("is calling"); }
+        if (s == 17) {
+            int n = try count_of("stopped ");                // it is told on another connection, maybe later than we ask
+            if (n < 1 && time_ms() - Look::since < 5000) { if (time_ms() - began > 250) { began = time_ms(); try Api::ask(CALL_EDIT, "POST", "/api/v9/test/heard", "", 0); } return false; }
+            try Look::check(n == 1 && !(try plays(TUNE_RINGING)) && !(try Look::shows("is calling")) && Phone::state == PHONE_OFF, "declined");
+        }
+        if (s == 18) {
+            if (!(try well())) { return false; }
+            lounge = Phone::channel;
+            try Look::check(try lounge.sort == SORT_VOICE && len(Phone::there) >= 3 && !(try plays(TUNE_CALLING)), "in a voice channel");
+        }
+        if (s == 19) { return time_ms() - Look::since > 1500; }
+        if (s == 20) {
+            if (Phone::login < 2 || !(try well()) || len(Phone::there) < 3) { return false; }
+            try Look::check(true, "back after a new login");
+        }
+        if (s == 21) { if (!(try Look::shows("▸ Mute"))) { try Look::picture(); print("people", len(CallPeople::list), "voices", count(Voice), "menu", Actions::shown); } try Look::check(try Look::shows("▸ Mute") && try Look::shows("Volume 100%"), "the menu of somebody in the call"); }
+        if (s == 22) {
+            if (CallSettings::to_keep) { return false; }
+            byte t[1024]; int n = try Config::json("audio.participantVolumes", t); int m = try Config::json("audio.ignored", t);
+            try Look::check(n > 20 && m > 20 && try Look::shows("🔕 115%"), "how loud somebody is, kept");
+        }
+        if (s == 23) { try Look::check(Sound::speakers > 0.473 && Sound::speakers < 0.4733 && try Look::shows("Speaker playback gain set to -6.5 dB."), "how loud all are"); }
+        if (s == 24) {
+            if (Phone::state != PHONE_OFF) { return false; }
+            try Look::check(try Look::shows("You were disconnected from the call."), "taken out of the call");
+            try Look::check(Rtc::bad == 0, "every packet made sense");
+            print("packets late", Sound::late, "lost", Sound::lost, "dry", Sound::dry, "left out", Sound::skipped);
+            try Look::done();
+            return false;
+        }
+        return true;
+    }
+
+    pub void step() {
+        if (try Look::first()) { turns = 0; try act(Look::stage); return; }
+        turns++;
+        if (time_ms() - Look::since > 7500) { print("phone", (int)Phone::state, "tries", Phone::tries, "line", (int)(try Rtc::state(PHONE_LINE)), try Rtc::code(PHONE_LINE), try Rtc::why(PHONE_LINE), "there", len(Phone::there), "live", Live::joins, Live::why); }
+        if (turns > 3 && try right(Look::stage)) { try Look::next(); }
+    }
+}
+
+void init() { try Look::begin("calls", 130, 40); }
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

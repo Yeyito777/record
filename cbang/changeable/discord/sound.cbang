@@ -29,7 +29,7 @@ struct Loudness { long who; int percent; bool muted; }
 
 module Sound {
     pub float speakers = 1; pub float microphone = 1;   // how much louder all that is played, and we
-    pub bool muted; pub bool deaf; pub bool clean = true;       // clean: noise is taken out of what we say
+    pub bool muted; pub bool deaf; pub bool clean;       // clean: noise is taken out of what we say
     pub byte device[256];                               // the microphone's name, "" for the usual one
     pub int late; pub int lost; pub int dry; pub int skipped;   // packets, for finding out what goes wrong
     float mixed[960]; float spare[11520];
@@ -257,10 +257,10 @@ module Sound {
     // Sent is only what is said: from -45 dB on, until it was below -55 dB for 700 ms. The 60 ms
     // before it goes along, for a word begins softly.
 
-    int encoder; bool has_encoder; bool open; int quiet; int clock; int sent;     // clock: samples heard so far; sent: the last one's stamp
+    int encoder; bool has_encoder; pub bool open; int quiet; int clock; int sent;     // clock: samples heard so far; sent: the last one's stamp
     float before[3][960]; int nbefore; float said[960]; byte packet[1276];
     pub float power;                                    // how loud we are: 1 is as loud as can be, 0.0000316 is -45 dB
-    int opened_at;
+    int opened_at; bool cleaner;
 
     void send(int line, const byte[] opus, int n, int at) {
         if (at - sent <= 0) { at = sent + 960; }
@@ -287,6 +287,7 @@ module Sound {
     pub void hear(int line, float[] s) {
         clock += 960;
         if (muted || deaf) { try hush(line); return; }
+        if (clean) { if (!cleaner) { try Quiet::begin(); cleaner = true; } try Quiet::frame(s, 0); try Quiet::frame(s, 480); }
         float sum = 0;
         for (int i = 0; i < 960; i++) { float v = try s[i] * microphone; v = v > 1 ? 1.0 : v < -1 ? -1.0 : v; try s[i] = v; }
         for (int i = 0; i < 960; i++) { sum += try s[i] * try s[i]; }

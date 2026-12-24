@@ -33,7 +33,7 @@ module Test {
         if (s == 18) { try enter(); }
         if (s == 19) { try click("Record Lounge"); }
         if (s == 20) { for (int i = 0; i < len(SideRows::list); i++) { if (try SideRows::list[i].kind == ROW_VOICE && try SideRows::list[i].voice.user != Model::me) { try SideRows::pick(i); break; } } try Look::press(";", 0); }
-        if (s == 21) { try enter(); }
+        if (s == 21) { try Look::press("jj", 0); try enter(); }
         if (s == 22) { try Look::press("/quiet", 0); try enter(); try enter(); try Look::press(":noh", 0); try enter(); }
         if (s == 23) { try Look::press(";", Keys::CTRL); }
         if (s == 24) { try Shortcuts::to(FOCUS_MEMBERS); try Look::press("G", 0); }
@@ -91,7 +91,7 @@ module Test {
             try Look::check(try row("# rules") > 0 && try row("▤ help-forum") > 0 && try row("🔊 Lounge") > 0 && try row("↳ scrolling feedback") == try row("# general") + 1, "channels, a forum, a thread");
             try Look::check(try row("• ") > try row("🔊 Lounge"), "who is in a voice channel");
         }
-        if (s == 20) { try Look::check(try Look::shows("▸ Server Mute") && try Look::shows("Ban From Server"), "the menu of somebody in a voice channel"); }
+        if (s == 20) { try Look::check(try Look::shows("▸ Mute") && try Look::shows("Volume 100%") && try Look::shows("Server Mute") && try Look::shows("Ban From Server"), "the menu of somebody in a voice channel"); }
         if (s == 21) { if (Actions::shown || !(try here().voice.held_muted)) { return false; } try Look::check(try on("🔇"), "muted by us"); }
         if (s == 22) {
             if (App::chat == null || try App::chat.asking) { return false; }

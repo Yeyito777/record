@@ -1,6 +1,6 @@
 // What can be done with a server, a channel or somebody in a voice channel: a menu beside the sidebar.
 
-enum Act { ACT_INVITE, ACT_MUTE, ACT_DROP, ACT_LEAVE, ACT_HOLD_MUTED, ACT_HOLD_DEAF, ACT_UNPLUG, ACT_KICK, ACT_BAN }
+enum Act { ACT_HUSH, ACT_LOUD, ACT_INVITE, ACT_MUTE, ACT_DROP, ACT_LEAVE, ACT_HOLD_MUTED, ACT_HOLD_DEAF, ACT_UNPLUG, ACT_KICK, ACT_BAN }
 
 module Actions : Overlays(40) {
     pub bool shown;
@@ -13,7 +13,9 @@ module Actions : Overlays(40) {
 
     // ---- opening ----
 
-    pub void open_for(Row r) {
+    pub void open_for(Row r) { try open_at(r, 2 + SideRows::at - Side::top); }
+    // `y`: the row of the screen it stands at.
+    pub void open_at(Row r, int y) {
         try resize(list, 0);
         Guild@ g = r.guild;
         if (r.kind == ROW_SERVER && r.id != SideRows::HOME) { try push(list, ACT_INVITE); try push(list, ACT_MUTE); try push(list, ACT_LEAVE); }
@@ -25,7 +27,8 @@ module Actions : Overlays(40) {
                 long need = 1L << 10 | (try r.channel.sort == SORT_THREAD ? 1L << 34 : 1L << 4);
                 if ((may & need) == need) { try push(list, ACT_DROP); }
             }
-        } else if (r.kind == ROW_VOICE && alive(g)) {
+        } else if (r.kind == ROW_VOICE) { try push(list, ACT_HUSH); if (try r.voice.user != Model::me) { try push(list, ACT_LOUD); } }
+        if (r.kind == ROW_VOICE && alive(g)) {
             User@ u = try r.voice.user;
             long may = try Manage::rights(g, r.channel); long all = try Manage::rights(g, null);
             bool above = try Manage::above(g, u);
@@ -37,12 +40,12 @@ module Actions : Overlays(40) {
         }
         if (len(list) == 0) { return; }
         of = r; at = 0; sure = false; busy = false; nwrong = 0; shown = true;
-        beside = 2 + SideRows::at - Side::top;
+        beside = y;
     }
 
     bool there() {
         if (of.kind == ROW_SERVER) { return alive(of.guild); }
-        return of.kind == ROW_VOICE ? alive(of.voice) && alive(of.guild) : alive(of.channel);
+        return of.kind == ROW_VOICE ? alive(of.voice) && alive(try of.voice.user) : alive(of.channel);
     }
 
     bool open() { if (shown && !(try there())) { shown = false; } return shown; }
@@ -63,6 +66,8 @@ module Actions : Overlays(40) {
         Act a = try list[i];
         if (sure && i == at) { return try Bytes::put(words, 0, "You sure?"); }
         switch (a) {
+            case ACT_HUSH: return try Bytes::put(words, 0, (try of.voice.user == Model::me ? Sound::muted : try Sound::ignored(of.id)) ? "Unmute" : "Mute");
+            case ACT_LOUD: return try Bytes::put(words, try Bytes::put_number(words, try Bytes::put(words, 0, "Volume "), try Sound::percent(of.id)), "%");
             case ACT_INVITE: return try Bytes::put(words, 0, "Copy Invite");
             case ACT_LEAVE: return try Bytes::put(words, 0, "Leave Server");
             case ACT_DROP: return try Bytes::put(words, 0, try of.channel.sort == SORT_THREAD ? "Delete Thread" : "Delete Channel");
@@ -135,6 +140,10 @@ module Actions : Overlays(40) {
         if (e.key == Keys::ESCAPE || (e.key == 'q' && e.mods == Keys::CTRL)) { shown = false; if (busy) { busy = false; try Manage::rest(); } return; }
         if (e.key == 'c' && e.mods == Keys::CTRL) { quit(); return; }
         if (busy) { return; }
+        if (try list[at] == ACT_LOUD) {
+            int more = e.key == Keys::LEFT || e.text == 'H' ? -10 : e.key == Keys::RIGHT || e.text == 'L' ? 10 : e.text == 'h' ? -5 : e.text == 'l' ? 5 : 0;
+            if (more != 0) { try Calls::louder(try of.voice.user, more); return; }
+        }
         int by = e.key == Keys::UP || (e.text == 'k' && e.mods == 0) ? -1 : e.key == Keys::DOWN || (e.text == 'j' && e.mods == 0) ? 1 : 0;
         if (by != 0) {
             sure = false; nwrong = 0;
@@ -143,8 +152,9 @@ module Actions : Overlays(40) {
     }
 
     void mouse(Input e, Hit h) {
-        if (e.act == MOUSE_WHEEL || e.act == MOUSE_RELEASE) { return; }
         bool on = h.kind == HIT_OVERLAY;
+        if (e.act == MOUSE_WHEEL && on && h.n >= 0 && h.n < len(list) && try list[h.n] == ACT_LOUD && (e.button == 1 || e.button == -1)) { try Calls::louder(try of.voice.user, e.button * -5); try App::redraw(); return; }
+        if (e.act == MOUSE_WHEEL || e.act == MOUSE_RELEASE) { return; }
         if (on && h.n >= 0 && h.n != at && !busy) { at = h.n; sure = false; nwrong = 0; try App::redraw(); }
         if (e.act != MOUSE_PRESS || e.button != 0) { return; }
         if (!on) { shown = false; if (busy) { busy = false; try Manage::rest(); } } else if (h.n >= 0 && !busy) { try choose(); }
@@ -157,6 +167,8 @@ module Actions : Overlays(40) {
         if (try grave(a) && !sure) { sure = true; return; }
         doing = a;
         if (a == ACT_MUTE) { shown = false; try mute(of); return; }
+        if (a == ACT_HUSH) { shown = false; try Calls::hush(try of.voice.user); return; }
+        if (a == ACT_LOUD) { return; }
         busy = true;
         switch (a) {
             case ACT_INVITE: shown = false; try App::tell("Copying invite...", TONE_MUTED); try Manage::invite(of.guild);

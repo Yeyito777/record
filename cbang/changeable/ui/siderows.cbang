@@ -269,7 +269,7 @@ module SideRows {
         if (try a.user == Model::me || try b.user == Model::me) { return try a.user == Model::me; }
         return try Names::compare(try name_text(a), try name_text(b)) < 0;
     }
-    int name_text(Voice@ v) { User@ u = try v.user; return try u.shown != 0 ? try u.shown : try u.name; }
+    pub int name_text(Voice@ v) { User@ u = try v.user; return try u.shown != 0 ? try u.shown : try u.name; }
 
     // Direct messages: the pinned ones as they were arranged, then the others with the newest first.
     void direct(Channel@ c, bool stays) {

@@ -1,0 +1,435 @@
+// The call on screen: a block in the status line, who is in it below the sidebar, the
+// commands, and what is set for how loud everybody is. What goes on is in Phone and Sound.
+
+const int ON_CALL_PLACE = 0; const int ON_CALL_MUTE = 1; const int ON_CALL_DEAF = 2; const int ON_CALL_LEAVE = 3; const int ON_CALL_ANSWER = 4; const int ON_CALL_DECLINE = 5;
+
+module Calls {
+    // Starts what is meant by a channel that was chosen for a call: a direct message is opened too.
+    pub void start(Channel@ c) {
+        if (Live::state == LIVE_OFF || Live::state == LIVE_REFUSED) { try App::tell("Login required to start a call.", TONE_WARNING); return; }
+        try Phone::join(c);
+        if (try c.sort != SORT_VOICE && App::chat != c) { try App::go(c); }
+    }
+
+    // Somebody's name where the call is.
+    pub int name(Guild@ g, User@ u, byte[] dst, int at, int limit) {
+        Member@ m = g == null ? null : try Model::member(g, u);
+        return m != null && try m.nick != 0 ? try Store::get(try m.nick, dst, at, limit) : try Model::user_name(u, dst, at, limit);
+    }
+
+    // What somebody's name is followed by: muted, not heard by our wish, deaf, how loud.
+    pub int marks(Voice@ v, byte[] dst, int at) {
+        long id = try v.user.id; bool us = try v.user == Model::me; bool here = us && Phone::state != PHONE_OFF && Phone::channel == try v.channel;
+        if (here ? Sound::muted || try v.held_muted : try v.muted) { at = try Bytes::put(dst, at, " 🔇"); }
+        if (!us && try Sound::ignored(id)) { at = try Bytes::put(dst, at, " 🔕"); }
+        if (here ? Sound::deaf || try v.held_deaf : try v.deaf) { at = try Bytes::put(dst, at, " 🎧"); }
+        int p = us ? 100 : try Sound::percent(id);
+        if (p != 100) { at = try Bytes::put(dst, at, " "); at = try Bytes::put_number(dst, at, p); at = try Bytes::put(dst, at, "%"); }
+        return at;
+    }
+
+    // Whether somebody in a channel is heard just now; only known where we are.
+    pub bool speaks(Voice@ v) { return Phone::state == PHONE_ON && try v.channel == Phone::channel && !(try Sound::ignored(try v.user.id)) && try Sound::speaking(try v.user.id); }
+
+    // Mutes somebody for us, or ourselves for all.
+    pub void hush(User@ u) {
+        if (u != Model::me) { try Sound::ignore(try u.id, !(try Sound::ignored(try u.id))); try CallSettings::stir(); return; }
+        if (Phone::state == PHONE_OFF) { try App::tell("No active call.", TONE_MUTED); return; }
+        try Phone::set_muted(!Sound::muted);
+    }
+
+    pub void louder(User@ u, int by) {
+        if (u == Model::me) { return; }
+        int p = try Sound::percent(try u.id) + by;
+        try Sound::set_percent(try u.id, p < 0 ? 0 : p > 200 ? 200 : p);
+        try CallSettings::stir();
+    }
+
+    pub void clicked(Input e, Hit h) {
+        if (e.act != MOUSE_PRESS || e.button != 0) { return; }
+        Channel@ rings = try Phone::caller();
+        switch (h.what) {
+            case ON_CALL_PLACE: if (alive(Phone::channel) && try Phone::channel.sort != SORT_VOICE) { try App::go(Phone::channel); }
+            case ON_CALL_MUTE: try Phone::set_muted(!Sound::muted);
+            case ON_CALL_DEAF: try Phone::set_deaf(!Sound::deaf);
+            case ON_CALL_LEAVE: try Phone::leave();
+            case ON_CALL_ANSWER: if (rings != null) { try start(rings); }
+            case ON_CALL_DECLINE: if (rings != null) { try Phone::decline(rings); }
+        }
+        try App::redraw();
+    }
+}
+
+// ---- in the status line ----
+
+module CallBlock : Blocks(30) {
+    byte words[512]; int n;
+    int col; int row; bool show;            // where it is being drawn; not show: only how wide it is
+
+    int width() { show = false; col = 0; return Phone::state == PHONE_OFF ? 0 : try lay(); }
+    int weight() { return 30; }
+    void draw(int r, int c, int w) { show = true; row = r; col = c; try lay(); }
+
+    void say(const byte[] text, int color, int what) { try part(text, try Bytes::length(text), color, what); }
+    void part(const byte[] text, int many, int color, int what) {
+        if (!show) { col += try Width::of(text, 0, many); return; }
+        Pen p = try Theme::ink(color);
+        if (what >= 0) { Hit h; h.kind = HIT_STATUS; h.what = what; h.hand = true; p.tag = try Hits::tag(h); }
+        col = try Screen::text(row, col, text, 0, many, p);
+    }
+
+    int lay() {
+        int from = col;
+        bool on = Phone::state == PHONE_ON; int color = on ? Theme::accent : Theme::muted;
+        try say("  ", color, -1);
+        n = try Bytes::put(words, 0, "☎ ");
+        int name = n;
+        n = try Model::channel_name(Phone::channel, words, n, 200);
+        n = try Width::fit(words, name, n, 28);
+        int past = time_ms() - Phone::since; int s = past / 1000;
+        n = try Bytes::put(words, n, " ");
+        if (s >= 3600) { n = try Bytes::put_number(words, n, s / 3600); n = try Bytes::put(words, n, ":"); }
+        n = try two(n, s / 60 % 60); n = try Bytes::put(words, n, ":"); n = try two(n, s % 60);
+        try part(words, n, color, ON_CALL_PLACE);
+        try say("  ", color, -1);
+        try say(Sound::muted ? "🔇 muted" : "🎙 on", Sound::muted ? Theme::warning : color, ON_CALL_MUTE);
+        try say("  ", color, -1);
+        try say(Sound::deaf ? "🔇 off" : "🔈 on", Sound::deaf ? Theme::warning : color, ON_CALL_DEAF);
+        try say("  ", color, -1);
+        try say("Leave", Theme::wrong, ON_CALL_LEAVE);
+        bool calls = on && len(Phone::there) == 0 && Phone::guild == null;
+        if (!on || calls) {
+            try say("  ", color, -1);
+            if (show) { try App::spinner(row, col, try Theme::ink(Theme::muted)); }
+            col += 1;
+            try say(on ? " Calling…" : Phone::been ? " Reconnecting…" : " Connecting…", Theme::muted, -1);
+        }
+        if (show) { try App::again(1000 - past % 1000); }
+        return col - from;
+    }
+    int two(int at, int v) { try words[at] = (byte)('0' + v / 10); try words[at + 1] = (byte)('0' + v % 10); return at + 2; }
+}
+
+// Somebody calls us.
+module RingBlock : Blocks(31) {
+    byte words[512];
+    int width() { return try Phone::caller() == null ? 0 : 2 + try Width::of(words, 0, try text()) + 17; }
+    int weight() { return 40; }
+    int text() {
+        int n = try Bytes::put(words, 0, "☎ "); int from = n;
+        n = try Model::channel_name(try Phone::caller(), words, n, 200);
+        n = try Width::fit(words, from, n, 28);
+        return try Bytes::put(words, n, " is calling");
+    }
+    void draw(int row, int col, int w) {
+        int n = try text();
+        col = try Screen::text(row, col + 2, words, 0, n, try Theme::ink(Theme::success));
+        Hit h; h.kind = HIT_STATUS; h.hand = true;
+        Pen p = try Theme::ink(Theme::success); p.attr = Screen::BOLD; h.what = ON_CALL_ANSWER; p.tag = try Hits::tag(h);
+        col = try Screen::say(row, col + 2, "Answer", p);
+        p = try Theme::ink(Theme::wrong); h.what = ON_CALL_DECLINE; p.tag = try Hits::tag(h);
+        try Screen::say(row, col + 2, "Decline", p);
+    }
+}
+
+// ---- who is in the call: the lowest rows of the sidebar ----
+
+module CallPeople {
+    Voice@ list[*]; int hidden; int top;
+    byte words[1024];
+
+    void find() {
+        try resize(list, 0);
+        for (Voice@ v in Voice) {
+            if (try v.channel != Phone::channel || !alive(try v.user)) { continue; }
+            int i = len(list);
+            try push(list, v);
+            while (i > 0 && try sooner(v, try list[i - 1])) { try list[i] = try list[i - 1]; i--; }
+            try list[i] = v;
+        }
+    }
+    bool sooner(Voice@ a, Voice@ b) {
+        if (try a.user == Model::me || try b.user == Model::me) { return try a.user == Model::me; }
+        return try Names::compare(try SideRows::name_text(a), try SideRows::name_text(b)) < 0;
+    }
+
+    // The rows it takes of a sidebar this tall, with the line above it.
+    pub int height(int tall) {
+        if (Phone::state == PHONE_OFF || !alive(Phone::channel)) { return 0; }
+        try find();
+        int most = tall / 3 < 10 ? tall / 3 : 10;
+        int n = len(list);
+        hidden = n > most ? n - most + 1 : 0;
+        if (hidden > 0) { n = most; }
+        return n == 0 || most < 2 ? 0 : n + 1;
+    }
+
+    pub void draw(Rect r, bool active) {
+        top = r.row;
+        int w = r.w - 1;
+        Pen edge = try Theme::on(active ? Theme::focused : Theme::unfocused, Theme::page);
+        try Screen::block(r.row, r.col, r.h, w, try Theme::on(Theme::text, Theme::side));
+        for (int y = 0; y < r.h; y++) { try Screen::cell(r.row + y, r.col + w, y == 0 ? 0x2524 : 0x2502, 1, edge); }
+        try Screen::repeat(r.row, r.col, 0x2500, w, try Theme::on(active ? Theme::focused : Theme::unfocused, Theme::side));
+        int n = len(list) - hidden;
+        for (int i = 0; i < n; i++) { try person(r.row + 1 + i, r.col, w, try list[i], i); }
+        if (hidden > 0) {
+            int k = try Bytes::put(words, 0, "+"); k = try Bytes::put_number(words, k, hidden); k = try Bytes::put(words, k, " more");
+            try Screen::text(r.row + 1 + n, r.col + 4, words, 0, k, try Theme::on(Theme::muted, Theme::side));
+        }
+    }
+
+    void person(int y, int x, int w, Voice@ v, int i) {
+        User@ u = try v.user; Guild@ g = try v.guild;
+        Hit h; h.kind = HIT_SIDE; h.what = -1; h.n = i; h.hand = true;
+        Pen p = try Theme::on(Theme::text, Theme::side); p.tag = try Hits::tag(h);
+        try Screen::block(y, x, 1, w, p);
+        bool speaks = try Calls::speaks(v);
+        if (speaks) { Pen bar = p; bar.fg = Theme::success; try Screen::cell(y, x, 0x258c, 1, bar); }
+        int n = try Calls::name(g, u, words, 0, 900);
+        byte url[256];
+        int m = try Side::address(url, "avatars/", try u.id, try u.avatar);
+        Picture@ q = m > 0 ? try Pictures::of(url, 0, m) : null;
+        m = try Names::initials(words, n, url);
+        Pen tile = p; tile.bg = Theme::line; tile.fg = Theme::command;
+        try Screen::block(y, x + 1, 1, 2, tile);
+        try Screen::text(y, x + 1, url, 0, m, tile);
+        if (alive(q)) { try Pictures::place(q, y, x + 1, 1, 2, false); }
+        int end = x + w;
+        if (try v.streaming) {
+            Pen badge = try Theme::on(Theme::badge_text, Theme::badge); badge.attr = Screen::BOLD; badge.tag = p.tag;
+            end -= 4; try Screen::say(y, end, "LIVE", badge); end--;
+        }
+        if (try v.video) { end -= 2; try Screen::say(y, end, "📷", p); end--; }
+        byte more[128]; int k = try Calls::marks(v, more, 0);
+        Pen ink = p;
+        Member@ in_it = g == null ? null : try Model::member(g, u);
+        if (speaks) { ink.fg = Theme::success; ink.attr = Screen::BOLD; } else if (in_it != null && alive(try in_it.paint)) { ink.fg = try in_it.paint.color; }
+        int at = try Screen::short_text(y, x + 4, words, 0, n, end - x - 4 - try Width::of(more, 0, k), ink);
+        try Screen::text(y, at, more, 0, k, p);
+    }
+
+    pub void mouse(Input e, Hit h) {
+        if (h.kind != HIT_SIDE || h.what != -1 || h.n < 0 || h.n >= len(list) || !alive(try list[h.n])) { return; }
+        Voice@ v = try list[h.n];
+        if (e.act == MOUSE_WHEEL && (e.button == 1 || e.button == -1)) { try Calls::louder(try v.user, e.button * -5); try App::redraw(); return; }
+        if (e.act != MOUSE_PRESS) { return; }
+        Row r; r.kind = ROW_VOICE; r.id = try v.user.id; r.guild = try v.guild; r.channel = try v.channel; r.voice = v; r.place = r.guild == null ? SideRows::HOME : try r.guild.id;
+        try Actions::open_at(r, e.row);
+        try App::redraw();
+    }
+}
+
+// ---- what is kept: how loud we, all, and each of the others are ----
+
+module CallSettings {
+    int stirred; pub bool to_keep;          // something was changed and is not saved yet
+    byte text[65536]; Json1 list[8192]; JsonReader@ reader;
+    pub int gains[2];                   // of the microphone and the speakers, in hundredths of a decibel
+
+    // 2 to the power of x.
+    double power(double x) {
+        int whole = (int)x; if (whole > x) { whole--; }
+        double rest = (x - whole) * 0.6931471805599453; double sum = 1; double term = 1;
+        for (int i = 1; i < 16; i++) { term = term * rest / i; sum += term; }
+        for (int i = 0; i < whole && i < 60; i++) { sum = sum * 2; }
+        for (int i = 0; i > whole && i > -60; i--) { sum = sum / 2; }
+        return sum;
+    }
+
+    // "-3.5dB" as hundredths; -1000000 if it is no number of decibels.
+    pub int decibels(const byte[] src, int a, int b) {
+        if (b - a >= 2 && (try src[b - 2] | 32) == 'd' && (try src[b - 1] | 32) == 'b') { b -= 2; while (b > a && try src[b - 1] == ' ') { b--; } }
+        bool less = a < b && try src[a] == '-';
+        if (a < b && (less || try src[a] == '+')) { a++; }
+        int v = 0; int digits = 0; int after = -1;
+        for (; a < b; a++) {
+            int c = try src[a];
+            if (c == '.' && after < 0) { after = 0; continue; }
+            if (c < '0' || c > '9' || digits > 6) { return -1000000; }
+            digits++;
+            if (after < 2) { v = v * 10 + c - '0'; if (after >= 0) { after++; } }
+        }
+        if (digits == 0) { return -1000000; }
+        for (int i = after < 0 ? 0 : after; i < 2; i++) { v = v * 10; }
+        return less ? -v : v;
+    }
+    // The same as text. Returns where it ends.
+    pub int spell(int v, byte[] dst, int at) {
+        if (v < 0) { try dst[at] = '-'; at++; v = -v; }
+        at = try Bytes::put_number(dst, at, v / 100);
+        if (v % 100 != 0) { try dst[at] = '.'; try dst[at + 1] = (byte)('0' + v % 100 / 10); at += 2; if (v % 10 != 0) { try dst[at] = (byte)('0' + v % 10); at++; } }
+        return at;
+    }
+
+    void set(int which, int v) {
+        try gains[which] = v;
+        float g = (float)(try power(v / 100.0 * 0.16609640474436813));
+        if (which == 0) { Sound::microphone = g; } else { Sound::speakers = g; }
+    }
+    pub void gain(int which, int v) {
+        try set(which, v);
+        byte t[32]; int n = try spell(v, t, 0);
+        try Config::keep_json(which == 0 ? "audio.micGainDb" : "audio.speakerGainDb", t, n);
+    }
+
+    pub void begin() {
+        for (int i = 0; i < 2; i++) {
+            int n = try Config::json(i == 0 ? "audio.micGainDb" : "audio.speakerGainDb", text);
+            int v = n > 0 && n < 32 ? try decibels(text, 0, n) : 0;
+            try set(i, v == -1000000 ? 0 : v);
+        }
+        Sound::clean = try Config::is("audio.noiseSuppression", "simple");
+        try Config::text("audio.microphone", Sound::device);
+        if (reader == null) { reader = try new JsonReader; }
+        int n = try Config::json("audio.participantVolumes", text);
+        if (n > 0 && try parsed(n)) {
+            int one = try Json::first(list, 1);
+            while (one != 0) {
+                Json1 j = try list[one]; long id = 0;
+                for (int i = 0; i < j.key_n; i++) { id = id * 10 + try text[j.key_at + i] - '0'; }
+                if (j.kind == JSON_NUMBER) { try Sound::set_percent(id, try Json::number(list, text, one)); }
+                one = j.next;
+            }
+        }
+        n = try Config::json("audio.ignored", text);
+        if (n > 0 && try parsed(n)) { int one = try Json::first(list, 1); while (one != 0) { try Sound::ignore(try Json::id(list, text, one), true); one = try Json::next(list, one); } }
+    }
+    bool parsed(int n) { try Json::begin(reader, 0, n); return try Json::parse(reader, text, list, len(list)); }
+
+    // Somebody's volume was changed: it is kept once that has ended.
+    pub void stir() { to_keep = true; stirred = time_ms(); }
+    pub void step() {
+        if (!to_keep || time_ms() - stirred < 1000) { return; }
+        to_keep = false;
+        int at = try Bytes::put(text, 0, "{"); int some = 0;
+        for (Loudness@ l in Loudness) {
+            if (try l.percent == 100) { continue; }
+            if (some > 0) { at = try Bytes::put(text, at, ","); }
+            at = try Bytes::put(text, at, "\""); at = try Bytes::put_number(text, at, try l.who); at = try Bytes::put(text, at, "\":"); at = try Bytes::put_number(text, at, try l.percent);
+            some++;
+        }
+        at = try Bytes::put(text, at, "}");
+        try Config::keep_json("audio.participantVolumes", text, at);
+        at = try Bytes::put(text, 0, "["); some = 0;
+        for (Loudness@ l in Loudness) {
+            if (try !l.muted) { continue; }
+            at = try Bytes::put(text, at, some > 0 ? ",\"" : "\""); at = try Bytes::put_number(text, at, try l.who); at = try Bytes::put(text, at, "\"");
+            some++;
+        }
+        at = try Bytes::put(text, at, "]");
+        try Config::keep_json("audio.ignored", text, at);
+    }
+    pub int due() { return to_keep ? 1000 : -1; }
+}
+
+module CallWork : Works(5) {
+    int logins; Channel@ opened;
+    void begin() { try CallSettings::begin(); }
+    void step() {
+        try Phone::step();
+        try CallSettings::step();
+        // whether a call goes on in the direct message on screen
+        if (Live::state == LIVE_ON && (App::chat != opened || logins != Live::joins)) {
+            opened = App::chat; logins = Live::joins;
+            if (alive(opened) && (try opened.sort == SORT_DM || try opened.sort == SORT_GROUP)) { try Live::call_of(opened); }
+        }
+    }
+    int due() { int a = try Phone::due(); int b = try CallSettings::due(); return a < 0 ? b : b >= 0 && b < a ? b : a; }
+}
+
+// ---- commands ----
+
+module CallCommand : Commands(100) {
+    void name(byte[] dst) { copy(dst, "call"); }
+    void about(byte[] dst) { copy(dst, "Start a voice call in the current DM or selected voice channel"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) {
+        if (n > 0) { try Typed::usage("Usage: /call"); return; }
+        Channel@ c = App::chat;
+        if (alive(c) && (try c.sort == SORT_DM || try c.sort == SORT_GROUP)) { try Calls::start(c); return; }
+        Row r = try SideRows::here();
+        if ((r.kind == ROW_CHANNEL || r.kind == ROW_VOICE) && alive(r.channel) && try r.channel.sort == SORT_VOICE) { try Calls::start(r.channel); return; }
+        try Typed::usage("Open a DM or select a server voice channel to start a call.");
+    }
+}
+
+module HangupCommand : Commands(103) {
+    void name(byte[] dst) { copy(dst, "hangup"); }
+    void about(byte[] dst) { copy(dst, "Leave the current voice call"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) {
+        if (n > 0) { try Typed::usage("Usage: /hangup"); return; }
+        if (Phone::state == PHONE_OFF) { try App::tell("No active call.", TONE_MUTED); return; }
+        try Phone::leave();
+    }
+}
+
+module MuteCommand : Commands(104) {
+    void name(byte[] dst) { copy(dst, "mute"); }
+    void about(byte[] dst) { copy(dst, "Toggle or set voice call microphone mute"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "on\tEnable\noff\tDisable\n"); }
+    void run(const byte[] rest, int n) {
+        int on = n == 0 ? (Sound::muted ? 0 : 1) : try Typed::on_off(rest, 0, n);
+        if (on < 0) { try Typed::usage("Usage: /mute [on|off]"); return; }
+        if (Phone::state == PHONE_OFF) { try App::tell("No active call.", TONE_MUTED); return; }
+        try Phone::set_muted(on == 1);
+    }
+}
+
+module DeafenCommand : Commands(105) {
+    void name(byte[] dst) { copy(dst, "deafen"); }
+    void about(byte[] dst) { copy(dst, "Toggle or set voice call speaker deafen"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "on\tEnable\noff\tDisable\n"); }
+    void run(const byte[] rest, int n) {
+        int on = n == 0 ? (Sound::deaf ? 0 : 1) : try Typed::on_off(rest, 0, n);
+        if (on < 0) { try Typed::usage("Usage: /deafen [on|off]"); return; }
+        if (Phone::state == PHONE_OFF) { try App::tell("No active call.", TONE_MUTED); return; }
+        try Phone::set_deaf(on == 1);
+    }
+}
+
+module Gains {
+    // "volume", "volume 3", "volume -2.5dB", "volume reset"
+    pub void run(int which, const byte[] rest, int n) {
+        int end = try Typed::word_end(rest, 0, n); int next = end;
+        while (next < n && try Slash::blank(try rest[next])) { next++; }
+        bool good = end == 6 && try Bytes::same(rest, 0, "volume", 0, 6);
+        int v = !good || next == n ? 0 : try Bytes::is(rest, next, n - next, "reset") ? 0 : try CallSettings::decibels(rest, next, n);
+        if (!good || v == -1000000) { try Typed::usage(which == 0 ? "Usage: /mic volume [gain]" : "Usage: /speaker volume [gain]"); return; }
+        byte note[128]; int at = try Bytes::put(note, 0, which == 0 ? "Microphone record gain" : "Speaker playback gain");
+        if (next < n) { try CallSettings::gain(which, v); at = try Bytes::put(note, at, " set to "); } else { at = try Bytes::put(note, at, ": "); }
+        at = try CallSettings::spell(try CallSettings::gains[which], note, at);
+        try Bytes::put(note, at, next < n ? " dB." : " dB");
+        try App::tell(note, TONE_MUTED);
+    }
+}
+
+module MicCommand : Commands(106) {
+    void name(byte[] dst) { copy(dst, "mic"); }
+    void about(byte[] dst) { copy(dst, "Set/show local microphone gain"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "volume\tSet/show local gain\n"); }
+    void run(const byte[] rest, int n) { try Gains::run(0, rest, n); }
+}
+
+module SpeakerCommand : Commands(107) {
+    void name(byte[] dst) { copy(dst, "speaker"); }
+    void about(byte[] dst) { copy(dst, "Set/show local speaker/app gain"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "volume\tSet/show local gain\n"); }
+    void run(const byte[] rest, int n) { try Gains::run(1, rest, n); }
+}
+
+module NoiseCommand : Commands(108) {
+    void name(byte[] dst) { copy(dst, "noise-suppression"); }
+    void about(byte[] dst) { copy(dst, "Set/show local microphone noise suppression"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "off\tDisable local microphone noise suppression\nsimple\tUse low-latency RNNoise suppression\n"); }
+    void run(const byte[] rest, int n) {
+        if (n > 0) {
+            int on = try Bytes::is(rest, 0, n, "simple") || try Bytes::is(rest, 0, n, "rnnoise") ? 1 : try Bytes::is(rest, 0, n, "none") ? 0 : try Typed::on_off(rest, 0, n);
+            if (on < 0) { try Typed::usage("Usage: /noise-suppression [off|simple]"); return; }
+            Sound::clean = on == 1;
+            try Config::keep_text("audio.noiseSuppression", on == 1 ? "simple" : "off", on == 1 ? 6 : 3);
+        }
+        try App::tell(Sound::clean ? "Noise suppression: simple" : "Noise suppression: off", TONE_MUTED);
+    }
+}

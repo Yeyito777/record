@@ -84,7 +84,7 @@ module Side {
         User@ u = try r.channel.npeople > 0 ? try Model::person(try r.channel.people[0]) : null;
         return alive(u) ? try address(dst, "avatars/", try u.id, try u.avatar) : 0;
     }
-    int address(byte[] dst, const byte[] what, long id, int hash) {
+    pub int address(byte[] dst, const byte[] what, long id, int hash) {
         if (hash == 0) { return 0; }
         int at = try Bytes::put(dst, 0, "https://cdn.discordapp.com/");
         at = try Bytes::put(dst, at, what);
@@ -149,7 +149,7 @@ module Side {
             if (r.kind == ROW_SERVER || r.kind == ROW_CATEGORY || r.kind == ROW_OLDER) { try Screen::say(y, col, r.open ? "▾" : "▸", p); col += 2; }
         }
         bool icon = r.kind == ROW_SERVER || (r.kind == ROW_CHANNEL && r.place == SideRows::HOME);
-        if (r.kind == ROW_VOICE) { col = try Screen::say(y, col, "• ", p); }
+        if (r.kind == ROW_VOICE) { Pen dot = p; if (try Calls::speaks(r.voice)) { dot.fg = Theme::success; } col = try Screen::say(y, col, "• ", dot); }
         else if (icon && r.kind == ROW_CHANNEL) { if (SideRows::arrows) { col += 2; } }
         else if (r.kind == ROW_CHANNEL) {
             ChannelSort s = try r.channel.sort;
@@ -195,8 +195,7 @@ module Side {
             end -= 4; try Screen::say(y, end, "LIVE", badge); end--;
         }
         if (try v.video) { end -= 2; try Screen::say(y, end, "📷", p); end--; }
-        int b = try v.muted ? try Bytes::put(more, 0, " 🔇") : 0;
-        if (try v.deaf) { b = try Bytes::put(more, b, " 🎧"); }
+        int b = try Calls::marks(v, more, 0);
         int at = try Screen::short_text(y, col, words, 0, n, end - col - try Width::of(more, 0, b), p);
         try Screen::text(y, at, more, 0, b, p);
     }
@@ -654,8 +653,9 @@ module Side {
                 try SideRows::stir();
             case ROW_CATEGORY: try SideRows::close(r.id, !(try SideRows::closed(r.id))); try SideRows::stir();
             case ROW_CHANNEL:
-                if (try r.channel.sort == SORT_VOICE) { try App::tell("Voice channels cannot be joined here yet.", TONE_WARNING); }
+                if (try r.channel.sort == SORT_VOICE) { try Calls::start(r.channel); }
                 else if (try r.channel.sort != SORT_FORUM) { try open(r.channel); }         // a forum holds threads, which are listed below it
+            case ROW_VOICE: try Calls::hush(try r.voice.user);
             default: return;
         }
     }
@@ -712,6 +712,8 @@ module Side {
             case 'p': Row r = try SideRows::here(); if (r.kind == ROW_CHANNEL && r.place == SideRows::HOME) { try Folders::pin(r.id); }
             case 'm': try Actions::mute(try SideRows::here());
             case ';': marking = false; try Actions::open_for(try SideRows::here());
+            case '+', '=': Row r = try SideRows::here(); if (r.kind == ROW_VOICE) { try Calls::louder(try r.voice.user, 10); }
+            case '-': Row r = try SideRows::here(); if (r.kind == ROW_VOICE) { try Calls::louder(try r.voice.user, -10); }
             case 'i': try Prompt::focus(false);
             case 'a': try Prompt::focus(true);
         }

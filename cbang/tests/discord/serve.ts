@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { DEMO_TOKEN } from "../../../src/demo/env";
 import { snowflake } from "../../../src/demo/data";
 import { DemoDiscordServer, type FakeGatewaySocket } from "../../../src/demo/server";
+import { Calls } from "../lib-call";
 
 const dir = process.argv[2]!;
 const beatMs = Number(process.env.DC_TEST_BEAT_MS ?? 1000);
@@ -20,6 +21,7 @@ let invites = 0;
 
 const dm = world.directMessages[3];
 const other = [...world.users.values()].find((user: any) => user.id === (dm.recipients?.[0]?.id));
+const third: any = [...world.users.values()].find((user: any) => user.id !== other.id && user.id !== world.self.id && !world.guilds.some((guild: any) => guild.voiceStates.some((v: any) => v.userId === user.id)));
 let counter = 0;
 const message = (channel: any, content: string) => ({
   id: snowflake(Date.now(), 7000 + counter++), channel_id: channel.id, type: 0, content, timestamp: new Date().toISOString(),
@@ -52,7 +54,17 @@ const interact = (payload: any, files?: FormData) => {
   } else if (typed(data.options).includes("nothing")) return json({ message: "This app did not answer", code: 10062 }, 404);
   else server.dispatch("MESSAGE_CREATE", message({ id: payload.channel_id }, `${data.name} ${typed(data.options)}`));
 };
+const calls: Calls = new Calls(world.self.id, (type, data) => server.dispatch(type, data), (channel) => world.guilds.flatMap((guild: any) => guild.voiceStates).filter((v: any) => v.channelId === channel).map((v: any) => v.userId));
 const tricks: Record<string, () => Response | void> = {
+  rings: () => calls.rings(dm.id, other.id),          // somebody calls us, gives up, comes, goes, ...
+  over: () => calls.over(dm.id),
+  comes: () => calls.comes(third.id),
+  goes: () => calls.goes(third.id),
+  moves: () => calls.moves(),
+  forgets: () => calls.forgets(),
+  breaks: () => calls.breaks(),
+  kick: () => calls.kick(),
+  heard: () => json({ message: `heard ${calls.heard}, asked ${calls.asked}, rung ${calls.rung.length}, stopped ${calls.stopped.length}` }, 400),
   settings: () => json({ hex: settings.toString("hex") }),
   incoming: () => { const m = message(dm, "are you there?"); world.histories; server.dispatch("MESSAGE_CREATE", m); dm.last_message_id = m.id; },
   typing: () => server.dispatch("TYPING_START", { channel_id: dm.id, user_id: other.id, timestamp: Math.floor(Date.now() / 1000) }),
@@ -109,7 +121,11 @@ const web = Bun.serve({
   async fetch(request, bun) {
     const url = new URL(request.url);
     const path = url.pathname;
-    if (request.headers.get("upgrade")) return bun.upgrade(request, { data: {} }) ? undefined : new Response("", { status: 400 });
+    const host = request.headers.get("host") ?? "";
+    if (host === "latency.discord.media") return json([{ region: "toronto", ips: ["127.0.0.1"] }, { region: "newark", ips: ["127.0.0.1"] }]);
+    if (request.headers.get("upgrade")) return bun.upgrade(request, { data: { voice: /^demo-/.test(host) ? calls.socket(host) : undefined } }) ? undefined : new Response("", { status: 400 });
+    const [, called, how] = /\/channels\/(\d+)\/call\/(ring|stop-ringing)$/.exec(path) ?? [];
+    if (called) { const { recipients } = JSON.parse(await request.text()); if (how === "ring") calls.ring(called, recipients); else { calls.stopped = recipients; calls.update(called, []); } return new Response(null, { status: 204 }); }
     if (path === "/api/v9/gateway") return json({ url: "wss://gateway.discord.gg" });
     if (request.headers.get("host") === "discord.com" && request.headers.get("authorization") !== DEMO_TOKEN) return json({ message: "401: Unauthorized" }, 401);
     if (path.startsWith("/api/v9/test/")) return tricks[path.slice(13)]!() ?? new Response(null, { status: 204 });
@@ -140,6 +156,7 @@ const web = Bun.serve({
   },
   websocket: {
     open(ws: any) {
+      if (ws.data.voice !== undefined) { if (ws.data.voice) ws.data.voice.open(ws); else ws.close(4006, "Session is no longer valid."); return; }
       connections++;
       deaf = false;
       line = ws.data.line = new Line(ws) as any;
@@ -147,12 +164,16 @@ const web = Bun.serve({
       line!.deliver({ op: 10, d: { heartbeat_interval: beatMs } });
     },
     message(ws: any, text: any) {
+      if (ws.data.voice) { try { ws.data.voice.message(ws, text); } catch (e) { console.error("voice:", e); ws.close(4001); } return; }
       const payload = JSON.parse(String(text));
+      if (payload.op === 2) calls.login();
+      if (payload.op === 4) { calls.request(payload.d); return; }
+      if (payload.op === 13) { if (calls.inside.length > 0 && payload.d.channel_id === dm.id) calls.update(dm.id, [], "CALL_CREATE"); return; }
       if (payload.op === 40) { if (!deaf) ws.data.line.deliver({ op: 11 }); return; }
       if (payload.op === 6 && missed) { missed = false; ws.data.line.identified = true; const m = message(dm, "sent while you were away"); server.dispatch("MESSAGE_CREATE", m); dm.last_message_id = m.id; }
       server.handleClientPayload(ws.data.line, payload);
     },
-    close(ws: any) { ws.data.line.readyState = 3; server.detach(ws.data.line); },
+    close(ws: any) { if (ws.data.voice !== undefined) { ws.data.voice?.close(ws); return; } ws.data.line.readyState = 3; server.detach(ws.data.line); },
   },
 });
 

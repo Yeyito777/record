@@ -18,10 +18,11 @@ module Phone {
     pub int since;                      // time_ms() when it began
     pub bool been;                      // we were in it already
     long place; long server;            // the channel; and what its voice server knows it by, the guild or the channel itself
-    bool asked; int asked_at; int not_before; int wanted_at; int tries; int on_at;
-    byte session[128]; byte token[256]; byte where[256];
+    bool asked; int asked_at; int not_before; int wanted_at; int on_at;
+    pub int tries;                      // to get back in, since it last went well
+    byte session[128]; byte token[256]; pub byte where[256];
     bool has_session; bool has_server;
-    int login;                          // Live::joins when we asked: with another the voice server does not know us any more
+    pub int login;                      // Live::joins when we asked: with another the voice server does not know us any more
     bool rings;                         // nobody was there, so they are to be told
     int gone_at; bool doubtful;         // the server let us go: is that because we were taken out of the call?
     pub long ring_number;
@@ -141,6 +142,10 @@ module Phone {
             return;
         }
         try Rtc::step();
+        for (int i = 0; i < 200 && try Rtc::hear(PHONE_LINE); i++) {        // also before it is on: this is how it finds its way
+            Packet p = Rtc::it;
+            if (p.kind == SOUND) { try Sound::arrive(PHONE_LINE, p.ssrc, p.who, p.seq, p.stamp, Rtc::packet, p.n, now); }
+        }
         RtcState line = try Rtc::state(PHONE_LINE);
         if (line == RTC_ENDED) { try ended(now); return; }
         if (doubtful) { doubtful = false; }
@@ -155,10 +160,6 @@ module Phone {
         }
         on_at = now;
         if (tries > 0 && now - asked_at > 30000) { tries = 0; }
-        for (int i = 0; i < 200 && try Rtc::hear(PHONE_LINE); i++) {
-            Packet p = Rtc::it;
-            if (p.kind == SOUND) { try Sound::arrive(PHONE_LINE, p.ssrc, p.who, p.seq, p.stamp, Rtc::packet, p.n, now); }
-        }
         try Sound::listen(PHONE_LINE, now);
         try microphone(now);
         try company();
@@ -173,10 +174,10 @@ module Phone {
     void entered(int now) {
         state = PHONE_ON; on_at = now; asked_at = now;
         Model::changed++;
+        try resize(there, 0);
+        try look_around(false); looked = Model::changed;
         if (been) { return; }
         been = true; mic_said = false; since = now;
-        try resize(there, 0);
-        try look_around(false);
         try Tunes::once(TUNE_JOIN);
         if (rings && len(there) == 0) { try ring(); try Tunes::play(TUNE_CALLING, 2500, 15000); }
         rings = false;
@@ -201,7 +202,7 @@ module Phone {
 
     // ---- who is there ----
 
-    long there[*];                              // the others that were in the call when we last looked
+    pub long there[*];                          // the others that were in the call when we last looked
 
     bool alone() { for (Voice@ v in Voice) { if (try v.channel == channel && try v.user != Model::me) { return false; } } return true; }
     bool listed() { for (Voice@ v in Voice) { if (try v.channel == channel && try v.user == Model::me) { return true; } } return false; }

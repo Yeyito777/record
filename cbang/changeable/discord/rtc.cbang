@@ -335,7 +335,8 @@ module Rtc {
         try say(k);
     }
 
-    // The next packet that somebody sent us, decrypted: see `it`. False if there is none.
+    // The next packet that somebody sent us, decrypted: see `it`. False if there is none. To be called from the
+    // beginning, for the server's answer to where we are comes this way too.
     // Sound is ready to be decoded; a part of a picture is encrypted still, as only the whole can be decrypted.
     pub bool hear(int k) {
         if (!(try line[k].has_sock)) { return false; }

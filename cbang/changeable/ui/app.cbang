@@ -173,10 +173,11 @@ module App {
         if (ChatMouse::held) { try Chat::mouse(e, h); return; }          // what began there goes on there
         int shape = h.hand ? 1 : h.kind == HIT_CHAT || h.kind == HIT_PROMPT ? 2 : 0;
         if (shape != hand) { hand = shape; try send(shape == 1 ? "\e]777;mouseshape;hand\e\\" : shape == 2 ? "\e]777;mouseshape;text\e\\" : "\e]777;mouseshape;pointer\e\\"); }
-        if (side_rect.w > 0 && e.col < side_rect.w) { try Side::mouse(e, h); return; }
+        if (side_rect.w > 0 && e.col < side_rect.w) { if (e.row < side_rect.h) { try Side::mouse(e, h); } else { try CallPeople::mouse(e, h); } return; }
         if (focus == FOCUS_SIDE) { try Shortcuts::back(); dirty = true; }          // the mouse takes the keyboard to the sidebar and back
         if (h.kind == HIT_MEMBERS) { try Members::mouse(e, h); }
         else if (h.kind == HIT_PROMPT) { try Prompt::mouse(e, h); }
+        else if (h.kind == HIT_STATUS) { try Calls::clicked(e, h); }
         else { try Chat::mouse(e, h); }
     }
 
@@ -194,9 +195,11 @@ module App {
         bool side = side_open && cols - SIDE - (members ? MEMBERS : 0) >= LEAST;
         if ((focus == FOCUS_SIDE && !side) || (focus == FOCUS_MEMBERS && !members)) { focus = FOCUS_PROMPT; }
         int left = side ? SIDE : 0; int w = cols - left - (members ? MEMBERS : 0);
-        side_rect = try rect(0, 0, side ? rows : 0, side ? SIDE : 0);
+        int people = side ? try CallPeople::height(rows) : 0;
+        side_rect = try rect(0, 0, side ? rows - people : 0, side ? SIDE : 0);
         members_rect = try rect(0, cols - MEMBERS, members ? rows : 0, members ? MEMBERS : 0);
         if (side) { try pane(side_rect); Side::draw(side_rect, focus == FOCUS_SIDE) catch (e) { try failed("the sidebar", e); } }
+        if (people > 0) { Rect low = try rect(rows - people, 0, people, SIDE); try pane(low); CallPeople::draw(low, focus == FOCUS_SIDE) catch (e) { try failed("who is in the call", e); } }
         if (members) { try pane(members_rect); Members::draw(members_rect, focus == FOCUS_MEMBERS) catch (e) { try failed("the member list", e); } }
         try Screen::unclip();
         try top(left, w);
