@@ -37,7 +37,7 @@ export class Account {
   private getKey = async (id: string) => this.keys.has(id) ? { keyData: this.keys.get(id)! } as any : null;
   file(path: string) { this.got.push(path); return this.files.get(path); }
 
-  private async seal(clear: Uint8Array, kind: string) {
+  async seal(clear: Uint8Array, kind: string) {
     const e = await encryptedStream(Buffer.from(clear) as any, kind as any); const sealed = readFileSync(e.encFilePath); unlinkSync(e.encFilePath);
     const directPath = `/v/t62.${this.files.size}/${randomBytes(6).toString("hex")}?ccb=11-4&oh=01_x&oe=66`;
     this.files.set(directPath, sealed);
