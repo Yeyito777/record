@@ -1,4 +1,4 @@
-// What can be opened in a message: links, files and pictures, and the message it answers.
+// What can be opened in a message: links, files, pictures and spoilers, and the message it answers.
 module ChatMarks {
     byte url[4096]; byte name[1024];
 
@@ -34,6 +34,7 @@ module ChatMarks {
     pub bool open(Place s, bool click) {
         int n = try at(s); Mark m;
         if (n > 0) { m = try of(s, n); }
+        if (n > 0 && m.cover) { try Lay::uncover(m.id, m.nth); try Lay::laids[try Chat::lay(try Chat::find(s.id))].version = 0; try Glide::jump(); try App::redraw(); return true; }
         if (n > 0 && m.kind == MARK_PICTURE) { if (m.plays) { try film(m.open, m); } else if (m.open != 0) { try link(m.open, click); } else if (m.gone) { try Pictures::retry(try ChatPaint::picture_of(m)); } else { try view(s, n); } return true; }
         if (n > 0 && m.kind == MARK_LINK && m.plays) { try film(m.open, m); return true; }
         if (n > 0 && m.kind == MARK_FILE && m.image) { try Lay::turn(m.id); try Glide::jump(); try App::redraw(); return true; }
@@ -43,6 +44,7 @@ module ChatMarks {
         }
         if (n > 0 && m.kind == MARK_FILE) { try file(m.url, m.name, m); return true; }
         if (n > 0 && m.kind == MARK_LINK) { try link(m.url, click); return true; }
+        if (n > 0 && m.kind == MARK_CHANNEL) { Channel@ c = try Model::channel(m.id); if (alive(c)) { try go(c); } return true; }
         return false;
     }
 
@@ -67,7 +69,7 @@ module ChatMarks {
         try Viewer::begin();
         for (int k = 0; k < l.nmarks; k++) {
             Mark m = try Lay::marks[l.mark + k];
-            if (m.kind != MARK_PICTURE || m.open != 0) { continue; }
+            if (m.kind != MARK_PICTURE || m.open != 0 || m.cover) { continue; }
             if (k + 1 == which) { shown = nth; }
             int n = try Store::get(m.url, url, 0, len(url)); int t = try Lay::file_name(name, 0, m);
             try Viewer::add(try Pictures::fitting(url, 0, n, m.wide, m.tall, m.box), url, 0, n, name, 0, t, m.wide, m.tall);

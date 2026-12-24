@@ -1,29 +1,24 @@
-// The text of messages made into rows of cells: markdown, code, tables, mentions, emoji and links.
+// The text of messages made into rows of cells: wrapped, with code, tables, lines and quotes.
 //
-//     try Rich::begin(guild);                 // whose names and roles are meant; null in a direct message
-//     try Rich::text(words, 0, n, pen);       // as Discord sends it; or Rich::raw, exactly as it is
+//     try Markup::begin(guild, id);           // see markup.cbang
+//     try Markup::text(words, 0, n, pen);     // as Discord sends it; or Rich::raw, exactly as it is
 //     try Rich::flow(60);                     // laid out in 60 columns, into Rich::rows and Rich::cells
 //
 // A cell's tag is that of the pen that wrote it, or for a link what Marks::link gave for its address.
 
 struct Strip { int at; int n; bool on; }        // a row: where its cells are, and whether it goes on from the one above
 
-struct Called { int at; int n; User@ user; }    // somebody a message mentions: what they are called, in Rich::names
-
 module Rich {
-    const int CODE = 0x162030; const int GUTTER = 0x374150; const int LABEL = 0x505a69;
+    const int GUTTER = 0x374150; const int LABEL = 0x505a69;
+    // More that a cell's attr says. AS_IS: it is no mark of a table or of code; COVERED: a spoiler nobody opened; QUOTED: in a quote; EDGE: the > before one, drawn as a bar.
+    pub const int AS_IS = 1 << 8; pub const int COVERED = 1 << 9; pub const int QUOTED = 1 << 10; pub const int EDGE = 1 << 11;
     Cell src[*];                                // what is to be laid out, as cells; '\n' ends a line
     pub Cell cells[*]; pub Strip rows[*];
     Cell line[*]; Strip pieces[*];              // the paragraph or table being wrapped, its blanks single, and the rows found in it
-    Guild@ guild;
-    pub byte names[4096]; pub Called called[64]; pub int ncalled;
-    bool literal;                               // * and ` are only themselves
-    pub bool quiet;                             // addresses are only text
-    pub bool masked;                            // [words](address) is a link, as it is in embeds
+    bool quoting;                               // each row begins with a >
 
-    pub void begin(Guild@ g) { guild = g; masked = false; literal = false; quiet = false; try resize(src, 0); try clear(); }
+    pub void begin() { try resize(src, 0); try clear(); }
     pub void clear() { try resize(cells, 0); try resize(rows, 0); }
-    pub int width() { return len(src); }
 
     // ---- writing ----
 
@@ -46,202 +41,11 @@ module Rich {
 
     pub void glyph(int ch, Pen p) { try push(src, try cell(ch, p)); try push(src, try cell(Screen::REST, p)); }
 
-    // The colour of somebody's name: in a server that of their role, or Screen::PLAIN.
-    pub int color(Guild@ g, User@ u) {
-        if (!alive(u)) { return Screen::PLAIN; }
-        if (!alive(g)) { return u == Model::me ? Theme::accent : try Theme::person(try u.id); }
-        Member@ m = try Model::member(g, u);
-        return m != null && alive(try m.paint) ? try m.paint.color : Screen::PLAIN;
-    }
-
-    void person(User@ u, Pen p) {
-        byte name[256];
-        int n = try Model::user_name(u, name, 0, len(name));
-        int c = try color(guild, u);
-        if (c != Screen::PLAIN) { p.fg = c; }
-        try say("@", p);
-        try raw(name, 0, n, p);
-    }
-
-    pub bool word(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
-    int look(const byte[] words, int at, int end) { return at < end ? (int)(try words[at]) : 0; }
-    int digits(const byte[] words, int at, int end) { while (at < end && try words[at] >= '0' && try words[at] <= '9') { at++; } return at; }
-    long number(const byte[] words, int at, int end) { long v = 0; while (at < end) { v = v * 10 + try words[at] - '0'; at++; } return v; }
-    bool starts(const byte[] words, int at, int end, const byte[] what) { return at + len(what) <= end && try Bytes::is(words, at, len(what), what); }
-
-    // Where the address that begins here ends, or `at` if none does.
-    pub int link_end(const byte[] words, int at, int end) {
-        if (!(try starts(words, at, end, "http://")) && !(try starts(words, at, end, "https://"))) { return at; }
-        int first = at + (try Bytes::lower(try words[at + 4]) == 's' ? 8 : 7);
-        int i = first;
-        while (i < end) {
-            int c = try words[i];
-            if (c <= ' ' || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`') { break; }
-            i++;
-        }
-        while (i > first) {
-            int c = try words[i - 1];
-            if (c != ')' && c != ',' && c != '.' && c != ';' && c != ':' && c != '!' && c != '?' && c != ']' && c != '}') { break; }
-            i--;
-        }
-        return i > first ? i : at;
-    }
-
-    // What stands between < and > at `at`, if it is one of Discord's: written, and where it ends; otherwise `at`.
-    int special(const byte[] words, int at, int end, Pen p) {
-        int c = try look(words, at + 1, end);
-        if (c == '@') {
-            bool role = try look(words, at + 2, end) == '&';
-            int from = at + (role || try look(words, at + 2, end) == '!' ? 3 : 2);
-            int to = try digits(words, from, end);
-            if (to == from || try look(words, to, end) != '>') { return at; }
-            long id = try number(words, from, to);
-            if (role) {
-                Named n = try Ids::get(id);
-                if (!alive(n.role)) { return at; }
-                byte name[256];
-                int k = try Store::get(try n.role.name, name, 0, len(name));
-                p.fg = try n.role.color != 0 ? try n.role.color : Theme::accent;
-                try say("@", p);
-                try raw(name, 0, k, p);
-            } else {
-                User@ u = try Model::person(id);
-                if (!alive(u) || try u.name == 0) { return at; }
-                try person(u, p);
-            }
-            return to + 1;
-        }
-        bool moves = c == 'a' && try look(words, at + 2, end) == ':';
-        if (c != ':' && !moves) { return at; }
-        int i = at + (moves ? 3 : 2); int from = i;
-        while (try word(try look(words, i, end)) || try look(words, i, end) == '~') { i++; }
-        if (i == from || try look(words, i, end) != ':') { return at; }
-        int to = try digits(words, i + 1, end);
-        if (to == i + 1 || try look(words, to, end) != '>') { return at; }
-        try glyph(try Pictures::emoji(try number(words, i + 1, to), moves), p);
-        return to + 1;
-    }
-
-    // @everyone, @here, or @ and what somebody mentioned is called.
-    int at_sign(const byte[] words, int from, int at, int end, Pen p) {
-        int before = at > from ? (int)(try words[at - 1]) : ' ';
-        if (!(try word(before)) && before != '@') {
-            int n = try starts(words, at, end, "@everyone") ? 9 : try starts(words, at, end, "@here") ? 5 : 0;
-            if (n > 0 && !(try word(try look(words, at + n, end)))) { p.fg = Theme::accent; try raw(words, at, at + n, p); return at + n; }
-        }
-        for (int i = 0; i < ncalled; i++) {
-            Called c = try called[i];
-            if (c.n > 0 && at + 1 + c.n <= end && try Bytes::same(words, at + 1, names, c.at, c.n)) { try person(c.user, p); return at + 1 + c.n; }
-        }
-        return at;
-    }
-
-    // [words](address)
-    int hidden_link(const byte[] words, int at, int end, Pen p) {
-        int close = at + 1;
-        while (close < end && try words[close] != ']' && try words[close] != '\n') { close++; }
-        if (close == at + 1 || try look(words, close, end) != ']' || try look(words, close + 1, end) != '(') { return at; }
-        int from = close + 2;
-        if (try look(words, from, end) == '<') { from++; }
-        if (!(try starts(words, from, end, "http"))) { return at; }
-        int to = from;
-        while (to < end && try words[to] > ' ' && try words[to] != ')' && try words[to] != '>') { to++; }
-        int i = to;
-        if (try look(words, i, end) == '>') { i++; }
-        while (i < end && try words[i] != ')' && try words[i] != '\n') { i++; }
-        if (try look(words, i, end) != ')') { return at; }
-        p.fg = Theme::accent; p.tag = try Marks::link(words, from, to - from, true);
-        try raw(words, at + 1, close, p);
-        return i + 1;
-    }
-
-    pub void text(const byte[] words, int from, int end, Pen p) {
-        int at = from; int plain = from;
-        while (at < end) {
-            int c = try words[at]; int to = at;
-            if (c != '<' && c != '@' && c != 'h' && c != 'H' && c != '[') { at++; continue; }
-            if (c == '@' || c == '<' || (c == '[' && masked)) {
-                try raw(words, plain, at, p); plain = at;
-                to = c == '<' ? try special(words, at, end, p) : c == '@' ? try at_sign(words, from, at, end, p) : try hidden_link(words, at, end, p);
-            } else if (c != '[' && !quiet && !(at > from && try word(try words[at - 1]))) {
-                to = try link_end(words, at, end);
-                if (to > at) {
-                    try raw(words, plain, at, p);
-                    Pen q = p; q.fg = Theme::accent; q.tag = try Marks::link(words, at, to - at, false);
-                    try raw(words, at, to, q);
-                }
-            }
-            if (to > at) { at = to; plain = to; } else { at++; }
-        }
-        try raw(words, plain, end, p);
-    }
-
-    // ---- *italic*, **bold** and `code` ----
-
-    int run(int at, int end, int ch) { int i = at; while (i < end && try line[i].ch == ch) { i++; } return i - at; }
-
-    int code_end(int from, int end, int ticks) {
-        int i = from;
-        while (i < end) {
-            if (try line[i].ch != '`') { i++; continue; }
-            int n = try run(i, end, '`');
-            if (n == ticks && i > from) { return i; }
-            i += n;
-        }
-        return -1;
-    }
-
-    int closing(int from, int end, int stars) {
-        int i = from;
-        while (i < end) {
-            if (try line[i].ch == '`') {
-                int ticks = try run(i, end, '`');
-                int close = try code_end(i + ticks, end, ticks);
-                if (close >= 0) { i = close + ticks; continue; }
-            }
-            if (i > from && try line[i].ch == '*' && try run(i, end, '*') >= stars) { return i; }
-            i++;
-        }
-        return -1;
-    }
-
-    // Writes line[at..end) without its marks, or only counts the columns that takes.
-    depth(40) int scan(int at, int end, int attr, int inside, bool only_count) {
-        int n = 0;
-        while (at < end) {
-            int ch = try line[at].ch;
-            if (literal) { }
-            else if (ch == '*' && inside < 30) {
-                int most = try run(at, end, '*'); bool done = false;
-                for (int k = most > 3 ? 3 : most; k > 0 && !done; k--) {
-                    int close = try closing(at + k, end, k);
-                    if (close < 0) { continue; }
-                    n += try scan(at + k, close, attr | (k == 1 ? Screen::ITALIC : k == 2 ? Screen::BOLD : Screen::BOLD | Screen::ITALIC), inside + 1, only_count);
-                    at = close + k; done = true;
-                }
-                if (done) { continue; }
-            } else if (ch == '`') {
-                int ticks = try run(at, end, '`');
-                int close = try code_end(at + ticks, end, ticks);
-                if (close >= 0) {
-                    n += close - at - ticks;
-                    for (int i = at + ticks; i < close && !only_count; i++) { Cell c = try line[i]; c.bg = CODE; c.attr |= attr; try push(cells, c); }
-                    at = close + ticks;
-                    continue;
-                }
-            }
-            if (!only_count) { Cell c = try line[at]; c.attr |= attr; try push(cells, c); }
-            n++; at++;
-        }
-        return n;
-    }
-
-    // The columns line[at..end) takes.
-    int columns(int at, int end) {
-        if (literal || end - at > 1000) { return end - at; }
-        for (int i = at; i < end; i++) { int ch = try line[i].ch; if (ch == '*' || ch == '`') { return try scan(at, end, 0, 0, true); } }
-        return end - at;
-    }
+    // So that what follows begins a line.
+    pub void new_line(Pen p) { int n = len(src); if (n > 0 && try src[n - 1].ch != '\n') { try push(src, try cell('\n', p)); } }
+    // So that a last line without anything is still one of a quote.
+    pub void blank_line(Pen p) { int n = len(src); if (n == 0 || try src[n - 1].ch == '\n') { try push(src, try cell(' ', p)); } }
+    bool mark(int i, int ch) { Cell c = try src[i]; return c.ch == ch && (c.attr & AS_IS) == 0; }
 
     // ---- wrapping ----
 
@@ -257,6 +61,7 @@ module Rich {
         if (blank && len(line) > 0 && end > at && try line[len(line) - 1].ch == ' ') { try resize(line, len(line) - 1); }
     }
 
+    void piece_out(Strip s) { for (int i = 0; i < s.n; i++) { try push(cells, try line[s.at + i]); } }
     void piece(int at, int end) { Strip s; s.at = at; s.n = end - at; try push(pieces, s); }
 
     // Finds the rows line[at..end) goes into: as many words in each as fit, and a word longer than a row cut.
@@ -267,10 +72,10 @@ module Rich {
             if (i >= end) { break; }
             int stop = i;
             while (stop < end && try line[stop].ch != ' ') { stop++; }
-            if (from < 0 || try columns(from, stop) > most) {
+            if (from < 0 || stop - from > most) {
                 if (from >= 0) { try piece(from, to); }
                 from = i;
-                if (try columns(i, stop) > most) {
+                if (stop - i > most) {
                     while (stop - from > most) {
                         int cut = from + most;
                         if (try line[cut].ch == Screen::REST) { cut += most > 1 ? -1 : 1; }
@@ -284,7 +89,10 @@ module Rich {
         if (from >= 0 && to > from) { try piece(from, to); }
     }
 
-    void open_row(bool on) { Strip s; s.at = len(cells); s.on = on; try push(rows, s); }
+    void open_row(bool on) {
+        Strip s; s.at = len(cells); s.on = on; try push(rows, s);
+        if (quoting) { Pen p = try Theme::ink(GUTTER); p.attr = EDGE; try push(cells, try cell('>', p)); try push(cells, try cell(' ', p)); }
+    }
     void close_row() { int r = len(rows) - 1; try rows[r].n = len(cells) - try rows[r].at; }
 
     // ---- lines that are more than text ----
@@ -292,17 +100,19 @@ module Rich {
     int line_end(int at) { int n = len(src); while (at < n && try src[at].ch != '\n') { at++; } return at; }
     int blanks(int at, int end) { while (at < end && try src[at].ch == ' ') { at++; } return at; }
 
+    bool named(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '+' || c == '-' || c == '#' || c == '.'; }
+
     // How many ` open a code block here, or close one; 0 if it is no such line. The language is then at `language`, of nlanguage cells.
     int language; int nlanguage;
     int fence(int at, int end, bool opens) {
         int i = try blanks(at, end);
         if (i - at > 3) { return 0; }
         int from = i;
-        while (i < end && try src[i].ch == '`') { i++; }
+        while (i < end && try mark(i, '`')) { i++; }
         int ticks = i - from;
         if (ticks < 3) { return 0; }
         language = i;
-        while (opens && i < end && try word(try src[i].ch)) { i++; }
+        while (opens && i < end && try named(try src[i].ch)) { i++; }
         nlanguage = i - language;
         return try blanks(i, end) == end ? ticks : 0;
     }
@@ -312,7 +122,7 @@ module Rich {
         int i = try blanks(at, end); int ch = 0; int n = 0;
         while (i < end) {
             int c = try src[i].ch;
-            if (c != ' ') { if ((c != '-' && c != '*' && c != '_') || (ch != 0 && c != ch)) { return false; } ch = c; n++; }
+            if (c != ' ') { if ((c != '-' && c != '*' && c != '_') || (try src[i].attr & AS_IS) != 0 || (ch != 0 && c != ch)) { return false; } ch = c; n++; }
             i++;
         }
         return n >= 3;
@@ -322,7 +132,7 @@ module Rich {
 
     bool table_line(int at, int end) {
         at = try blanks(at, end); end = try last_solid(at, end);
-        return end - at >= 3 && try src[at].ch == '|' && try src[end - 1].ch == '|';
+        return end - at >= 3 && try mark(at, '|') && try mark(end - 1, '|');
     }
     // |---|:---:|
     bool table_rule(int at, int end) {
@@ -392,7 +202,7 @@ module Rich {
             int b = try line_end(a); height++;
             if (try table_rule(a, b)) { ruled = true; continue; }
             int n = 0;
-            for (int i = a; i < b; i++) { if (try src[i].ch == '|') { n++; } }
+            for (int i = a; i < b; i++) { if (try mark(i, '|')) { n++; } }
             if (n - 1 > widest) { widest = n - 1; }
         }
         if (!ruled || height < 2 || widest < 1 || widest > 32) { return false; }
@@ -405,11 +215,11 @@ module Rich {
             int i = try blanks(a, b) + 1; b = try last_solid(a, b) - 1;
             for (int c = 0; c < widest; c++) {
                 int stop = i;
-                while (stop < b && try src[stop].ch != '|') { stop++; }
+                while (stop < b && !(try mark(stop, '|'))) { stop++; }
                 int from = len(line);
                 if (i < b) { try take(i, stop); }
                 try push(cell_from, from); try push(cell_to, len(line));
-                int w = try columns(from, len(line));
+                int w = len(line) - from;
                 if (w > try natural[c]) { try natural[c] = w; }
                 i = stop + 1;
             }
@@ -444,7 +254,7 @@ module Rich {
                 for (int c = 0; c < widest; c++) {
                     try push(cells, try cell(0x2502, p)); try push(cells, try cell(' ', p));
                     int k = try first[c] + y; int n = 0;
-                    if (k < try first[c + 1]) { Strip s = try pieces[k]; n = try scan(s.at, s.at + s.n, 0, 0, false); }
+                    if (k < try first[c + 1]) { Strip s = try pieces[k]; n = s.n; try piece_out(s); }
                     while (n <= try wide[c]) { try push(cells, try cell(' ', p)); n++; }
                 }
                 try push(cells, try cell(0x2502, p));
@@ -465,50 +275,52 @@ module Rich {
         for (int i = 0; i < len(pieces); i++) {
             Strip s = try pieces[i];
             try open_row(i > 0);
-            try scan(s.at, s.at + s.n, 0, 0, false);
+            try piece_out(s);
             try close_row();
         }
     }
 
+    bool quoted(int i) { return (try src[i].attr & QUOTED) != 0; }
     // Lays out what was written, after the rows that are there already.
     pub void flow(int most) {
         if (most < 1) { most = 1; }
         int at = 0; int n = len(src);
         while (at <= n) {
             int end = try line_end(at);
+            quoting = at < n && try quoted(at);
+            int wide = quoting ? (most > 3 ? most - 2 : 1) : most;
             int ticks = try fence(at, end, true);
             if (ticks > 0) {
                 int name = language; int nname = nlanguage;
                 int first = end + 1; int a = first; int b = end;            // up to the line that closes it, or the end
                 while (a <= n) { b = try line_end(a); if (try fence(a, b, false) >= ticks) { break; } a = b + 1; }
                 language = name; nlanguage = nname;
-                if (a > first) { try code(first, a - 1 > n ? n : a - 1, most); } else if (nlanguage > 0) { try code(1, 0, most); }
+                if (a > first) { try code(first, a - 1 > n ? n : a - 1, wide); } else if (nlanguage > 0) { try code(1, 0, wide); }
                 at = a <= n ? b + 1 : n + 1;
                 continue;
             }
             if (try table_line(at, end)) {
                 int stop = end;
-                while (stop < n && try table_line(stop + 1, try line_end(stop + 1))) { stop = try line_end(stop + 1); }
-                if (try table(at, stop, most)) { at = stop + 1; continue; }
+                while (stop + 1 < n && try quoted(stop + 1) == quoting && try table_line(stop + 1, try line_end(stop + 1))) { stop = try line_end(stop + 1); }
+                if (try table(at, stop, wide)) { at = stop + 1; continue; }
             }
             if (try rule(at, end)) {
                 try open_row(false);
                 Pen p = try Theme::ink(Theme::muted);
-                for (int i = 0; i < most && i < 40; i++) { try push(cells, try cell(0x2500, p)); }
+                for (int i = 0; i < wide && i < 40; i++) { try push(cells, try cell(0x2500, p)); }
                 try close_row();
-            } else { try paragraph(at, end, most); }
+            } else { try paragraph(at, end, wide); }
             at = end + 1;
         }
+        quoting = false;
         try resize(src, 0);
     }
 
     // The same with no meaning in any of its characters: only wrapped.
     pub void wrapped(int most) {
-        literal = true;
         int at = 0; int n = len(src);
         while (at <= n) { int end = try line_end(at); try paragraph(at, end, most < 1 ? 1 : most); at = end + 1; }
         try resize(src, 0);
-        literal = false;
     }
 
     // Leaves only so many of the rows from `first` on; the last then ends in …

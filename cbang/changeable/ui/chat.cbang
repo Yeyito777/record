@@ -416,8 +416,6 @@ module Chat {
         if (!(try Lay::parse(m))) { return 0; }
         return try Json::text(Lay::parts, Lay::raw, try Lay::get(1, "content"), dst, 0, len(dst));
     }
-    // The same in a line, with what is attached.
-    pub int brief(Message@ m, byte[] dst) { return try Lay::brief(m, dst); }
 
     pub void key(Input e) { if (e.kind == IN_KEY && e.phase != KEY_UP) { try settle(); try ChatKeys::key(e); } }
     pub void mouse(Input e, Hit hit) { try ChatMouse::event(e, hit); }

@@ -134,6 +134,7 @@ module ChatKeys {
     // The cells from..to of a row, both included, added to what is taken.
     void cells(Sight g, int from, int to) { for (int x = from; x <= to && x < g.n && nout < len(out) - 64; x++) {
             int ch = try Lay::cells[g.at + x].ch;
+            if (g.on && (try Lay::cells[g.at + x].attr & Rich::EDGE) != 0) { x++; continue; }          // the bar of a quote, and the blank after it
             if (ch >= Width::PICTURES && ch < Width::PICTURES_END) { pictures++; one = try Emojis::picture(ch - Width::PICTURES); }
             nout = try Screen::spell(ch, out, nout);
         }
@@ -164,7 +165,7 @@ module ChatKeys {
     int picture_name(Place s, int which, bool more) {
         Mark m = try ChatMarks::of(s, which);
         if (m.kind != MARK_PICTURE || m.gone) { return 0; }
-        if (m.id != 0 && m.h > 0) { try picture_in(try ChatPaint::wanted(m)); }
+        if (m.id != 0 && m.h > 0 && !m.cover) { try picture_in(try ChatPaint::wanted(m)); }
         if (Lay::details || m.id == 0 || s.line != m.line) { return -1; }
         if (more) { try out[nout] = '\n'; nout++; }
         nout = try Bytes::put(out, nout, m.image ? "📎 " : "[sticker] ");
@@ -192,7 +193,7 @@ module ChatObjects {
             ChatRow r = try Lay::lines[l.line + y]; FlatCell f; f.line = y;
             for (int x = 0; x < r.n; x++) {
                 f.ch = try Lay::cells[r.at + x].ch; f.col = x;
-                if (f.ch == Screen::REST) { continue; }
+                if (f.ch == Screen::REST || (try Lay::cells[r.at + x].attr & Rich::EDGE) != 0) { continue; }
                 if (y == s.line && x <= s.col) { p = len(flat); }
                 try push(flat, f);
             }

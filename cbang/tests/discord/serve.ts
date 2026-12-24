@@ -129,6 +129,18 @@ const tricks: Record<string, () => Response | Promise<Response> | void> = {
     const attachments = [{ id: "78", filename: "lost.png", size: 2048, url: "https://cdn.discordapp.com/gone/lost.png", content_type: "image/png", width: 640, height: 480 }];
     server.dispatch("MESSAGE_CREATE", { ...message(dm, "nothing to see"), attachments, embeds: [{ type: "rich", image: { url: "https://example.com/late.png", proxy_url: `https://images-ext-1.discordapp.net${late}`, width: 640, height: 480 } }] });
   },
+  markup: () => {                              // what Discord's markup can do, as people and bots write it
+    const now = Math.floor(Date.now() / 1000);
+    const room = world.guilds[0].channels.find((channel: any) => channel.type === 0);
+    const say = (content: string, more: any = {}) => { const m = { ...message(dm, content), ...more }; server.dispatch("MESSAGE_CREATE", m); return m; };
+    say("https://x.com/amara/status/1", { embeds: [{ type: "rich", url: "https://x.com/amara/status/1", author: { name: "Amara \\(@amara\\_s\\)" }, color: 0x1da0f2,
+      description: "big trouble for posting this\\. had GPT 6\\.3 write \\*all\\* of it \\- see [\\#terminal](https://x.com/hashtag/terminal), **twice**", footer: { text: "X" } }] });
+    say(`# Release day\n## What changed\n~~struck~~, __underlined__, _slanted_ and **bold ~~both~~**, but not snake_case_name or 2 * 3 * 4\n-# small print, <t:${now - 7200}:R>, <t:1618953630:D>\nsee <#${room.id}>, ask <@&1>, try </play now:900000000000000011> or [the guide](https://example.com/guide)`);
+    say("> the first line of what somebody said, which is long enough that it has to be wrapped at least once here, and that is all of it\n> and a second\nno, really");
+    say("the killer is ||the butler, says https://example.com/who||, and ||Zelda|| helped", { embeds: [{ type: "link", url: "https://example.com/who", title: "The butler did it" }] });
+    const picture = say("look away", { attachments: [{ id: "79", filename: "SPOILER_end.png", size: 2048, url: "https://images-ext-1.discordapp.net/external/demo-3/end", content_type: "image/png", width: 640, height: 160 }] });
+    say("did you see?", { type: 19, message_reference: { type: 0, message_id: picture.id, channel_id: dm.id }, referenced_message: { ...picture, content: "**who** did it: ||the butler|| \\*gasp\\*", attachments: [] } });
+  },
   leave: () => { server.dispatch("GUILD_DELETE", { id: world.guilds[1].id }); },
 };
 

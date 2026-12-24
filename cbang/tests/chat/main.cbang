@@ -32,7 +32,8 @@ module Test {
         else if (s < 24) { try clicks(s); }
         else if (s < 27) { try album(s); }
         else if (s < 29) { try lost(s); }
-        else if (s == 29) { try sends(); }
+        else if (s < 35) { try markup(s); }
+        else if (s == 35) { try sends(); }
         else { try many(s); }
     }
 
@@ -230,6 +231,93 @@ module Test {
         }
     }
 
+    // ---- Discord's markup ----
+
+    // Whether words look like this: the rows, and for each column of them a letter: b i u s, C covered, or . for none.
+    void looks(const byte[] words, const byte[] rows, const byte[] letters) {
+        byte text[2000]; byte looks_like[2000]; int n = 0; int m = 0;
+        try Markup::begin(null, 0); Lay::mark_first = len(Lay::marks);
+        try Markup::text(words, 0, try Bytes::length(words), try Theme::ink(Theme::text));
+        try Rich::flow(60);
+        for (int y = 0; y < len(Rich::rows); y++) {
+            if (y > 0) { try text[n] = '\n'; n++; try looks_like[m] = ' '; m++; }
+            Strip r = try Rich::rows[y];
+            for (int i = 0; i < r.n; i++) {
+                Cell c = try Rich::cells[r.at + i]; int a = c.attr;
+                n = try Screen::spell(c.ch, text, n);
+                if (c.ch == Screen::REST) { continue; }
+                try looks_like[m] = (byte)((a & Rich::COVERED) != 0 ? 'C' : (a & Screen::BOLD) != 0 ? 'b' : (a & Screen::ITALIC) != 0 ? 'i' : (a & Screen::UNDER) != 0 ? 'u' : (a & Screen::STRIKE) != 0 ? 's' : '.'); m++;
+            }
+        }
+        try Rich::clear();
+        bool right = try Bytes::is(text, 0, n, rows) && (try Bytes::length(letters) == 0 || try Bytes::is(looks_like, 0, m, letters));
+        if (!right) { print("  got", text, looks_like, "for", words); }
+        try Look::check(right, "what markup means");
+    }
+
+    void meanings() {
+        try looks("posting this\\. had GPT 6\\.3", "posting this. had GPT 6.3", "");
+        try looks("a ~~b~~ __c__ _d_ *e* **f** end", "a b c d e f end", "..s.u.i.i.b....");
+        try looks("***a*** **b *c* d** *e **f** g*", "a b c d e f g", "b.bbbbb.iibii");
+        try looks("snake_case_name 2 * 3 * 4 **open ~~too", "snake_case_name 2 * 3 * 4 **open ~~too", "......................................");
+        try looks("\\*a\\* \\_b\\_ \\~~c~~ \\||d|| \\`e` \\\\ \\x", "*a* _b_ ~~c~~ ||d|| `e` \\ \\x", "............................");
+        try looks("`a\\_b **c** ||d|| <#1>` _e_", "a\\_b **c** ||d|| <#1> e", "......................i");
+        try looks("a ||b **c**|| d", "a b c d", "..CCC..");
+        try looks("||two\nrows||", "two\nrows", "CCC CCCC");
+        try looks("¯\\_(ツ)_/¯", "¯\\_(ツ)_/¯", "");
+        try looks("**[a *b*](https://a.example/x_y_(z))** <https://a.example/b>", "a b https://a.example/b", "bbb....................");
+        try looks("[https://good.example](https://bad.example)", "[https://good.example](https://bad.example)", "");
+        try looks("# Big *one*\n### Less\n-# small\n#tag\n#### no", "Big one\nLess\nsmall\n#tag\n#### no", "bbbbbbb bbbb ..... .... .......");
+        try looks("> a\n> \n> **b**\nc\n>d\n>>> e\n> f", "> a\n> \n> b\nc\n>d\n> e\n> > f", "");
+        try looks("**bold words that go on for longer than a row is wide, so that they are wrapped**", "bold words that go on for longer than a row is wide, so that\nthey are wrapped", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb bbbbbbbbbbbbbbbb");
+        try looks("so: ```c++\nint a_b_ = 1 * 2 * 3;\n# x``` and", "so:\n▎ c++\n▎ int a_b_ = 1 * 2 * 3;\n▎ # x\nand", "");
+        try looks("> ```\n> a\\_b\n> ```\nc", "> ▎ a\\_b\nc", "");
+        try looks("***\n__", "────────────────────────────────────────\n__", "");
+        try looks("<t:1618953630:D> <t:1618953630:x> </play:1>", "April 20, 2021 <t:1618953630:x> /play", "");
+        try looks("| a || b |\n|--|--|--|\n| c | \\| | `|` |", "┌───┬───┬───┐\n│ a │   │ b │\n├───┼───┼───┤\n│ c │ | │ | │\n└───┴───┴───┘", "");
+    }
+
+    void markup(int s) {
+        if (s == 29) {
+            if (try Look::first()) { try meanings(); try Look::trick("markup"); return; }
+            if (!(try Look::shows("did you see?"))) { return; }
+            try Look::check(try Look::shows("▎ big trouble for posting this. had GPT 6.3 write *all* of it - see #terminal,") && try Look::shows("▎ twice") && try Look::shows("Amara (@amara_s)"), "an embed without its backslashes");
+            try Look::check(try Look::shows("small print, 2 hours ago, April 20, 2021"), "times");
+            try Look::check(try Look::shows("ask @unknown-role, try /play now or the guide"), "a role, a command and a link");
+            try Look::check(try Look::shows("the killer is ") && !(try Look::shows("butler")) && !(try Look::shows("Zelda")), "spoilers and what they link to are covered");
+            try Look::check(try Look::shows("SPOILER") && !(try Look::shows("Loading")), "a picture too, and it is not loaded");
+            try Look::check(try Look::shows("who did it:") && try Look::shows("*gasp*") && !(try Look::shows("**who")), "the row about an answered message has no marks");
+            int at = try Look::find("the killer is"); k = 0;
+            try Look::click(at / 1000, at % 1000 + 16); try Look::next();
+        } else if (s == 30) {
+            if (!(try Look::shows("the butler, says https://example.com/who, and "))) { return; }
+            try Look::check(try Look::shows("The butler did it") && !(try Look::shows("Zelda")), "a click opens one of them, and what it links to");
+            try Look::next();
+        } else if (s == 31) {
+            if (try Look::first()) { try Look::press("0fZ", 0); try Look::tap(Keys::ENTER, 0); return; }
+            if (!(try Look::shows("and Zelda helped"))) { return; }
+            try Look::check(true, "Enter opens the other");
+            int at = try Look::find("SPOILER");
+            try Look::click(at / 1000, at % 1000); try Look::next();
+        } else if (s == 32) {
+            if (try Look::shows("SPOILER") || try Look::shows("Loading")) { return; }
+            try Look::check(!(try Viewer::open()), "a click on the picture only uncovers it");
+            int at = try Look::find("▎ and a second"); try Look::click(at / 1000, at % 1000 + 5); k = 0; try Look::next();
+        } else if (s == 33) {
+            if (k == 0) { if (Prompt::mode != MODE_NORMAL || ChatMouse::held) { return; } try Look::press("yim", 0); k = 1; return; }
+            if (k == 1) { try Look::press("i", 0); try Look::tap(Keys::ESCAPE, 0); try Look::press("p", 0); k = 2; return; }
+            if (!(try prompt_has("no, really"))) { return; }
+            try Look::check(try prompt_has("> the first line") && try prompt_has("all of it\n> and a second\nno, really") && !(try prompt_has(" > ")), "a quote is copied as one, its rows put together");
+            try Editor::clear();
+            int at = try Look::find(", ask @unknown-role");
+            try Look::click(at / 1000, at % 1000 - 2); try Look::next();
+        } else {
+            if (App::chat == try Model::channel(try Look::known("direct"))) { return; }
+            try Look::check(try App::chat.id == try Look::known("text"), "a click on a channel's name goes there");
+            try open("direct"); try Look::next();
+        }
+    }
+
     // The cursor stays on the row of a message while it goes from being sent to sent.
     void sends() {
         if (try Look::first()) { try Look::press("iours", 0); try Look::tap(Keys::ENTER, 0); try Look::press("n", Keys::CTRL); try Look::press("G", 0); k = 0; return; }
@@ -243,7 +331,7 @@ module Test {
     // Two thousand messages, and what a frame costs then.
     void many(int s) {
         Channel@ c = App::chat;
-        if (s == 30) {
+        if (s == 36) {
             byte text[400];
             for (int i = 0; i < 2000; i++) {
                 int at = try Bytes::put(text, 0, "{\"id\":\""); at = try Bytes::put_number(text, at, try c.newest.id + 1000000L);

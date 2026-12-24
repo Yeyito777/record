@@ -125,12 +125,15 @@ module Embed {
     // Text laid out in at most so many rows of w columns.
     void most_rows(int n, Pen p, int w, int most) {
         int first = len(Rich::rows);
-        Rich::masked = true;
-        try Rich::text(text, 0, n, p);
-        Rich::masked = false;
+        Markup::embed = true; Markup::quoted = false;
+        if (most == TITLE) { try Markup::inline(text, 0, n, p); } else { try Markup::text(text, 0, n, p); }
+        Markup::embed = false; Markup::quoted = false;
         try Rich::flow(w);
         if (!Lay::details || most == TITLE) { try Rich::cap(first, most, w); }
     }
+
+    // A name, in one row.
+    void name_row(int n, Pen p, int w) { Markup::bare = true; try Markup::inline(text, 0, n, p); Markup::bare = false; try Rich::one_row(w); }
 
     // The fields: up to three beside each other, as many as have room to be read.
     int fields(int w) {
@@ -145,7 +148,7 @@ module Embed {
             for (int i = 0; i < n; i++) {
                 try first[i] = len(Rich::rows);
                 int k = try words(try group[i], "name", true);
-                if (k > 0) { try Rich::text(text, 0, k, try of(0, Screen::BOLD)); try Rich::one_row(wide); }
+                if (k > 0) { try name_row(k, try of(0, Screen::BOLD), wide); }
                 k = try words(try group[i], "value", false);
                 if (k > 0) { try most_rows(k, base, wide, VALUE); }
                 if (len(Rich::rows) - try first[i] > tall) { tall = len(Rich::rows) - try first[i]; }
@@ -324,7 +327,7 @@ module Embed {
         n = try words(author, "name", true);
         if (n > 0) {
             Pen p = try of(0, Screen::BOLD); p.tag = try link(author, "url");
-            try Rich::text(text, 0, n, p); try Rich::one_row(w); rows += try put(0);
+            try name_row(n, p, w); rows += try put(0);
         }
         n = try words(v, "title", true);
         if (n > 0) {

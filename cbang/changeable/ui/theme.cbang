@@ -9,7 +9,7 @@ module Theme {
     pub int focused; pub int unfocused;                     // lines around the pane with the keyboard, and others
     pub int found_text; pub int badge_text;
     // to write on
-    pub int page; pub int top; pub int side; pub int side_selected; pub int line; pub int ping; pub int selected; pub int cursor; pub int found; pub int badge;
+    pub int page; pub int top; pub int side; pub int side_selected; pub int line; pub int ping; pub int selected; pub int cursor; pub int found; pub int badge; pub int cover; pub int chip;       // cover: over a spoiler; chip: under one that was opened, and times
 
     pub void use(const byte[] which) {
         bool red = try Bytes::is(which, 0, try Bytes::length(which), "cerberus");
@@ -27,6 +27,7 @@ module Theme {
         selected = red ? 0x4a4a4a : 0x4f5258; cursor = red ? 0xd32f2f : 0x48cae4;
         found = 0xfce094; found_text = red ? 0x141414 : 0x00050f;
         badge = red ? 0xb71c1c : RED; badge_text = 0xffffff;
+        cover = red ? 0x484848 : 0x3c414e; chip = red ? 0x2c2c2c : 0x1c2230;
     }
 
     pub Pen ink(int fg) { Pen p; p.fg = fg; return p; }

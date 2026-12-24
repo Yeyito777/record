@@ -47,6 +47,11 @@ module ChatPaint {
                 if (c.ch == Screen::REST && x > 0 && try Lay::cells[r.at + x - 1].ch >= Screen::STAND_IN) { continue; }
                 if (c.bg == Screen::SEE) { c.bg = ground; }
                 c.tag = c.tag > 0 ? tags + c.tag : shown ? tags + r.mark : back;
+                if (c.attr > 63) {
+                    if ((c.attr & Rich::COVERED) != 0) { Cell none; none.ch = ' '; none.fg = Screen::PLAIN; none.bg = c.bg; none.tag = c.tag; try Screen::set(row, pane.col + 1 + x, none); continue; }
+                    if ((c.attr & Rich::EDGE) != 0 && c.ch == '>') { c.ch = 0x258e; }
+                    c.attr &= 63;
+                }
                 if (doomed && !gap) { c.fg = Theme::wrong; c.attr = 0; }
                 if (c.ch < Screen::STAND_IN) { try Screen::set(row, pane.col + 1 + x, c); continue; }
                 Pen p; p.fg = c.fg; p.bg = c.bg; p.attr = c.attr; p.tag = c.tag;
@@ -75,6 +80,7 @@ module ChatPaint {
         int tall = m.h > 0 ? m.h : 1;
         if (row >= pane.row + h || row + tall <= pane.row) { return; }
         if (m.h == 0 && Lay::hidden) { return; }
+        if (m.cover) { try covered(m, row, pane, h, tag, selected); return; }
         Picture@ p = try wanted(m);
         if (!alive(p)) { return; }
         if (try Pictures::lost(p) != m.gone || (m.h == 0 && try p.state == PICTURE_READY)) { try Lay::laids[try Chat::lay(i)].version = 0; try App::redraw(); return; }      // it could not be had, or its size is now known
@@ -88,6 +94,15 @@ module ChatPaint {
         try Pictures::place(p, row, left, m.h, m.w, selected);
     }
 
+    // A spoiler, which is not loaded either.
+    void covered(Mark m, int row, Rect pane, int h, int tag, bool selected) {
+        int left = pane.col + 1 + m.col;
+        Pen p = try Theme::on(Theme::text, selected ? Theme::selected : Theme::cover); p.tag = tag; p.attr = Screen::BOLD;
+        for (int y = 0; y < m.h; y++) { if (row + y >= pane.row && row + y < pane.row + h) { try Screen::repeat(row + y, left, ' ', m.w, p); } }
+        row += m.h / 2;
+        if (m.w >= 7 && row >= pane.row && row < pane.row + h) { try Screen::say(row, left + (m.w - 7) / 2, "SPOILER", p); }
+    }
+
     pub Picture@ wanted(Mark m) {
         int n = try Store::get(m.url, url, 0, len(url));
         return try Pictures::fitting(url, 0, n, m.wide, m.tall, m.box);
@@ -98,7 +113,7 @@ module ChatPaint {
     // The pictures of a message that is so many rows out of view.
     pub void far(int i, int rows) {
         Laid l = try Lay::laids[try Chat::lay(i)];
-        for (int k = 0; k < l.nmarks; k++) { Mark m = try Lay::marks[l.mark + k]; if (m.kind == MARK_PICTURE && (m.h > 0 || !Lay::hidden)) { try Pictures::far(try wanted(m), rows); } }
+        for (int k = 0; k < l.nmarks; k++) { Mark m = try Lay::marks[l.mark + k]; if (m.kind == MARK_PICTURE && !m.cover && (m.h > 0 || !Lay::hidden)) { try Pictures::far(try wanted(m), rows); } }
     }
 
     // What stands there until it can be seen.

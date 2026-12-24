@@ -1,0 +1,528 @@
+// What Discord's markup means: goes through the words of a message once and writes them to
+// Rich, without the marks and as they are to look.
+//
+//     try Markup::begin(guild, id);           // whose names and roles are meant, null in a direct message; the message, for its spoilers
+//     try Markup::text(words, 0, n, pen);     // as Discord sends it: lines with > # and -# too
+//     try Markup::inline(words, 0, n, pen);   // only what may stand within a line, as in a title
+//
+// Every character may lead somewhere only once: what is found not to be closed is remembered.
+
+struct Called { int at; int n; User@ user; }    // somebody a message mentions: what they are called, in Markup::names
+
+enum LineKind { LINE_PLAIN, LINE_QUOTE, LINE_REST, LINE_HEAD, LINE_SMALL, LINE_RULE }     // LINE_REST: >>>, all that follows is quoted
+
+module Markup {
+    const int CODE = 0x162030;
+    Guild@ guild; long message; int nspoilers;
+    pub byte names[4096]; pub Called called[64]; pub int ncalled;
+    pub bool quiet;                             // for a row about a message: nothing can be opened, spoilers stay covered
+    pub bool bare;                              // [words](address) is no link, as in the name of a field
+    pub bool embed;                             // in an embed such a link may look like another address
+    pub int unpainted = -1;                     // the colour of names no role gives one, or Screen::PLAIN: as the words around them
+    pub bool quoted;                            // since a >>>
+    pub int until;                              // time_ms() from which a time says something else, or 0
+    pub byte hidden[4096]; pub int nhidden;     // the addresses under a covered spoiler, a blank after each
+    byte meant[256];                            // the characters that may be more than themselves
+    int none[5];                                // where a search ended that found no end for * _ ~ | `, or -1
+    byte url[4096]; byte inner[16384];          // an address; the lines of a quote
+
+    pub void begin(Guild@ g, long id) {
+        guild = g; message = id; nspoilers = 0; quoted = false; nhidden = 0; quiet = false; bare = false;
+        if (try meant['*'] == 0) { byte all[] = { '\\', '`', '*', '_', '~', '|', '<', '@', '[', 'h', 'H', 0xc2 }; for (int i = 0; i < len(all); i++) { try meant[try all[i]] = 1; } }
+        try Rich::begin();
+    }
+
+    // ---- small things ----
+
+    pub bool word(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+    bool sign(int c) { return c > ' ' && c < 127 && (c == '_' || !(try word(c))); }
+    int look(const byte[] words, int at, int end) { return at < end ? (int)(try words[at]) : 0; }
+    int run(const byte[] words, int at, int end) { int i = at + 1; while (i < end && try words[i] == try words[at]) { i++; } return i - at; }
+    int blanks(const byte[] words, int at, int end) { while (at < end && try words[at] == ' ') { at++; } return at; }
+    int line_end(const byte[] words, int at, int end) { while (at < end && try words[at] != '\n') { at++; } return at; }
+    int digits(const byte[] words, int at, int end) { while (at < end && try words[at] >= '0' && try words[at] <= '9') { at++; } return at; }
+    long number(const byte[] words, int at, int end) { long v = 0; while (at < end) { v = v * 10 + try words[at] - '0'; at++; } return v; }
+    bool starts(const byte[] words, int at, int end, const byte[] what) { return at + len(what) <= end && try Bytes::is(words, at, len(what), what); }
+
+    // ---- people, roles, channels, emoji, times ----
+
+    // The colour of somebody's name: in a server that of their role, or Screen::PLAIN.
+    pub int color(Guild@ g, User@ u) {
+        if (!alive(u)) { return Screen::PLAIN; }
+        if (!alive(g)) { return u == Model::me ? Theme::accent : try Theme::person(try u.id); }
+        Member@ m = try Model::member(g, u);
+        return m != null && alive(try m.paint) ? try m.paint.color : Screen::PLAIN;
+    }
+
+    void person(User@ u, Pen p) {
+        byte name[256];
+        int n = try Model::user_name(u, name, 0, len(name));
+        int c = try color(guild, u);
+        if (c == Screen::PLAIN) { c = unpainted; }
+        if (c != Screen::PLAIN) { p.fg = c; }
+        try Rich::say("@", p);
+        try Rich::raw(name, 0, n, p);
+    }
+
+    // What stands between < and > at `at`, if it is one of Discord's: written, and where it ends; otherwise `at`.
+    int special(const byte[] words, int at, int end, Pen p) {
+        int c = try look(words, at + 1, end); byte name[256];
+        if (c == '@' || c == '#') {
+            int kind = try look(words, at + 2, end);
+            bool role = c == '@' && kind == '&';
+            int from = at + (role || (c == '@' && kind == '!') ? 3 : 2);
+            int to = try digits(words, from, end);
+            if (to == from || try look(words, to, end) != '>') { return at; }
+            long id = try number(words, from, to);
+            if (c == '#') { try channel(id, p); return to + 1; }
+            if (!role) {
+                User@ u = try Model::person(id);
+                if (alive(u) && try u.name != 0) { try person(u, p); } else { p.fg = Theme::accent; try Rich::say("@unknown-user", p); }
+                return to + 1;
+            }
+            Named n = try Ids::get(id);
+            p.fg = Theme::accent;
+            if (!alive(n.role)) { try Rich::say("@unknown-role", p); return to + 1; }
+            if (try n.role.color != 0) { p.fg = try n.role.color; }
+            try Rich::say("@", p);
+            try Rich::raw(name, 0, try Store::get(try n.role.name, name, 0, len(name)), p);
+            return to + 1;
+        }
+        if (c == 't' && try look(words, at + 2, end) == ':') { return try time(words, at, end, p); }
+        if (c == 'h') {                                     // <https://...>: an address without an embed
+            int to = at + 1;
+            while (to < end && try words[to] > ' ' && try words[to] != '>' && try words[to] != '<') { to++; }
+            if (try look(words, to, end) != '>' || try link_end(words, at + 1, to) == at + 1) { return at; }
+            try link(words, at + 1, to, p);
+            return to + 1;
+        }
+        bool command = c == '/';
+        bool moves = c == 'a' && try look(words, at + 2, end) == ':';
+        if (c != ':' && !moves && !command) { return at; }
+        int i = at + (moves ? 3 : 2); int from = i;
+        while (try word(try look(words, i, end)) || try look(words, i, end) == '~' || (command && i < end && (try words[i] == ' ' || try words[i] == '-' || try words[i] > 127))) { i++; }
+        if (i == from || try look(words, i, end) != ':') { return at; }
+        int to = try digits(words, i + 1, end);
+        if (to == i + 1 || try look(words, to, end) != '>') { return at; }
+        if (command) { p.fg = Theme::accent; try Rich::raw(words, at + 1, i, p); }
+        else { try Rich::glyph(try Pictures::emoji(try number(words, i + 1, to), moves), p); }
+        return to + 1;
+    }
+
+    void channel(long id, Pen p) {
+        Channel@ c = try Model::channel(id); byte name[256];
+        p.fg = Theme::accent;
+        if (!alive(c)) { try Rich::say("#unknown", p); return; }
+        if (!quiet && (p.attr & Rich::COVERED) == 0) { Mark m; m.kind = MARK_CHANNEL; m.id = id; p.tag = try Marks::add(m); }
+        try Rich::say("#", p);
+        try Rich::raw(name, 0, try Model::channel_name(c, name, 0, len(name)), p);
+    }
+
+    // <t:1618953630:R>
+    int time(const byte[] words, int at, int end, Pen p) {
+        int from = at + 3; bool past = try look(words, from, end) == '-';
+        if (past) { from++; }
+        int to = try digits(words, from, end); int style = 'f';
+        if (to == from || to - from > 13) { return at; }
+        long when = try number(words, from, to) * (past ? -1000L : 1000L);
+        if (try look(words, to, end) == ':') { style = try look(words, to + 1, end); to += 2; }
+        if (try look(words, to, end) != '>' || when > 8640000000000000L || when < -8640000000000000L) { return at; }
+        byte said[80]; int n = 0;
+        if (style == 'R') { n = try ago(said, when - utc_ms()); }
+        else {
+            n = try date(said, when, style);
+            if (n == 0) { return at; }
+        }
+        if ((p.attr & Rich::COVERED) == 0) { p.bg = Theme::chip; }
+        try Rich::raw(said, 0, n, p);
+        return to + 1;
+    }
+
+    int two(byte[] dst, int at, long v) { if (v < 10) { at = try Bytes::put(dst, at, "0"); } return try Bytes::put_number(dst, at, v); }
+
+    // "16:20", "April 20, 2021 at 16:20" and so on; 0 if there is no such style.
+    int date(byte[] dst, long when, int style) {
+        bool seconds = style == 'T' || style == 'S'; bool numbers = style == 'd' || style == 's' || style == 'S';
+        bool hours = style != 'd' && style != 'D';
+        if (style != 't' && style != 'D' && style != 'f' && style != 'F' && !seconds && !numbers) { return 0; }
+        long ms = try Zone::local(when); long day = ms / 86400000 - (ms % 86400000 < 0 ? 1 : 0);
+        int at = 0;
+        if (style != 't' && style != 'T') {
+            int y = try Zone::year(day); int m = 1;
+            while (m < 12 && try Zone::days(y, m + 1, 1) <= day) { m++; }
+            long d = day - try Zone::days(y, m, 1) + 1;
+            if (numbers) { at = try two(dst, 0, (long)m); at = try Bytes::put(dst, at, "/"); at = try two(dst, at, d); at = try Bytes::put(dst, at, "/"); }
+            else {
+                if (style == 'F') { at = try nth(dst, 0, "Thursday Friday Saturday Sunday Monday Tuesday Wednesday ", (int)((day % 7 + 7) % 7)); at = try Bytes::put(dst, at, ", "); }
+                at = try nth(dst, at, "January February March April May June July August September October November December ", m - 1);
+                at = try Bytes::put_number(dst, try Bytes::put(dst, at, " "), d); at = try Bytes::put(dst, at, ", ");
+            }
+            at = try Bytes::put_number(dst, at, (long)y);
+            if (hours) { at = try Bytes::put(dst, at, numbers ? ", " : " at "); }
+        }
+        if (hours) { at = try Lay::clock_in(dst, at, when); }
+        if (seconds) { at = try two(dst, try Bytes::put(dst, at, ":"), (ms / 1000 % 60 + 60) % 60); }
+        return at;
+    }
+    // One of a list of names, a blank after each.
+    int nth(byte[] dst, int at, const byte[] list, int which) {
+        int i = 0;
+        while (which > 0) { if (try list[i] == ' ') { which--; } i++; }
+        while (try list[i] != ' ') { try dst[at] = try list[i]; at++; i++; }
+        return at;
+    }
+
+    // "in 5 minutes", "2 months ago". Notes when it will be something else.
+    int ago(byte[] dst, long ms) {
+        long far = ms < 0 ? -ms : ms;
+        long units[] = { 1000, 60000, 3600000, 86400000, 2629800000L, 31557600000L };
+        int u = 0;                                          // half a second before a minute is a minute, and so on
+        for (int k = 1; k < 6; k++) { if (far >= try units[k] - try units[k - 1] / 2) { u = k; } }
+        long unit = try units[u]; long n = try ((far + unit / 2) / unit);
+        long left = try ((far + unit / 2) % unit); left = ms < 0 ? unit - left : left + 1;
+        int next = time_ms() + (int)(left > 3600000 ? 3600000 : left);
+        if (until == 0 || until - next > 0) { until = next; }
+        if (n == 0) { return try Bytes::put(dst, 0, "now"); }
+        int at = ms > 0 ? try Bytes::put(dst, 0, "in ") : 0;
+        if (n == 1 && u > 0) { at = try Bytes::put(dst, at, u == 2 ? "an " : "a "); } else { at = try Bytes::put_number(dst, at, n); at = try Bytes::put(dst, at, " "); }
+        at = try nth(dst, at, "second minute hour day month year ", u);
+        if (n != 1) { at = try Bytes::put(dst, at, "s"); }
+        return ms > 0 ? at : try Bytes::put(dst, at, " ago");
+    }
+
+    // @everyone, @here, or @ and what somebody mentioned is called.
+    int at_sign(const byte[] words, int from, int at, int end, Pen p) {
+        int before = at > from ? (int)(try words[at - 1]) : ' ';
+        if (!(try word(before)) && before != '@') {
+            int n = try starts(words, at, end, "@everyone") ? 9 : try starts(words, at, end, "@here") ? 5 : 0;
+            if (n > 0 && !(try word(try look(words, at + n, end)))) { p.fg = Theme::accent; try Rich::raw(words, at, at + n, p); return at + n; }
+        }
+        for (int i = 0; i < ncalled; i++) {
+            Called c = try called[i];
+            if (c.n > 0 && at + 1 + c.n <= end && try Bytes::same(words, at + 1, names, c.at, c.n)) { try person(c.user, p); return at + 1 + c.n; }
+        }
+        return at;
+    }
+
+    // ---- addresses ----
+
+    // Where the address that begins here ends, or `at` if none does.
+    pub int link_end(const byte[] words, int at, int end) {
+        if (!(try starts(words, at, end, "http://")) && !(try starts(words, at, end, "https://"))) { return at; }
+        int first = at + (try Bytes::lower(try words[at + 4]) == 's' ? 8 : 7);
+        int i = first;
+        while (i < end) {
+            int c = try words[i];
+            if (c <= ' ' || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`') { break; }
+            i++;
+        }
+        while (i > first) {
+            int c = try words[i - 1];
+            if (c != ')' && c != ',' && c != '.' && c != ';' && c != ':' && c != '!' && c != '?' && c != ']' && c != '}' && c != '\\') { break; }
+            i--;
+        }
+        return i > first ? i : at;
+    }
+
+    // The mark of the address in words[from..to), which is put in `url` without the \ before its signs. `other`: the words shown are others.
+    int address(const byte[] words, int from, int to, bool other, Pen p) {
+        int n = 0;
+        for (int i = from; i < to && n < len(url); i++) {
+            if (try words[i] == '\\' && i + 1 < to && try sign(try words[i + 1])) { i++; }
+            try url[n] = try words[i]; n++;
+        }
+        nurl = n;
+        if ((p.attr & Rich::COVERED) != 0) {
+            if (!quiet && nhidden + n + 1 < len(hidden)) { try Bytes::move(hidden, nhidden, url, 0, n); try hidden[nhidden + n] = ' '; nhidden += n + 1; }
+            return p.tag;
+        }
+        return quiet ? p.tag : try Marks::link(url, 0, n, other);
+    }
+    int nurl;
+
+    void link(const byte[] words, int from, int to, Pen p) {
+        p.tag = try address(words, from, to, false, p);
+        if (!quiet) { p.fg = Theme::accent; }
+        try Rich::raw(url, 0, nurl, p);
+    }
+
+    // [words](address)
+    depth(16) int hidden_link(const byte[] words, int at, int end, Pen p, int inside) {
+        int close = at + 1; int deep = 0; bool address_in = false;
+        while (close < end && try words[close] != '\n') {
+            int c = try words[close];
+            if (c == '\\') { close += 2; continue; }
+            if (c == ']') { if (deep == 0) { break; } deep--; }
+            if (c == '[') { deep++; if (deep > 8) { return at; } }
+            if (c == ':' && try starts(words, close, end, "://")) { address_in = true; }
+            close++;
+        }
+        if (close == at + 1 || try look(words, close, end) != ']' || try look(words, close + 1, end) != '(' || (address_in && !embed)) { return at; }
+        int from = close + 2;
+        if (try look(words, from, end) == '<') { from++; }
+        if (!(try starts(words, from, end, "http"))) { return at; }
+        int to = from; deep = 0;
+        while (to < end && try words[to] > ' ' && try words[to] != '>') {
+            int c = try words[to];
+            if (c == ')') { if (deep == 0) { break; } deep--; }
+            if (c == '(') { deep++; }
+            to += c == '\\' ? 2 : 1;
+        }
+        if (to >= end) { return at; }
+        int i = to;
+        if (try look(words, i, end) == '>') { i++; }
+        while (i < end && try words[i] != ')' && try words[i] != '\n') { i++; }
+        if (try look(words, i, end) != ')') { return at; }
+        p.tag = try address(words, from, to, true, p);
+        if (!quiet) { p.fg = Theme::accent; }
+        p.attr |= LINKED;
+        try spans(words, at + 1, close, p, inside + 1);
+        return i + 1;
+    }
+    const int LINKED = 1 << 12;                 // what is written is a link already
+
+    // ---- code ----
+
+    // Where as many ` as opened it stand again, or -1.
+    int code_end(const byte[] words, int from, int end, int ticks) {
+        int i = from;
+        while (i < end) {
+            if (try words[i] != '`') { i++; continue; }
+            int n = try run(words, i, end);
+            if (i > from && (n == ticks || (ticks >= 3 && n > ticks))) { return i; }
+            i += n;
+        }
+        return -1;
+    }
+    // Where the language after ``` ends, if nothing else is on its line; or -1.
+    int language_end(const byte[] words, int at, int end) {
+        while (at < end && (try word(try words[at]) || try words[at] == '+' || try words[at] == '-' || try words[at] == '#' || try words[at] == '.')) { at++; }
+        int stop = try blanks(words, at, end);
+        return stop >= end || try words[stop] == '\n' ? at : -1;
+    }
+
+    // Code that begins at `at` with so many `: written, and where it ends; or `at`.
+    int code(const byte[] words, int at, int end, int ticks, Pen p) {
+        int from = at + ticks; Pen q = p; q.attr |= Rich::AS_IS;
+        int stop = try line_end(words, from, end);
+        int close = try none[4] == end ? -1 : try code_end(words, from, ticks < 3 ? stop : end, ticks);
+        if (close < 0 && ticks >= 3) { try none[4] = end; }
+        if (close >= 0 && close <= stop) {                  // in a line
+            if ((q.attr & Rich::COVERED) == 0) { q.bg = CODE; }
+            try spans(words, from, close, q, 0);
+            return close + ticks;
+        }
+        int name = try language_end(words, from, end);
+        bool lone = try leads(words, at);
+        if (ticks < 3 || (close < 0 && (!lone || name < 0))) { return at; }
+        int first = name >= 0 ? stop : from; int last = close < 0 ? end : close;       // of what is in it, without the line breaks at its ends
+        while (first < last && try words[first] == '\n') { first++; }
+        while (last > first && try words[last - 1] == '\n') { last--; }
+        int after = close < 0 ? end : close + try run(words, close, end);
+        if (quiet) { try spans(words, first, last, q, 0); return after; }
+        if (!lone) { try Rich::new_line(p); }
+        for (int i = 0; i < ticks; i++) { try Rich::say("`", p); }
+        if (name > from) { try Rich::raw(words, from, name, p); }
+        try Rich::say("\n", p);
+        try spans(words, first, last, q, 0);
+        if (last > first) { try Rich::say("\n", p); }
+        for (int i = 0; i < ticks; i++) { try Rich::say("`", p); }
+        if (after < end && try words[after] != '\n') { try Rich::say("\n", p); }
+        return after;
+    }
+    // Whether nothing but blanks is before `at` in its line.
+    bool leads(const byte[] words, int at) { while (at > 0 && try words[at - 1] == ' ') { at--; } return at == 0 || try words[at - 1] == '\n'; }
+
+    // ---- marks around words ----
+
+    // Where the two that close `**`, `__`, `~~` or `||` stand, or -1.
+    int pair_end(const byte[] words, int from, int end, int c) {
+        int i = from;
+        while (i < end) {
+            int d = try words[i];
+            if (d == '\\') { i += 2; continue; }
+            if (d == '`') { i = try past_code(words, i, end); continue; }
+            if (d != c) { i++; continue; }
+            int n = try run(words, i, end);
+            int close = c == '*' || c == '_' ? i + n - 2 : i;
+            if (n >= 2 && close > from) { return close; }
+            i += n;
+        }
+        return -1;
+    }
+    // Where the one stands that closes * or _, or -1. A single one that cannot close leaves none.
+    int single_end(const byte[] words, int from, int end, int c) {
+        int i = from;
+        while (i < end) {
+            int d = try words[i];
+            if (d == '\\') { i += 2; continue; }
+            if (d == '`') { i = try past_code(words, i, end); continue; }
+            if (d != c) { i++; continue; }
+            int n = try run(words, i, end); int close = i + n - 1;
+            i += n;
+            if (n % 2 == 0) { continue; }
+            if (close == from || (c == '*' ? try words[i - n - 1] <= ' ' : try word(try look(words, i, end)))) { return -1; }
+            return close;
+        }
+        return -1;
+    }
+    int past_code(const byte[] words, int at, int end) {
+        int n = try run(words, at, end);
+        int close = try code_end(words, at + n, n < 3 ? try line_end(words, at, end) : end, n);
+        return close < 0 ? at + n : close + n;
+    }
+
+    // What the marks at `at` are around: written, and where it ends; or `at`.
+    depth(16) int marked(const byte[] words, int at, int end, int c, Pen p, int inside) {
+        int n = try run(words, at, end); bool two = c == '*' || c == '_';
+        int which = c == '*' ? 0 : c == '_' ? 1 : c == '~' ? 2 : 3;
+        if (n >= 2 && try none[which] != end) {
+            int close = try pair_end(words, at + 2, end, c);
+            if (close < 0) { try none[which] = end; }
+            else if (c != '|' || !(try in_table(words, at))) {
+                if (c == '|') { p = try spoiler(p); }
+                else { p.attr |= c == '*' ? Screen::BOLD : c == '_' ? Screen::UNDER : Screen::STRIKE; }
+                try spans(words, at + 2, close, p, inside + 1);
+                return close + 2;
+            }
+        }
+        if (!two || n % 2 == 0 || (c == '*' && try look(words, at + 1, end) <= ' ')) { return at; }
+        int close = try single_end(words, at + 1, end, c);
+        if (close < 0) { return at; }
+        p.attr |= Screen::ITALIC;
+        try spans(words, at + 1, close, p, inside + 1);
+        return close + 1;
+    }
+    // | a || b |: an empty cell
+    bool in_table(const byte[] words, int at) {
+        int i = at;
+        while (i > 0 && try words[i - 1] != '\n') { i--; }
+        return i < at && try words[i] == '|' && try words[i + 1] != '|';
+    }
+
+    Pen spoiler(Pen p) {
+        int nth = nspoilers;
+        if (!quiet) { nspoilers++; }
+        if ((p.attr & Rich::COVERED) != 0) { return p; }
+        if (!quiet && try Lay::uncovered(message, nth)) { p.bg = Theme::chip; return p; }
+        p.attr |= Rich::COVERED; p.bg = Theme::cover;
+        if (!quiet) { Mark m; m.kind = MARK_SPOILER; m.cover = true; m.id = message; m.nth = nth; p.tag = try Marks::add(m); }
+        return p;
+    }
+
+    // ---- going through it ----
+
+    depth(16) void spans(const byte[] words, int from, int end, Pen p, int inside) {
+        int at = from; int plain = from; bool as_is = (p.attr & Rich::AS_IS) != 0;
+        while (at < end) {
+            int c = try words[at];
+            if (try meant[c] == 0 || (as_is && c != 'h' && c != 'H')) { at++; continue; }
+            if (c == 'h' || c == 'H') {
+                int to = quiet || (p.attr & LINKED) != 0 || (at > from && try word(try words[at - 1])) ? at : try link_end(words, at, end);
+                if (to == at) { at++; continue; }
+                try Rich::raw(words, plain, at, p);
+                try link(words, at, to, p);
+                at = to; plain = to;
+                continue;
+            }
+            int n = c == '`' || c == '~' || c == '|' ? try run(words, at, end) : 1;
+            if (c == '\\' && !(at + 1 < end && try sign(try words[at + 1]))) { at++; continue; }
+            if (c == 0xc2) {                                // the one that shrugs keeps its arms
+                if (try starts(words, at, end, "¯\\_(ツ)_/¯")) { at += len("¯\\_(ツ)_/¯"); } else { at++; }
+                continue;
+            }
+            try Rich::raw(words, plain, at, p); plain = at;
+            int to = at;
+            if (c == '\\') { Pen q = p; q.attr |= Rich::AS_IS; try Rich::raw(words, at + 1, at + 2, q); to = at + 2; }
+            else if (c == '`') { to = try code(words, at, end, n, p); }
+            else if (c == '<') { to = try special(words, at, end, p); }
+            else if (c == '@') { to = try at_sign(words, from, at, end, p); }
+            else if (c == '[') { if (!bare && inside < 12) { to = try hidden_link(words, at, end, p, inside); } }
+            else if (inside < 12) { to = try marked(words, at, end, c, p, inside); }
+            if (to > at) { at = to; plain = to; } else { at += n; }
+        }
+        try Rich::raw(words, plain, end, p);
+    }
+
+    pub void inline(const byte[] words, int from, int end, Pen p) { fill(none, -1); try spans(words, from, end, p, 0); }
+
+    // What a line is that has this after its blanks. `mark` is then how much of it is only the mark.
+    int mark; int level;
+    LineKind line_kind(const byte[] words, int at, int stop, int attr) {
+        int c = try look(words, at, stop);
+        if (c != '>' && c != '#' && c != '-' && c != '*' && c != '_') { return LINE_PLAIN; }
+        int n = try run(words, at, stop);
+        if (c == '>') {
+            if ((attr & Rich::QUOTED) != 0 || (n != 1 && n != 3) || try look(words, at + n, stop) != ' ') { return LINE_PLAIN; }
+            mark = n + 1;
+            return n == 1 ? LINE_QUOTE : LINE_REST;
+        }
+        bool small = c == '-' && n == 1 && try look(words, at + 1, stop) == '#';
+        mark = small ? 2 : n; level = n;
+        int first = try blanks(words, at + mark, stop);
+        if (small || (c == '#' && n <= 3)) {
+            if (first == at + mark || first == stop) { return LINE_PLAIN; }
+            mark = first - at;
+            return small ? LINE_SMALL : LINE_HEAD;
+        }
+        n = 0;
+        for (int i = at; i < stop; i++) { if (try words[i] == c) { n++; } else if (try words[i] != ' ') { return LINE_PLAIN; } }
+        return c != '#' && n >= 3 ? LINE_RULE : LINE_PLAIN;
+    }
+
+    pub depth(3) void text(const byte[] words, int from, int end, Pen p) {
+        if (quoted && (p.attr & Rich::QUOTED) == 0) { p.attr |= Rich::QUOTED; }
+        fill(none, -1);
+        int at = from; int begun = from; bool fresh = true;
+        while (at < end) {
+            if (fresh) {
+                fresh = false;
+                int i = try blanks(words, at, end); int c = try look(words, i, end);
+                LineKind kind = LINE_PLAIN; int stop = i;
+                if (c == '>' || c == '#' || c == '-' || c == '*' || c == '_') { stop = try line_end(words, i, end); kind = try line_kind(words, i, stop, p.attr); }
+                if (kind != LINE_PLAIN) {
+                    try spans(words, begun, at, p, 0);
+                    Pen q = p; i += mark;
+                    if (kind == LINE_RULE) { try Rich::raw(words, at, stop, p); }
+                    else if (kind == LINE_QUOTE || kind == LINE_REST) {
+                        quoted = kind == LINE_REST; q.attr |= Rich::QUOTED;
+                        stop = quoted ? end : try quote_end(words, at, end);
+                        if (quoted) { try text(words, i, end, q); } else { try text(inner, 0, ninner, q); }
+                        fill(none, -1);
+                        try Rich::blank_line(q);
+                    } else {
+                        if (kind == LINE_HEAD) { q.attr |= level == 1 ? Screen::BOLD | Screen::UNDER : Screen::BOLD; } else { q.fg = Theme::muted; }
+                        try spans(words, i, stop, q, 0);
+                    }
+                    at = stop; begun = stop;
+                    continue;
+                }
+            }
+            int c = try words[at];
+            if (c == '\n') { fresh = true; at++; }
+            else if (c == '`') {
+                int n = try run(words, at, end);
+                int close = n >= 3 ? try code_end(words, at + n, end, n) : -1;
+                at = close >= 0 ? close + n : n >= 3 && try leads(words, at) && try language_end(words, at + n, end) >= 0 ? end : at + n;
+            } else { at += c == '\\' && at + 1 < end && try sign(try words[at + 1]) ? 2 : 1; }
+        }
+        try spans(words, begun, end, p, 0);
+    }
+
+    // The lines from `at` on that have a > each, copied to `inner` without it. Returns where the last ends.
+    int ninner;
+    int quote_end(const byte[] words, int at, int end) {
+        ninner = 0;
+        while (true) {
+            int i = try blanks(words, at, end) + 2; int stop = try line_end(words, i, end);
+            int n = stop - i;
+            if (ninner + n + 1 > len(inner)) { n = len(inner) - ninner - 1; }
+            try Bytes::move(inner, ninner, words, i, n); ninner += n;
+            int next = stop < end ? try blanks(words, stop + 1, end) : end;
+            if (try look(words, next, end) != '>' || try look(words, next + 1, end) != ' ') { return stop; }
+            try inner[ninner] = '\n'; ninner++;
+            at = stop + 1;
+        }
+        return end;
+    }
+}

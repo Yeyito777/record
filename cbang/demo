@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs dc against the fake Discord of ../src/demo, with nothing real in it: no account, no network.
+# Runs dc against the fake Discord of ../src/demo, with nothing real in it: no account, no network,
+# and addresses are not opened.
 #
 #   ./demo                 in this terminal
 #   ./demo --nested NAME   in st in the nested screen NAME (dwm -h), started if it is not there. Then:
@@ -32,7 +33,8 @@ trap 'kill $server 2>/dev/null' EXIT INT TERM HUP
 i=0; while [ ! -e "$a/ready" ] && kill -0 $server 2>/dev/null && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
 port=$(sed -n 's/^port //p' "$a/truth.txt")
 cat > "$d/config/config.json" <<C
-{ "token": "$(cat "$a/token.txt")", "test": { "host": "127.0.0.1", "port": $port } }
+{ "token": "$(cat "$a/token.txt")", "test": { "host": "127.0.0.1", "port": $port },
+  "openers": { "url": { "command": "true", "args": ["{target}"] } } }
 C
 "$here/tools/build" "$here/tools/cbang" build "$d" || exit 1
 [ -n "$DC_DEMO_SOUND" ] || export SDL_AUDIO_DRIVER=dummy SDL_AUDIODRIVER=dummy        # calls in it are silent, and hear nothing
