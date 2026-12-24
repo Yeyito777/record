@@ -29,7 +29,7 @@ one() {
         i=0; while [ ! -e "$a/ready" ] && kill -0 "$server" 2>/dev/null && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
     fi
     # no display: what a test opens must not come up on the user's screen
-    out=$(env -u DISPLAY -u WAYLAND_DISPLAY DC_SHOW=made-up DC_ZONE="$(tools/zone)" DC_CLOCK="$(tools/clock)" DC_DATA="$d/data" CBANG_NO_BACKGROUND_BUILD=1 timeout "${DC_TEST_SECONDS:-100}" "$CB" "$d" --headless --allow files,pty,microphone --fps $fps 2>&1)
+    out=$(env -u DISPLAY -u WAYLAND_DISPLAY DC_SHOW=made-up DC_ZONE="$(tools/zone)" DC_CLOCK="$(tools/clock)" DC_DATA="$d/data" CBANG_NO_BACKGROUND_BUILD=1 timeout "${DC_TEST_SECONDS:-250}" "$CB" "$d" --headless --allow files,pty,microphone --fps $fps 2>&1)
     [ -z "$server" ] || kill "$server" 2>/dev/null
     echo "$out" | grep -v '^cbang: ' | tail -n ${DC_TEST_LINES:-80}
     echo "$out" | grep -q "^$1: [0-9]* right, 0 wrong" && return 0

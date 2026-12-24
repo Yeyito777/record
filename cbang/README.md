@@ -2,7 +2,7 @@
 
 The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's language. The TypeScript in `../src` is the dc in use until this one replaces it, and what says how things should look and behave.
 
-- `./dc`: runs it on the real account. `./demo`: runs it on a fake Discord, nothing real in it; `./demo --nested NAME` in st on a nested screen.
+- `./dc`: runs it on the real account; `./dc --look` too, but changes nothing on Discord. `./demo`: runs it on a fake Discord, nothing real in it; `./demo --nested NAME` in st on a nested screen.
 - `./test [NAME...]`: the tests, all at once. `./test internet` asks real sites and is left out unless named.
 - `changeable/lib/`: what Discord's protocols and the terminal need and C! does not have. Each file starts with how to use it.
   Network: `inflate hash aead x25519 signature certificate tls http websocket json`. Calls: `gcm wire hpke mls`, and `quiet` against noise. Terminal: `width screen keys`. Local time: `zone`.

@@ -80,6 +80,7 @@ module App {
         try color_cursor();
         for (int i = 0; i < Works::count; i++) { try Works::begin(i); }
         if (Hosts::port < 0) { try Config::text("test.host", Hosts::via); Hosts::port = try Config::number("test.port", 0); }      // ./demo
+        byte only[4]; int looking = env_read("DC_LOOK", only) catch 0; Api::looks = looking > 0;
         try Account::begin();
     }
 

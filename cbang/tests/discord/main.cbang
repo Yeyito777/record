@@ -261,8 +261,12 @@ module Test {
             if (Live::state != LIVE_REFUSED) { since = time_ms() - since > 5000 ? since : since; return; }
             if (time_ms() - since < 2500) { return; }
             try check(Live::state == LIVE_REFUSED, "does not knock again");
+            if (try Api::waiting() > 0) { return; }
+            Api::looks = true; Discord::notices = 0;
+            try Api::ask(CALL_EDIT, "POST", "/api/v9/test/acks", "", 0);
             stage = 100;
         } else if (stage == 100) {
+            try check(try Api::waiting() == 0 && Discord::notices == 1, "only looking, nothing is changed");
             print("discord:", good, "right,", bad, "wrong");
             quit();
         }

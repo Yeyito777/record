@@ -1,5 +1,7 @@
 #!/bin/sh
 # Runs dc in this terminal. Settings are read from Record's config directory, never written there.
+#   ./dc --look    changes nothing on Discord: whatever would (sending, marking as read, calls) fails
+[ "$1" != --look ] || export DC_LOOK=1
 umask 077        # what it keeps includes how to log in
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 DC_ZONE="$("$here/tools/zone")" DC_CLOCK="$("$here/tools/clock")" DC_DATA="$here/data" exec "$here/tools/cbang" --terminal --allow files,pty,microphone "$here" -- "${XDG_CONFIG_HOME:-$HOME/.config}/record"

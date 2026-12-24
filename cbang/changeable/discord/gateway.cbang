@@ -281,7 +281,7 @@ module Live {
 
     // We want to be in this channel's call; server: the guild, or the channel itself for a private one. 0, 0: in none.
     pub void voice(long server, long channel, bool muted, bool deaf) {
-        if (state != LIVE_ON) { return; }
+        if (state != LIVE_ON || Api::looks) { return; }
         try begin("{\"op\":4,\"d\":{\"guild_id\":");
         if (channel != 0 && server != channel) { try add("\""); try add_number(server); try add("\""); } else { try add("null"); }
         try add(",\"channel_id\":");
@@ -302,14 +302,14 @@ module Live {
 
     // Asks to be shown the stream of this name, or says that we do not watch it any more.
     pub void stream(int op, const byte[] name) {
-        if (state != LIVE_ON) { return; }
+        if (state != LIVE_ON || Api::looks) { return; }
         try begin("{\"op\":"); try add_number(op); try add(",\"d\":{\"stream_key\":\""); try add(name); try add("\"}}");
         try say();
     }
 
     // We want to show our screen in this channel's call; server 0 for a private one.
     pub void show(long server, long channel) {
-        if (state != LIVE_ON) { return; }
+        if (state != LIVE_ON || Api::looks) { return; }
         try begin(server != 0 ? "{\"op\":18,\"d\":{\"type\":\"guild\",\"guild_id\":\"" : "{\"op\":18,\"d\":{\"type\":\"call\",\"guild_id\":null");
         if (server != 0) { try add_number(server); try add("\""); }
         try add(",\"channel_id\":\""); try add_number(channel); try add("\"");
@@ -323,7 +323,7 @@ module Live {
     }
     // It goes on, or shows nothing for now.
     pub void show_paused(const byte[] name, bool on) {
-        if (state != LIVE_ON) { return; }
+        if (state != LIVE_ON || Api::looks) { return; }
         try begin("{\"op\":22,\"d\":{\"stream_key\":\""); try add(name); try add(on ? "\",\"paused\":true}}" : "\",\"paused\":false}}");
         try say();
     }

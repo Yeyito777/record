@@ -71,6 +71,7 @@ module Api {
     JsonReader@ reader;
     long calls;
     pub int refused;                // how often we were told to slow down
+    pub bool looks;                 // nothing is changed on Discord: what would do that fails, as without a connection (./dc --look)
     pub byte large[16777216]; pub int nlarge;       // a body with files in it, of one call at a time,
     pub byte large_type[128];       // and "Content-Type: ..." for it
 
@@ -199,7 +200,23 @@ module Api {
         try done(c);
     }
 
-    pub void step() { for (int i = 0; i < LINES; i++) { try line(i); } }
+    // Has what would change something fail.
+    void refuse() {
+        for (Call@ c in Call) {
+            fill(method, 0); try Store::get(try c.method, method, 0, len(method) - 1);
+            if (try c.state != CALL_WAITING || try Bytes::is(method, 0, try Bytes::length(method), "GET")) { continue; }
+            fill(path, 0); try Store::get(try c.path, path, 0, len(path) - 1);
+            print("only looking, so not asked:", method, path);
+            Json1 none; list[0] = none; list[1] = none;
+            try Discord::answered(c, 0, list, bodies[0]);
+            try done(c);
+        }
+    }
+
+    pub void step() {
+        if (looks) { try refuse(); }
+        for (int i = 0; i < LINES; i++) { try line(i); }
+    }
 
     pub int waiting() { return count(Call); }
 }
