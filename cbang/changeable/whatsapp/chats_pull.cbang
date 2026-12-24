@@ -1,0 +1,73 @@
+// Gets a file from WhatsApp's servers and decrypts it on the way, a piece each tick: pictures, files, history, app state.
+//
+//     Pull@ p = try Pulls::start("Image", key, key_at, url, nurl, path, npath);      the kind as in Media; url and directPath of the
+//                                                                                    message, of which one may be empty
+//     int n = try Pulls::step(p, dst, at);        once a tick: so many clear bytes more, at most 64 KB + 32
+//     p.state   PULL_DONE: all of it came, and it is what was sent. PULL_FAILED: use nothing of it; p.status is what
+//               the server said (404 or 410: it has gone, the phone can be asked for it), 0 if the connection failed
+//     try Pulls::drop(p);
+enum PullState { PULL_ON, PULL_DONE, PULL_FAILED }
+
+struct Pull { PullState state; int status; Http@ h; MediaFile@ m; int heard_at; }
+
+module Pulls {
+    byte packed[65536]; byte lines[8192]; byte host[256];
+
+    pub Pull@ start(const byte[] kind, const byte[] key, int key_at, const byte[] url, int nurl, const byte[] path, int npath) {
+        fill(host, 0); fill(lines, 0);
+        int from = 0;                                       // where in the url the path begins
+        if (nurl > 8 && try Bytes::is(url, 0, 8, "https://")) {
+            from = 8;
+            while (from < nurl && try url[from] != '/') { from++; }
+            if (from - 8 >= len(host)) { fail TooBig; }
+            try Bytes::move(host, 0, url, 8, from - 8);
+        }
+        if (!try ours(host)) { fill(host, 0); copy(host, "mmg.whatsapp.net"); }
+        if (npath < 1 && from == 0 || npath + nurl > 7000) { fail TooBig; }
+        int at = try Bytes::put(lines, 0, "GET ");
+        if (npath > 0) { try Bytes::move(lines, at, path, 0, npath); at += npath; }
+        else { try Bytes::move(lines, at, url, from, nurl - from); at += nurl - from; }
+        for (int i = 4; i < at; i++) { if (((int)(try lines[i]) & 255) <= ' ') { fail Refused; } }
+        at = try Bytes::put(lines, try Bytes::put(lines, at, " HTTP/1.1\nhost: "), host);
+        try Bytes::put(lines, at, "\nconnection: keep-alive\nOrigin: https://web.whatsapp.com\naccept: */*\naccept-language: *\nsec-fetch-mode: cors\nuser-agent: node\naccept-encoding: gzip, deflate\n");
+        Http@ h = try Hosts::open(host);
+        Pull@ p = try new Pull;
+        try p.h = h; try p.heard_at = time_ms();
+        try p.m = try Media::take(kind, key, key_at);
+        try Web::start_as(h, lines);
+        return p;
+    }
+
+    // The address is what somebody has written to us: we go to WhatsApp's own servers only.
+    bool ours(const byte[] name) {
+        byte end[] = { '.', 'w', 'h', 'a', 't', 's', 'a', 'p', 'p', '.', 'n', 'e', 't' };
+        int n = try Bytes::length(name);
+        for (int i = 0; i < n; i++) { int c = try name[i]; if (!(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.')) { return false; } }
+        return n > 13 && try Bytes::same(name, n - 13, end, 0, 13);
+    }
+
+    pub int step(Pull@ p, byte[] dst, int at) {
+        if (try p.state != PULL_ON) { return 0; }
+        int k = try Web::read(try p.h, packed, 0, len(packed));
+        HttpState s = try p.h.state;
+        if (k > 0) { try p.heard_at = time_ms(); }
+        if (s == HTTP_BODY || s == HTTP_DONE) {
+            try p.status = try p.h.status;
+            if (try p.status < 200 || try p.status > 299) { try over(p, PULL_FAILED); return 0; }
+        }
+        if (s == HTTP_FAILED || time_ms() - try p.heard_at > 30000) { try p.status = 0; try over(p, PULL_FAILED); return 0; }
+        int n = k > 0 ? try Media::read(try p.m, packed, 0, k, dst, at) : 0;
+        if (s == HTTP_DONE) {
+            int more = Media::read_end(try p.m, dst, at + n) catch (e) { if (e == OutOfBudget) { fail e; } try over(p, PULL_FAILED); return 0; }
+            n += more; try over(p, PULL_DONE);
+        }
+        return n;
+    }
+
+    void over(Pull@ p, PullState s) {
+        try p.state = s;
+        if (alive(try p.h)) { try Web::close(try p.h); }
+        if (alive(try p.m)) { try free p.m; }
+    }
+    pub void drop(Pull@ p) { if (alive(p)) { try over(p, try p.state); try free p; } }
+}
