@@ -1,0 +1,138 @@
+// Local time.
+//
+//     long ms = try Zone::local(utc);         // ms since 1970 as the clocks here showed them at that moment
+//     long day = ms / 86400000;  try Zone::year(day);  try Zone::days(y, m, d)
+//
+// The rule for it is POSIX's, which the launchers take from the end of the zone's file (tools/clock):
+//     EST5EDT,M3.2.0,M11.1.0          5 h behind, 4 from the second Sunday of March at 2:00 to the first of November
+//     <-03>3                          3 h behind, always
+// It says how things are now: what was so before a country changed its rule is not known here.
+// Without a rule every moment is as far from UTC as this one.
+
+error BadRule;
+
+struct ClockChange { byte form; int month; int week; int day; int time; }       // form 'M': that weekday in the week of a month, 5 the last; 'J': a day from 1, without Feb 29; 'n': a day from 0. time: seconds into it
+
+module Zone {
+    bool asked; bool ruled; bool changes;
+    int usual; int summer;                      // seconds ahead of UTC
+    ClockChange forth; ClockChange back;        // to summer time, and from it
+    byte text[128]; int at;                     // the rule, while it is read
+
+    pub long days(int y, int m, int d) {        // since 1970
+        if (m <= 2) { y--; m += 12; }
+        long era = (long)y / 400; long yoe = (long)y - era * 400;
+        long doy = (long)((153 * (m - 3) + 2) / 5 + d - 1);
+        return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    }
+    pub int year(long day) {
+        int y = 1970 + (int)(day / 366);
+        while (try days(y, 1, 1) > day) { y--; }
+        while (try days(y + 1, 1, 1) <= day) { y++; }
+        return y;
+    }
+
+    pub long local(long utc) { return utc + try ahead(utc) * 1000L; }
+
+    // Seconds the clocks here are ahead of UTC at a moment, in ms since 1970.
+    pub int ahead(long utc) {
+        if (!asked) { byte said[128]; int n = env_read("DC_CLOCK", said) catch 0; try rule(said, n); }
+        if (!ruled) { return try ahead_now(); }
+        if (!changes) { return usual; }
+        long t = utc / 1000 - (utc % 1000 < 0 ? 1 : 0);
+        long s = t + usual;
+        int y = try year(s / 86400 - (s % 86400 < 0 ? 1 : 0));
+        long last = try moment(back, y - 1, summer); bool on = false;       // the last change up to then
+        for (int k = y - 1; k <= y + 1; k++) {
+            long a = try moment(forth, k, usual); long b = try moment(back, k, summer);
+            if (b <= t && b > last) { last = b; on = false; }
+            if (a <= t && a >= last) { last = a; on = true; }
+        }
+        return on ? summer : usual;
+    }
+
+    int now; int now_at; bool now_known;
+    int ahead_now() {
+        if (!now_known || time_ms() - now_at > 60000) {
+            int t[6];
+            try local_time(t);
+            long off = (try days(t[0], t[1], t[2])) * 86400 + (long)(t[3] * 3600 + t[4] * 60 + t[5]) - utc_ms() / 1000;
+            now = (int)((off + (off < 0 ? -450 : 450)) / 900 * 900);
+            now_known = true; now_at = time_ms();
+        }
+        return now;
+    }
+
+    // When a change comes in a year, in seconds since 1970; `off`: how far ahead the clocks are until then.
+    long moment(ClockChange c, int y, int off) {
+        long day = try days(y, 1, 1) + c.day;
+        if (c.form == 'J') { day += c.day >= 60 && try days(y, 3, 1) - try days(y, 2, 1) == 29 ? 0 : -1; }
+        if (c.form == 'M') {
+            long first = try days(y, c.month, 1); long next = c.month == 12 ? try days(y + 1, 1, 1) : try days(y, c.month + 1, 1);
+            day = first + (c.day - (first + 4) % 7 + 7) % 7 + (c.week - 1) * 7;      // 1970 began on a Thursday
+            if (day >= next) { day -= 7; }
+        }
+        return day * 86400 + c.time - off;
+    }
+
+    // ---- reading the rule ----
+
+    // Takes a rule. If it is none, or none that can be read, there is none.
+    pub void rule(const byte[] from, int n) {
+        asked = true; ruled = false; changes = false; at = 0;
+        if (n <= 0 || n >= len(text)) { return; }
+        fill(text, 0);
+        try Bytes::move(text, 0, from, 0, n);
+        while (n > 0 && try text[n - 1] <= ' ') { n--; try text[n] = 0; }
+        ruled = true;
+        read() catch { ruled = false; changes = false; }
+    }
+
+    void read() {
+        try name();
+        usual = -(try clock());
+        if (try text[at] == 0) { return; }
+        try name();
+        summer = usual + 3600; changes = true;
+        if (try text[at] != 0 && try text[at] != ',') { summer = -(try clock()); }
+        if (try text[at] == 0) { try Bytes::put(text, at, ",M3.2.0,M11.1.0"); }     // what is meant if nothing is said
+        forth = try change(); back = try change();
+        if (try text[at] != 0) { fail BadRule; }
+    }
+
+    void skip(int c) { if (try text[at] != c) { fail BadRule; } at++; }
+    void name() {
+        int from = at;
+        if (try text[at] == '<') { while (try text[at] != '>') { if (try text[at] == 0) { fail BadRule; } at++; } at++; }
+        else { while (((try text[at] | 32) >= 'a') && (try text[at] | 32) <= 'z') { at++; } }
+        if (at - from < 3) { fail BadRule; }
+    }
+    int number(int most) {
+        int from = at; int v = 0;
+        while (try text[at] >= '0' && try text[at] <= '9') { v = v * 10 + try text[at] - '0'; at++; if (v > most) { fail BadRule; } }
+        if (at == from) { fail BadRule; }
+        return v;
+    }
+    // 5, -9:30, 2:45:00; in seconds
+    int clock() {
+        bool minus = try text[at] == '-';
+        if (minus || try text[at] == '+') { at++; }
+        int v = try number(167) * 3600;
+        if (try text[at] == ':') { at++; v += try number(59) * 60; }
+        if (try text[at] == ':') { at++; v += try number(59); }
+        return minus ? -v : v;
+    }
+    // ,M10.5.0/3 or ,J60 or ,300/-2
+    ClockChange change() {
+        ClockChange c; c.time = 7200;
+        try skip(',');
+        if (try text[at] == 'M') {
+            c.form = 'M'; at++;
+            c.month = try number(12); try skip('.'); c.week = try number(5); try skip('.'); c.day = try number(6);
+            if (c.month == 0 || c.week == 0) { fail BadRule; }
+        } else if (try text[at] == 'J') { c.form = 'J'; at++; c.day = try number(365); if (c.day == 0) { fail BadRule; } }
+        else { c.form = 'n'; c.day = try number(365); }
+        if (try text[at] == '/') { at++; c.time = try clock(); }
+        return c;
+    }
+}

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Prints the rule for this computer's local time, such as EST5EDT,M3.2.0,M11.1.0: the last line of its zone's file.
+f=/etc/localtime
+if [ -n "$TZ" ]; then
+    f=
+    for each in "${TZ#:}" "/usr/share/zoneinfo/${TZ#:}" "/var/db/timezone/zoneinfo/${TZ#:}"; do [ ! -f "$each" ] || f=$each; done
+    [ -n "$f" ] || { echo "$TZ"; exit; }        # it is a rule itself
+fi
+LC_ALL=C tail -n 1 "$f" | LC_ALL=C tr -cd '[:graph:]'

@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+# Moments, and how far the clocks were ahead of UTC then, as Python's zoneinfo has it for zones and the
+# C library for rules by themselves. Usage: make DIR
+import os, random, struct, sys, time, zoneinfo
+from datetime import datetime, timezone
+r = random.Random(3); out = bytearray()
+ZONES = "America/Toronto America/Panama America/Santiago America/Nuuk America/St_Johns Europe/Berlin Europe/Dublin Asia/Kolkata Asia/Jerusalem Australia/Sydney Australia/Lord_Howe Pacific/Chatham Antarctica/Troll".split()
+RULES = ["AAA3BBB,J60/0,J300/2", "AAA3BBB,J59,J60", "AAA-5BBB,59,300/-2", "AAA5BBB4:30,300,59/25", "EST5EDT", "<-03>3", "AAA-12BBB,M11.5.6/100,M3.1.0/-50", "EET-2EEST,M3.4.4/50,M10.4.4/50", "AAA11BBB,M2.5.4/-24,M9.4.3/167"]
+START, END = 1767225600, 2493072000     # 2026 to 2048: the rules of today
+
+def case(rule, ahead):
+    moments = [r.randrange(START, END) for _ in range(400)]
+    t = START
+    while t < END:                      # around each change
+        n = t + 864000
+        if ahead(t) != ahead(n):
+            a, b = t, n
+            while b - a > 1:
+                m = (a + b) // 2
+                if ahead(m) == ahead(t): a = m
+                else: b = m
+            moments += [a - 1, a, b, b + 1]
+        t = n
+    out.extend(struct.pack("<i", len(rule)) + rule.encode() + struct.pack("<i", len(moments)))
+    for m in moments: out.extend(struct.pack("<qi", m * 1000 + r.randrange(1000), ahead(m)))
+
+cases = []
+for name in ZONES:
+    try: zone = zoneinfo.ZoneInfo(name); path = next(p for p in (f"{d}/{name}" for d in zoneinfo.TZPATH) if os.path.exists(p))
+    except (zoneinfo.ZoneInfoNotFoundError, StopIteration): continue
+    rule = open(path, "rb").read().split(b"\n")[-2].decode()
+    cases.append((rule, lambda t, zone=zone: int(datetime.fromtimestamp(t, zone).utcoffset().total_seconds())))
+def by_rule(rule):
+    def ahead(t):
+        if os.environ.get("TZ") != rule: os.environ["TZ"] = rule; time.tzset()
+        return time.localtime(t).tm_gmtoff
+    return ahead
+cases += [(rule, by_rule(rule)) for rule in RULES]
+cases.append(("EST5EDT,0/0,J365/25", lambda t: -14400))     # RFC 8536: summer all year, where the C library is wrong around New Year
+out.extend(struct.pack("<i", len(cases)))
+for each in cases: case(*each)
+open(sys.argv[1] + "/zones.bin", "wb").write(out)

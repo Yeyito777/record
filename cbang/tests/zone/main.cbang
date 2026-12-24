@@ -1,0 +1,37 @@
+// How far the clocks are ahead of UTC at some thousand moments, by the rules of zones and by odd ones.
+module Test {
+    byte all[1000000]; int at; int good; int bad;
+
+    int number() { at += 4; return try get_int(all, at - 4); }
+
+    void refused(const byte[] rule) {
+        try Zone::rule(rule, try Bytes::length(rule));
+        int now = try Zone::ahead(utc_ms());
+        if (try Zone::ahead(0L) == now && try Zone::ahead(1800000000000L) == now) { good++; } else { bad++; print("WRONG: a rule was made of", rule); }
+    }
+
+    pub void run() {
+        try asset_read("zones.bin", all);
+        for (int zones = try number(); zones > 0; zones--) {
+            byte rule[128]; int n = try number();
+            try Bytes::move(rule, 0, all, at, n); at += n;
+            try Zone::rule(rule, n);
+            int wrong = 0; int m = try number();
+            for (int i = 0; i < m; i++) {
+                long when = (long)(try number()) & 0xffffffffL; when |= (long)(try number()) << 32;
+                int want = try number(); int got = try Zone::ahead(when);
+                if (got != want) { if (wrong == 0) { print("WRONG:", rule, "at", when, "is", got, "not", want); } wrong++; }
+            }
+            if (wrong == 0) { good++; } else { bad++; print("  ", wrong, "of", m); }
+        }
+        for (int day = -200000; day < 200000; day += 37) {
+            int y = try Zone::year((long)day);
+            if (try Zone::days(y, 1, 1) > day || try Zone::days(y + 1, 1, 1) <= day) { bad++; print("WRONG year", y, "of day", day); }
+        }
+        try refused(""); try refused("EST"); try refused("5"); try refused("EST5EDT,M3.2.0"); try refused("EST5EDT,M13.2.0,M11.1.0"); try refused("<EST5"); try refused("TZif2"); try refused("EST5EDT,M3.2.0,M11.1.0x");
+        print("zone:", good, "right,", bad, "wrong");
+        quit();
+    }
+}
+void init() { }
+void tick() { Test::run() catch (e) { print("it ended with", e); quit(); } }

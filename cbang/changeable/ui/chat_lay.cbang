@@ -626,27 +626,3 @@ module Lay {
         try rows(PART_REACTIONS, 0);
     }
 }
-
-// Local time.
-module Zone {
-    long ahead; int known_at; bool known;       // ms local time is ahead of UTC
-
-    pub long days(int y, int m, int d) {        // since 1970
-        if (m <= 2) { y--; m += 12; }
-        long era = (long)y / 400; long yoe = (long)y - era * 400;
-        long doy = (long)((153 * (m - 3) + 2) / 5 + d - 1);
-        return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
-    }
-
-    pub long local(long utc) {
-        if (!known || time_ms() - known_at > 60000) {
-            int t[6];
-            try local_time(t);
-            long here = ((try days(t[0], t[1], t[2])) * 86400L + (long)(t[3] * 3600 + t[4] * 60 + t[5])) * 1000L;
-            long off = here - utc_ms();
-            ahead = (off + (off < 0 ? -450000 : 450000)) / 900000 * 900000;
-            known = true; known_at = time_ms();
-        }
-        return utc + ahead;
-    }
-}

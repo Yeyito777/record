@@ -5,7 +5,7 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 - `./dc`: runs it on the real account. `./demo`: runs it on a fake Discord, nothing real in it; `./demo --nested NAME` in st on a nested screen.
 - `./test [NAME...]`: the tests, all at once. `./test internet` asks real sites and is left out unless named.
 - `changeable/lib/`: what Discord's protocols and the terminal need and C! does not have. Each file starts with how to use it.
-  Network: `inflate hash aead x25519 signature certificate tls http websocket json`. Calls: `gcm wire hpke mls`, and `quiet` against noise. Terminal: `width screen keys`.
+  Network: `inflate hash aead x25519 signature certificate tls http websocket json`. Calls: `gcm wire hpke mls`, and `quiet` against noise. Terminal: `width screen keys`. Local time: `zone`.
 - `changeable/discord/`: Discord without a screen. `model` is what we know, `discord` what can be asked for.
 - `changeable/ui/`: the screen. `app` puts the parts together and starts with how they meet.
 - `changeable/assets/roots.bin`: the trusted roots, written by `tools/roots`. `quiet.bin`: the weights of RNNoise, from the crate nnnoiseless, under the licence in `quiet-licence.txt`. `lib/widthtable.cbang` is written by `tools/widths`.

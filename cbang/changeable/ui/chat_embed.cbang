@@ -379,15 +379,13 @@ module Embed {
         long there_ms = try Zone::local(when); long now = try Zone::local(utc_ms());
         long day = there_ms / 86400000;
         if (day == now / 86400000) { at = try Bytes::put(dst, at, "Today at "); return try Lay::clock_in(dst, at, when); }
-        int y = 1970;
-        while (try Zone::days(y + 1, 1, 1) <= day) { y++; }
-        int m = 1;
+        int y = try Zone::year(day); int m = 1;
         while (m < 12 && try Zone::days(y, m + 1, 1) <= day) { m++; }
         byte names[] = { 'J','a','n','F','e','b','M','a','r','A','p','r','M','a','y','J','u','n','J','u','l','A','u','g','S','e','p','O','c','t','N','o','v','D','e','c' };
         for (int i = 0; i < 3; i++) { try dst[at + i] = try names[(m - 1) * 3 + i]; }
         at = try Bytes::put(dst, at + 3, " ");
         at = try Bytes::put_number(dst, at, day - try Zone::days(y, m, 1) + 1);
-        if (now / 86400000 < try Zone::days(y, 1, 1) || now / 86400000 >= try Zone::days(y + 1, 1, 1)) { at = try Bytes::put(dst, at, " "); at = try Bytes::put_number(dst, at, y); }
+        if (y != try Zone::year(now / 86400000)) { at = try Bytes::put(dst, at, " "); at = try Bytes::put_number(dst, at, y); }
         at = try Bytes::put(dst, at, ", ");
         return try Lay::clock_in(dst, at, when);
     }
