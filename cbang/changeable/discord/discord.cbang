@@ -14,6 +14,7 @@ module Discord {
     byte text[65536]; byte path[2048]; pub byte body[262144];
     Json1 small[4096]; JsonReader@ reader;
     long last_nonce;
+    pub long sent_as; pub long sent;                // the number the last of our messages had while it was being sent, and its id now
     int typed_at; long typed_in;
 
     pub void step() {
@@ -442,7 +443,7 @@ module Discord {
                 return;
             }
             if (good) {
-                if (alive(m)) { try Model::drop_message(m); }
+                if (alive(m)) { try became(m, try id_of(list, src, 1, "id")); }
                 Message@ real = try Model::message_from(list, src, 1);
                 if (real != null) { try c.read = c.last; }
                 return;
@@ -650,13 +651,16 @@ module Discord {
         return false;
     }
 
+    // What we showed as being sent is there, with an id of Discord's.
+    void became(Message@ m, long id) { sent_as = try m.id; sent = id; try Model::drop_message(m); }
+
     void arrived(Channel@ c, const Json1[] list, const byte[] src, int d) {
         long id = try id_of(list, src, d, "id");
         int author = try Json::get(list, src, d, "author");
         bool ours = try is_me(try id_of(list, src, author, "id"));
         if (ours) {                             // it may be one we show as being sent
             Message@ waiting = try Model::message(try id_of(list, src, d, "nonce"));
-            if (alive(waiting) && try waiting.state != MESSAGE_SENT) { try Model::drop_message(waiting); }
+            if (alive(waiting) && try waiting.state != MESSAGE_SENT) { try became(waiting, id); }
         }
         if (id > try c.last) {
             if (ours) { try c.read = id; try c.mentions = 0; }

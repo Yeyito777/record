@@ -106,9 +106,10 @@ module Chat {
     // The same spot in the messages as they are now; of a message that is gone, the start of the next.
     pub Place again(Place s) {
         if (len(flow) == 0) { Place none; return none; }
+        if (s.id != 0 && s.id == Discord::sent_as) { s.id = Discord::sent; }
         int i = try find(s.id);
         if (i == len(flow)) { return try spot(i - 1, -1, s.col); }
-        if (try flow[i] != s.m) { return try spot(i, 0, s.col); }
+        if (try flow[i].id != s.id) { return try spot(i, 0, s.col); }
         Laid l = try Lay::laids[try lay(i)]; int best = -1;
         for (int k = 0; k < l.nlines; k++) {
             ChatRow r = try Lay::lines[l.line + k];

@@ -31,6 +31,7 @@ module Test {
         else if (s < 18) { try jumps(s); }
         else if (s < 24) { try clicks(s); }
         else if (s < 27) { try album(s); }
+        else if (s == 27) { try sends(); }
         else { try many(s); }
     }
 
@@ -209,10 +210,20 @@ module Test {
         }
     }
 
+    // The cursor stays on the row of a message while it goes from being sent to sent.
+    void sends() {
+        if (try Look::first()) { try Look::press("iours", 0); try Look::tap(Keys::ENTER, 0); try Look::press("n", Keys::CTRL); try Look::press("G", 0); k = 0; return; }
+        Message@ m = try App::chat.newest;
+        if (k == 0) { if (ChatCursor::at.m == m && try m.state == MESSAGE_SENDING) { k = 1; } return; }
+        if (try m.state != MESSAGE_SENT || !(try Look::shows("ours"))) { return; }
+        try Look::check(k == 1 && ChatCursor::at.id == try m.id && ChatCursor::at.part == PART_BODY, "the cursor stays on a message that has been sent");
+        try Look::next();
+    }
+
     // Two thousand messages, and what a frame costs then.
     void many(int s) {
         Channel@ c = App::chat;
-        if (s == 27) {
+        if (s == 28) {
             byte text[400];
             for (int i = 0; i < 2000; i++) {
                 int at = try Bytes::put(text, 0, "{\"id\":\""); at = try Bytes::put_number(text, at, try c.newest.id + 1000000L);
