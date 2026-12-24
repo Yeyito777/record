@@ -30,7 +30,7 @@ module Discord {
 
     // ---- being told ----
 
-    void tell(const byte[] what) { fill(notice, 0); copy(notice, what); notices++; Model::changed++; }
+    pub void tell(const byte[] what) { fill(notice, 0); copy(notice, what); notices++; Model::changed++; }
 
     // The last answer was a refusal: says so in Discord's own words, if it gave any.
     pub void refused(const byte[] what, int status, const Json1[] list, const byte[] src) {

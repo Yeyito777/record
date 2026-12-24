@@ -1,0 +1,70 @@
+// The short sounds around a call: somebody rings, comes, goes. They are mixed into what is
+// played (Sound::mix). assets/sounds.bin has them, made by tools/sounds.ts in this order.
+
+enum TuneKind { TUNE_MUTE, TUNE_UNMUTE, TUNE_DEAFEN, TUNE_UNDEAFEN, TUNE_RINGING, TUNE_CALLING, TUNE_JOIN, TUNE_LEAVE, TUNE_HUNG_UP, TUNE_STREAM, TUNE_STREAM_END }
+
+struct Tune {
+    TuneKind kind; int opus;
+    int at; int end;                // what is left of it in the file
+    float pcm[1920]; int n; int from;           // decoded pairs, and how many of them are played
+    int every; int left;            // pairs from one beginning to the next, 0 if it plays once; and until then
+    int until;                      // time_ms() after which it does not begin again
+}
+
+module Tunes {
+    byte all[262144]; int size;
+    byte one[1500];
+
+    int number(int at) { return try all[at] | try all[at + 1] << 8 | try all[at + 2] << 16 | try all[at + 3] << 24; }
+
+    // Plays it once, or again every so many ms for so long.
+    pub void play(TuneKind kind, int every, int how_long) {
+        try stop(kind);
+        if (size == 0) { size = asset_read("sounds.bin", all) catch { return; } }
+        int opus = opus_decoder() catch { return; }
+        Tune@ t = try new Tune;
+        try t.kind = kind; try t.opus = opus; try t.every = every * 48; try t.until = time_ms() + how_long;
+        try again(t);
+    }
+    void again(Tune@ t) {
+        int i = 4 + (int)(try t.kind) * 8;
+        try t.at = try number(i); try t.end = try number(i + 4); try t.n = 0; try t.from = 0; try t.left = try t.every;
+        opus_reset(try t.opus) catch { }
+    }
+    pub void once(TuneKind kind) { try play(kind, 0, 0); }
+
+    void drop(Tune@ t) { opus_close(try t.opus) catch { } try free t; }
+    pub void stop(TuneKind kind) { for (Tune@ t in Tune) { if (try t.kind == kind) { try drop(t); } } }
+    pub bool playing() { return count(Tune) > 0; }
+
+    // Adds the next `pairs` of all that play to dst.
+    pub void add(float[] dst, int pairs, int now) {
+        for (Tune@ t in Tune) {
+            int i = 0;
+            while (i < pairs) {
+                if (try t.from == try t.n && !(try more(t))) {
+                    if (try t.every == 0 || now - try t.until >= 0) { try drop(t); break; }
+                    int still = try t.left; int rest = pairs - i;       // silence until it begins again
+                    if (still > rest) { try t.left = still - rest; break; }
+                    if (still > 0) { i += still; }
+                    try again(t);
+                    continue;
+                }
+                int n = try t.n - try t.from; if (n > pairs - i) { n = pairs - i; }
+                int from = try t.from * 2;
+                for (int k = 0; k < n * 2; k++) { try dst[i * 2 + k] += try t.pcm[from + k]; }
+                try t.from += n; try t.left -= n; i += n;
+            }
+        }
+    }
+
+    bool more(Tune@ t) {
+        int at = try t.at;
+        if (at + 2 > try t.end) { return false; }
+        int n = try all[at] | try all[at + 1] << 8;
+        try t.at = at + 2 + n;
+        try t.from = 0;
+        try t.n = opus_decode(try t.opus, all, at + 2, n, t.pcm) catch 0;
+        return try t.n > 0;
+    }
+}

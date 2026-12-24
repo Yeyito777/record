@@ -1,0 +1,434 @@
+// The call we are in, one at most, and those that ring.
+//
+//     Phone::join(c)          goes into a voice channel or calls somebody; out of the call we were in
+//     Phone::leave()
+//     Phone::set_muted(on)    also set_deaf
+//
+// Discord is told over Live that we want to be in a channel, and says where its voice
+// server for that is; Rtc connects there. Discord moves calls between servers, and lines
+// are cut: as long as we are wanted in the channel, we go back into it.
+
+enum PhoneState { PHONE_OFF, PHONE_ASKING, PHONE_JOINING, PHONE_ON }
+
+const int PHONE_LINE = 0;               // of Rtc; the others are for streams
+
+module Phone {
+    pub PhoneState state;
+    pub Channel@ channel; pub Guild@ guild;
+    pub int since;                      // time_ms() when it began
+    pub bool been;                      // we were in it already
+    long place; long server;            // the channel; and what its voice server knows it by, the guild or the channel itself
+    bool asked; int asked_at; int not_before; int wanted_at; int tries; int on_at;
+    byte session[128]; byte token[256]; byte where[256];
+    bool has_session; bool has_server;
+    int login;                          // Live::joins when we asked: with another the voice server does not know us any more
+    bool rings;                         // nobody was there, so they are to be told
+    int gone_at; bool doubtful;         // the server let us go: is that because we were taken out of the call?
+    pub long ring_number;
+
+    // ---- wanting ----
+
+    pub bool in_call() { return state != PHONE_OFF; }
+
+    pub void join(Channel@ c) {
+        if (!alive(c) || !alive(Model::me) || (state != PHONE_OFF && channel == c)) { return; }
+        ChannelSort s = try c.sort;
+        if (s != SORT_DM && s != SORT_GROUP && s != SORT_VOICE) { return; }
+        if (s != SORT_VOICE && try c.npeople == 0) { try Discord::tell("There is nobody to call here."); return; }
+        try hang_up();
+        try to(c);
+        since = time_ms(); wanted_at = since; tries = 0; been = false;
+        rings = s != SORT_VOICE && try alone();
+        try stop_ringing(c);
+        try resize(there, 0);
+        state = PHONE_ASKING; asked = false; not_before = since;
+        if (guild == null) { try Regions::ask(); }
+        Model::changed++;
+    }
+
+    pub void leave() {
+        if (state == PHONE_OFF) { return; }
+        try hang_up();
+        try Tunes::once(TUNE_HUNG_UP);
+        try Live::voice(0, 0, false, false);
+    }
+
+    void to(Channel@ c) { channel = c; guild = try c.guild; place = try c.id; server = guild == null ? place : try guild.id; has_session = false; has_server = false; doubtful = false; }
+
+    void hang_up() {
+        if (state == PHONE_OFF) { return; }
+        try Sound::hush(PHONE_LINE);
+        try Rtc::close(PHONE_LINE);
+        try Sound::end(PHONE_LINE);
+        try Sound::unlisten();
+        try Tunes::stop(TUNE_CALLING);
+        state = PHONE_OFF; channel = null; guild = null; place = 0;
+        try Sound::rest();
+        Model::changed++;
+    }
+
+    // It is over, not by our wish.
+    void over(const byte[] why) {
+        try hang_up();
+        try Tunes::once(TUNE_HUNG_UP);
+        if (len(why) > 0) { try Discord::tell(why); }
+    }
+
+    // Asks for the call again: `out`: after leaving it, as otherwise Discord may see nothing to do.
+    void again(bool out, const byte[] why) {
+        tries++;
+        if (tries > 12) { try Live::voice(0, 0, false, false); try over(why); return; }
+        try Sound::hush(PHONE_LINE); try Rtc::close(PHONE_LINE); try Sound::end(PHONE_LINE);
+        if (out) { try Live::voice(0, 0, false, false); }
+        int wait = 250;
+        for (int i = 1; i < tries && wait < 5000; i++) { wait = wait * 2; }
+        state = PHONE_ASKING; asked = false; has_session = false; has_server = false; doubtful = false;
+        not_before = time_ms() + wait; wanted_at = not_before;
+        Model::changed++;
+    }
+
+    // ---- muted and deaf: also between calls ----
+
+    pub void set_muted(bool on) {
+        if (on == Sound::muted && !(Sound::deaf && !on)) { return; }
+        Sound::muted = on;
+        if (!on) { Sound::deaf = false; }               // who wants to be heard wants to hear, as with Discord's own
+        try told(on ? TUNE_MUTE : TUNE_UNMUTE);
+    }
+    pub void set_deaf(bool on) {
+        if (on == Sound::deaf) { return; }
+        Sound::deaf = on;
+        try told(on ? TUNE_DEAFEN : TUNE_UNDEAFEN);
+    }
+    void told(TuneKind tune) {
+        Model::changed++;
+        if (state == PHONE_OFF) { return; }
+        try Tunes::once(tune);
+        if (asked) { try Live::voice(server, place, Sound::muted, Sound::deaf); }
+    }
+
+    // ---- going on ----
+
+    pub void step() {
+        int now = time_ms();
+        try ring_step(now);
+        if (state != PHONE_OFF) {
+            if (!alive(channel)) { try Live::voice(0, 0, false, false); try over("The channel of the call is gone."); }
+            else { try call_step(now); }
+        }
+        if (state == PHONE_ON || try Tunes::playing()) { try Sound::play(now); } else { try Sound::rest(); }
+    }
+
+    // ms until there is something to do.
+    pub int due() { return state == PHONE_ON || try Tunes::playing() ? 5 : state != PHONE_OFF ? 20 : -1; }
+
+    void call_step(int now) {
+        if (state != PHONE_ASKING && login != Live::joins && Live::state == LIVE_ON) { tries = 0; try again(false, ""); return; }
+        if (state == PHONE_ASKING) {
+            if (!asked) {
+                if (now - not_before < 0 || (guild == null && !(try Regions::ready()))) { return; }
+                if (Live::state != LIVE_ON || Ready::busy) {
+                    if (now - wanted_at > 30000) { try over("The call was given up: there is no connection to Discord."); }
+                    return;
+                }
+                login = Live::joins;
+                try Live::voice(server, place, Sound::muted, Sound::deaf);
+                asked = true; asked_at = now;
+                return;
+            }
+            if (has_session && has_server) { try connect(now); return; }
+            if (now - asked_at > 10000) { try again(true, "Discord did not let us into the call."); }
+            return;
+        }
+        try Rtc::step();
+        RtcState line = try Rtc::state(PHONE_LINE);
+        if (line == RTC_ENDED) { try ended(now); return; }
+        if (doubtful) { doubtful = false; }
+        if (state == PHONE_JOINING) {
+            if (line == RTC_ON) { try entered(now); }
+            else if (now - asked_at > 10000) { try again(true, "The voice server did not answer."); }
+            return;
+        }
+        if (line != RTC_ON) {                   // it tries to go on with the same server by itself
+            if (now - on_at > 15000) { try again(false, "The call was cut."); }
+            return;
+        }
+        on_at = now;
+        if (tries > 0 && now - asked_at > 30000) { tries = 0; }
+        for (int i = 0; i < 200 && try Rtc::hear(PHONE_LINE); i++) {
+            Packet p = Rtc::it;
+            if (p.kind == SOUND) { try Sound::arrive(PHONE_LINE, p.ssrc, p.who, p.seq, p.stamp, Rtc::packet, p.n, now); }
+        }
+        try Sound::listen(PHONE_LINE, now);
+        try microphone(now);
+        try company();
+    }
+
+    void connect(int now) {
+        try Rtc::open(PHONE_LINE, server, place, session, token, where, false);
+        state = PHONE_JOINING; asked_at = now;
+        Model::changed++;
+    }
+
+    void entered(int now) {
+        state = PHONE_ON; on_at = now; asked_at = now;
+        Model::changed++;
+        if (been) { return; }
+        been = true; mic_said = false; since = now;
+        try resize(there, 0);
+        try look_around(false);
+        try Tunes::once(TUNE_JOIN);
+        if (rings && len(there) == 0) { try ring(); try Tunes::play(TUNE_CALLING, 2500, 15000); }
+        rings = false;
+    }
+
+    // The voice server ended it.
+    void ended(int now) {
+        int code = try Rtc::code(PHONE_LINE);
+        if (code == 4022) { try Live::voice(0, 0, false, false); try over("The call has ended."); return; }
+        if (code == 4017) { try Live::voice(0, 0, false, false); try over("This call needs a newer encryption than dc has."); return; }
+        if (code == 4014) {                     // taken out of the call, or it moves: news of the first comes at the same time
+            if (!doubtful) { doubtful = true; gone_at = now; return; }
+            if (now - gone_at < 700) { return; }
+            if (!(try listed())) { try over("You were disconnected from the call."); return; }
+        }
+        byte why[128];
+        int at = try Bytes::put(why, 0, "The call was cut");
+        if (code > 0) { at = try Bytes::put(why, at, " ("); at = try Bytes::put_number(why, at, code); at = try Bytes::put(why, at, ")"); }
+        try Bytes::put(why, at, ".");
+        try again(tries > 0, why);
+    }
+
+    // ---- who is there ----
+
+    long there[*];                              // the others that were in the call when we last looked
+
+    bool alone() { for (Voice@ v in Voice) { if (try v.channel == channel && try v.user != Model::me) { return false; } } return true; }
+    bool listed() { for (Voice@ v in Voice) { if (try v.channel == channel && try v.user == Model::me) { return true; } } return false; }
+
+    int looked;
+    void company() { if (Model::changed != looked) { looked = Model::changed; try look_around(true); } }
+
+    void look_around(bool aloud) {
+        int n = len(there); bool came = false; bool left = false;
+        for (Voice@ v in Voice) {
+            if (try v.channel != channel || try v.user == Model::me) { continue; }
+            long id = try v.user.id; bool known = false;
+            for (int i = 0; i < n && !known; i++) { known = try there[i] == id; }
+            if (!known) { try push(there, id); came = true; }
+        }
+        int kept = 0;
+        for (int i = 0; i < len(there); i++) {
+            long id = try there[i]; bool still = false;
+            for (Voice@ v in Voice) { if (try v.channel == channel && try v.user.id == id) { still = true; break; } }
+            if (still) { try there[kept] = id; kept++; } else { left = true; }
+        }
+        try resize(there, kept);
+        if (came) { try Tunes::stop(TUNE_CALLING); }
+        if (aloud && came) { try Tunes::once(TUNE_JOIN); } else if (aloud && left) { try Tunes::once(TUNE_LEAVE); }
+    }
+
+    // ---- the microphone, if it cannot be had ----
+
+    bool mic_said;
+    void microphone(int now) {
+        if (mic_said || Sound::muted || Sound::deaf || now - asked_at < 5000) { return; }
+        int m = mic_state();
+        if (m == MIC_OPEN || m == MIC_CLOSED) { return; }
+        mic_said = true;
+        try Discord::tell(m == MIC_REFUSED ? "dc may not use the microphone: others do not hear you." : m == MIC_GONE ? "There is no microphone: others do not hear you." : "The microphone does not answer: others do not hear you.");
+    }
+
+    // ---- ringing ----
+
+    // Rings the others of a private call.
+    void ring() {
+        byte body[512]; int at = try Bytes::put(body, 0, "{\"recipients\":[");
+        for (int i = 0; i < try channel.npeople; i++) { at = try Bytes::put(body, at, i == 0 ? "\"" : ",\""); at = try Bytes::put_number(body, at, try channel.people[i]); at = try Bytes::put(body, at, "\""); }
+        at = try Bytes::put(body, at, "]}");
+        try about_ringing(channel, "/call/ring", body, at);
+    }
+    void about_ringing(Channel@ c, const byte[] what, const byte[] body, int n) {
+        byte path[128];
+        int at = try Bytes::put(path, 0, "/api/v9/channels/");
+        at = try Bytes::put_number(path, at, try c.id);
+        try Bytes::put(path, at, what);
+        ring_number = try (try Api::ask(CALL_ASKED, "POST", path, body, n)).number;
+    }
+
+    // Does not want to answer.
+    pub void decline(Channel@ c) {
+        try stop_ringing(c);
+        if (!alive(c)) { return; }
+        byte body[64]; int at = try Bytes::put(body, 0, "{\"recipients\":[\"");
+        at = try Bytes::put_number(body, at, try Model::me.id);
+        at = try Bytes::put(body, at, "\"]}");
+        try about_ringing(c, "/call/stop-ringing", body, at);
+    }
+
+    void stop_ringing(Channel@ c) {
+        for (Ringing@ r in Ringing) { if (try r.channel == c && try !r.done) { try r.done = true; Model::changed++; } }
+        if (try caller() == null) { try Tunes::stop(TUNE_RINGING); }
+    }
+
+    // The channel that rings, or null.
+    pub Channel@ caller() { for (Ringing@ r in Ringing) { if (try !r.done && alive(try r.channel)) { return try r.channel; } } return null; }
+
+    void ring_step(int now) {
+        for (Ringing@ r in Ringing) {
+            if (!alive(try r.channel)) { try free r; continue; }
+            if (try !r.done && now - try r.since > 60000) { try stop_ringing(try r.channel); }
+        }
+        if (count(Ringing) == 0) { try Tunes::stop(TUNE_RINGING); }
+    }
+
+    // CALL_CREATE and CALL_UPDATE: who is in a private call, and whom it rings.
+    void call_news(Channel@ c, const Json1[] list, const byte[] src, int d, bool update) {
+        int states = try Json::get(list, src, d, "voice_states");
+        int one = try Json::first(list, states);
+        while (one != 0) { try Model::voice_in(null, c, list, src, one); one = try Json::next(list, one); }
+        int ringing = try Json::get(list, src, d, "ringing");
+        if (ringing == 0) { return; }
+        bool us = false;
+        one = try Json::first(list, ringing);
+        while (one != 0) { if (try Json::id(list, src, one) == try Model::me.id) { us = true; } one = try Json::next(list, one); }
+        if (!us) { try stop_ringing(c); return; }
+        for (Ringing@ r in Ringing) { if (try r.channel == c) { return; } }         // it rang already, once is enough
+        if (try c.muted || (state != PHONE_OFF && channel == c)) { return; }
+        Ringing@ r = try new Ringing;
+        try r.channel = c; try r.since = time_ms();
+        try Tunes::play(TUNE_RINGING, 5500, 30000);
+        Model::changed++;
+    }
+
+    // ---- news ----
+
+    pub void heard(const Json1[] list, const byte[] src, int t, int d) {
+        if (!alive(Model::me)) { return; }
+        if (try Json::is(list, src, t, "VOICE_STATE_UPDATE")) { if (try Json::id(list, src, try Json::get(list, src, d, "user_id")) == try Model::me.id) { try ours(list, src, d); } }
+        else if (try Json::is(list, src, t, "VOICE_SERVER_UPDATE")) { try server_news(list, src, d); }
+        else if (try Json::is(list, src, t, "CALL_CREATE") || try Json::is(list, src, t, "CALL_UPDATE") || try Json::is(list, src, t, "CALL_DELETE")) {
+            Channel@ c = try Model::channel(try Json::id(list, src, try Json::get(list, src, d, "channel_id")));
+            if (!alive(c)) { return; }
+            if (try Json::is(list, src, t, "CALL_DELETE")) {
+                if (try Json::yes(list, try Json::get(list, src, d, "unavailable"))) { return; }        // it comes back on another server
+                try stop_ringing(c);
+                for (Ringing@ r in Ringing) { if (try r.channel == c) { try free r; } }
+                for (Voice@ v in Voice) { if (try v.channel == c) { try Store::drop(try v.session); try free v; } }
+                Model::changed++;
+                if (state != PHONE_OFF && channel == c && been) { try over("The call has ended."); }
+            } else { try call_news(c, list, src, d, false); }
+        }
+    }
+
+    // Where Discord says that we are.
+    void ours(const Json1[] list, const byte[] src, int d) {
+        if (state == PHONE_OFF) { return; }
+        long at = try Json::id(list, src, try Json::get(list, src, d, "channel_id"));
+        byte which[128];
+        try Json::text(list, src, try Json::get(list, src, d, "session_id"), which, 0, 127);
+        bool same = has_session && try Bytes::length(which) == try Bytes::length(session) && try Bytes::same(which, 0, session, 0, try Bytes::length(which));
+        if (at == place) {
+            if (state == PHONE_ASKING) {
+                if (asked) { try copy(session, which); has_session = true; }
+            } else if (has_session && !same) { try over("You joined this call on another device."); return; }
+            else {                              // the web client of the same login may have changed it
+                Sound::muted = try Json::yes(list, try Json::get(list, src, d, "self_mute"));
+                Sound::deaf = try Json::yes(list, try Json::get(list, src, d, "self_deaf"));
+            }
+            return;
+        }
+        if (state == PHONE_ASKING) { return; }
+        if (at == 0) {
+            long g = try Json::id(list, src, try Json::get(list, src, d, "guild_id"));
+            if (g == 0 || g == server) { try over("You were disconnected from the call."); }
+            return;
+        }
+        Channel@ next = try Model::channel(at);
+        if (!same || !alive(next)) { try over("You joined a call on another device."); return; }
+        try Rtc::close(PHONE_LINE); try Sound::end(PHONE_LINE);        // somebody moved us
+        try to(next);
+        try copy(session, which); has_session = true;
+        try resize(there, 0); try look_around(false);
+        state = PHONE_ASKING; asked = true; asked_at = time_ms();
+        Model::changed++;
+    }
+
+    // Where the voice server of a call is.
+    void server_news(const Json1[] list, const byte[] src, int d) {
+        if (state == PHONE_OFF || !asked) { return; }
+        long whose = try Json::id(list, src, try Json::get(list, src, d, "guild_id"));
+        if (whose == 0) { whose = try Json::id(list, src, try Json::get(list, src, d, "channel_id")); }
+        if (whose != 0 && whose != server) { return; }
+        byte t[256]; byte w[256];
+        int nw = try Json::text(list, src, try Json::get(list, src, d, "endpoint"), w, 0, 255);
+        int nt = try Json::text(list, src, try Json::get(list, src, d, "token"), t, 0, 255);
+        if (nw == 0) { has_server = false; return; }                    // none for now: it will be said
+        bool known = has_server && nw == try Bytes::length(where) && try Bytes::same(where, 0, w, 0, nw) && nt == try Bytes::length(token) && try Bytes::same(token, 0, t, 0, nt);
+        try copy(where, w); try copy(token, t); has_server = true;
+        if (state != PHONE_ASKING && !known) { try Rtc::close(PHONE_LINE); try Sound::end(PHONE_LINE); try connect(time_ms()); }       // the call moves
+    }
+}
+
+struct Ringing { Channel@ channel; int since; bool done; }       // done: answered, declined or rung for long enough; kept so that it does not ring again
+
+module PhoneNews : Listeners(20) { void heard(const Json1[] list, const byte[] src, int t, int d) { try Phone::heard(list, src, t, d); } }
+
+// Whether ringing the others worked.
+module PhoneAnswers : Answers(20) {
+    bool answered(long number, int status, const Json1[] list, const byte[] src) {
+        if (number != Phone::ring_number) { return false; }
+        if (status < 200 || status >= 300) { try Discord::refused("The others are not rung", status, list, src); }
+        return true;
+    }
+}
+
+// Which voice servers are near, nearest first: private calls ask for one of them. They are asked for once.
+module Regions {
+    Http@ h; bool asking; bool done; int since; int got;
+    byte body[8192]; Json1 list[512]; JsonReader@ reader;
+    pub byte names[1024]; pub int n;            // as JSON: ["toronto","us-east"]
+
+    pub void ask() {
+        if (done || asking) { return; }
+        asking = true; since = time_ms(); got = 0;
+        start() catch { try end(); }
+    }
+    void start() {
+        h = try Hosts::open("latency.discord.media");
+        byte headers[512]; int at = try Bytes::put(headers, 0, "Accept: application/json\nUser-Agent: ");
+        at = try Agent::put(headers, at);
+        try Bytes::put(headers, at, "\n");
+        try Web::start(h, "GET", "/rtc", headers, 0L);
+    }
+    void end() { if (alive(h)) { Web::close(h) catch { } } h = null; asking = false; done = true; }
+
+    // Whether there is nothing to wait for.
+    pub bool ready() {
+        if (!asking) { return true; }
+        if (time_ms() - since > 3000) { try end(); done = false; return true; }        // the next call tries again
+        step() catch { try end(); }
+        return !asking;
+    }
+    void step() {
+        got += try Web::read(h, body, got, len(body));
+        HttpState s = try h.state;
+        if (s == HTTP_FAILED) { try end(); return; }
+        if (s != HTTP_DONE) { return; }
+        if (try h.status == 200) { try keep(); }
+        try end();
+    }
+    void keep() {
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, got);
+        if (!(try Json::parse(reader, body, list, len(list)))) { return; }
+        int at = 1; names[0] = '[';
+        int one = try Json::first(list, 1);
+        while (one != 0 && at < 900) {
+            byte name[64]; int k = try Json::text(list, body, try Json::get(list, body, one, "region"), name, 0, 63);
+            if (k > 0) { if (at > 1) { try names[at] = ','; at++; } at = try Json::put(names, at, name, 0, k); }
+            one = try Json::next(list, one);
+        }
+        try names[at] = ']'; n = at > 1 ? at + 1 : 0;
+    }
+}

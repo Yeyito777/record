@@ -277,6 +277,36 @@ module Live {
         fill(out, 0);                           // the token is in it
     }
 
+    // ---- calls: see Phone ----
+
+    // We want to be in this channel's call; server: the guild, or the channel itself for a private one. 0, 0: in none.
+    pub void voice(long server, long channel, bool muted, bool deaf) {
+        if (state != LIVE_ON) { return; }
+        try begin("{\"op\":4,\"d\":{\"guild_id\":");
+        if (channel != 0 && server != channel) { try add("\""); try add_number(server); try add("\""); } else { try add("null"); }
+        try add(",\"channel_id\":");
+        if (channel != 0) { try add("\""); try add_number(channel); try add("\""); } else { try add("null"); }
+        try add(muted ? ",\"self_mute\":true" : ",\"self_mute\":false"); try add(deaf ? ",\"self_deaf\":true" : ",\"self_deaf\":false");
+        try add(",\"self_video\":false,\"flags\":3");
+        if (channel != 0 && server == channel) {
+            if (Regions::n > 0) {
+                int end = 1;
+                while (try Regions::names[end] != ',' && try Regions::names[end] != ']') { end++; }
+                try add(",\"preferred_regions\":"); try Bytes::move(out, out_n, Regions::names, 0, Regions::n); out_n += Regions::n;
+                try add(",\"preferred_region\":"); try Bytes::move(out, out_n, Regions::names, 1, end - 1); out_n += end - 1;
+            } else { try add(",\"preferred_regions\":[\"automatic\"],\"preferred_region\":\"automatic\""); }
+        }
+        try add("}}");
+        try say();
+    }
+
+    // Asks who is in a private channel's call, if there is one; CALL_CREATE says it.
+    pub void call_of(Channel@ c) {
+        if (state != LIVE_ON) { return; }
+        try begin("{\"op\":13,\"d\":{\"channel_id\":\""); try add_number(try c.id); try add("\"}}");
+        try say();
+    }
+
     // ---- what we want to hear about ----
 
     // The channel on screen: its server then sends who types and who is there. null for none.

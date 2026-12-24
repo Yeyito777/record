@@ -194,14 +194,17 @@ module Model {
 
     // ---- voice ----
 
-    pub void voice_from(Guild@ g, const Json1[] list, const byte[] src, int v) {
+    pub void voice_from(Guild@ g, const Json1[] list, const byte[] src, int v) { try voice_in(g, null, list, src, v); }
+    // The same; `call` is the channel if it does not say, as in what tells of private calls.
+    pub void voice_in(Guild@ g, Channel@ call, const Json1[] list, const byte[] src, int v) {
         int inner = try Json::get(list, src, try Json::get(list, src, v, "member"), "user");
         User@ u = inner != 0 ? try user(list, src, inner) : null;
         if (u == null) { u = try someone(try Json::id(list, src, try Json::get(list, src, v, "user_id"))); }
         if (u == null) { return; }
         if (g == null) { g = try guild(try Json::id(list, src, try Json::get(list, src, v, "guild_id"))); }
         if (inner != 0) { try member_from(g, u, list, src, try Json::get(list, src, v, "member")); }
-        Channel@ c = try channel(try Json::id(list, src, try Json::get(list, src, v, "channel_id")));
+        int said = try Json::get(list, src, v, "channel_id");
+        Channel@ c = said == 0 ? call : try channel(try Json::id(list, src, said));
         Voice@ mine = null;
         for (Voice@ o in Voice) { if (try o.user == u && try o.guild == g) { mine = o; break; } }
         changed++;
