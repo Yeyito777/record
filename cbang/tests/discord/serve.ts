@@ -137,6 +137,7 @@ class Line extends EventTarget {
 const web = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
+  idleTimeout: 60,               // seconds; making a GIF can take a while
   tls: { key: Bun.file(`${dir}/../../data/key.pem`), cert: Bun.file(`${dir}/../../data/cert.pem`) },
   async fetch(request, bun) {
     const url = new URL(request.url);
