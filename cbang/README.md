@@ -9,6 +9,7 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 - `changeable/discord/`: Discord without a screen. `model` is what we know, `discord` what can be asked for.
   Calls: `phone` is the call we are in, `rtc` the lines to voice servers, `dave` the encryption between callers, `sound` what is heard and said, `tunes` the sounds of a call. Streams: `stream` is the one we watch, `frames` puts its pictures together.
   Our own stream: `show` asks for it, `capture` has what ffmpeg and PipeWire give (`assets/show.sh`), `film` sends it. The tests and the demo show a made-up picture; `tests/show.py` streams a real screen, a nested one with a sound server of its own.
+  `tests/two` has two copies of dc in one call, with nobody simulated but a guest: `tests/two/serve.ts` says what happens, `tests/lib-room.ts` passes on what they say. `ears` is the microphone and the speakers, which that test replaces by tones.
 - `changeable/ui/`: the screen. `app` puts the parts together and starts with how they meet.
 - `changeable/assets/roots.bin`: the trusted roots, written by `tools/roots`. `quiet.bin`: the weights of RNNoise, from the crate nnnoiseless, under the licence in `quiet-licence.txt`. `lib/widthtable.cbang` is written by `tools/widths`, `sounds.bin` by `tools/sounds.ts` from `../assets/sounds`.
 

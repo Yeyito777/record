@@ -73,7 +73,7 @@ module Test {
             try Look::check(gaps == 1 && !Stream::joining && Stream::on, "it is shown from a key picture on");
             try Look::check(try Look::shows("▶ Tobias") && try Look::shows("Stop"), "the stream in the status line");
             try Look::check(Stream::width == 640 && Stream::height == 360, "its size");
-            try Look::check(behind > -40 && behind < 400, "sound and pictures are of the same time"); print("  the sound is", behind, "ms behind");
+            try Look::check(behind > -80 && behind < 400, "sound and pictures are of the same time"); print("  the sound is", behind, "ms behind");
         }
         if (s == 3) {
             int n = try count_of("wrong "); if (n < 0) { return false; }

@@ -1,0 +1,9 @@
+// The microphone and the speakers, as Sound uses them. tests/two has made-up ones in their place.
+module Ears {
+    pub int state() { return mic_state(); }
+    pub void open(const byte[] name) { try mic_open(name); }
+    pub int waiting() { return mic_queued(); }
+    pub void read(float[] dst) { try mic_read(dst); }
+    pub void close() { mic_close(); }
+    pub void play(const float[] pairs) { audio_push(pairs); }
+}

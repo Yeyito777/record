@@ -1,0 +1,9 @@
+#!/bin/sh
+# A fake Discord with two accounts, and the second copy of dc, which has the other one. Usage: serve DIR
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); cb="$here/../../tools/cbang"; d=$(cd "$1/../.." && pwd)
+export DC_TEST_BEAT_MS=5000
+python3 "$here/../cert.py" "$1" discord.com gateway.discord.gg cdn.discordapp.com media.discordapp.net images-ext-1.discordapp.net images-ext-2.discordapp.net "*.discord.media" || exit 1
+rm -rf "$d/other" "$d/data"/film-*; mkdir -p "$d/other/data"
+cp -r "$d/changeable" "$d/binary" "$d/other/"
+export DC_ZONE="$("$here/../../tools/zone")" DC_CLOCK="$("$here/../../tools/clock")"
+exec "${BUN:-bun}" "$here/serve.ts" "$1" "$d" "$cb"

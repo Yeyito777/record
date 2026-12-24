@@ -270,7 +270,7 @@ module Sound {
         else if (now - steady_since > 20000) { steady_since = now; if (goal > 1920) { goal -= 480; } }
         for (int i = 0; i < 16 && queued < goal; i++) {
             try mix(ready, now);
-            audio_push(ready);
+            try Ears::play(ready);
             queued += BLOCK;
         }
         fed = true;
@@ -337,12 +337,12 @@ module Sound {
 
     // Reads the microphone, and opens it again if it went away.
     pub void listen(int line, int now) {
-        int m = mic_state();
+        int m = try Ears::state();
         if ((m == MIC_CLOSED || m == MIC_GONE) && (opened_at == 0 || now - opened_at > 2000)) {
             opened_at = now;
-            mic_open(device) catch { }
+            Ears::open(device) catch { }
         }
-        while (mic_queued() >= 960) { try mic_read(said); try hear(line, said); }
+        while (try Ears::waiting() >= 960) { try Ears::read(said); try hear(line, said); }
     }
-    pub void unlisten() { mic_close(); opened_at = 0; open = false; nbefore = 0; quiet = 0; }
+    pub void unlisten() { try Ears::close(); opened_at = 0; open = false; nbefore = 0; quiet = 0; }
 }

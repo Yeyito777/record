@@ -1,0 +1,89 @@
+// One of two copies of dc that talk to each other: see serve.ts, which says what to do ("TEST_DO") and looks at what
+// each tells of itself. The one that ./test starts prints how it went.
+module Test {
+    byte order[512]; int norder; int told_at; int start; bool first; byte word[128];
+    byte film[8388608]; int nfilm; int many; int ncut; int part; int series;          // the pictures that we watch, for ffmpeg to decode: film-SERIES-PART
+    int got; int gaps; int last_at; int longest; int guest; long real; long stood; byte line[4096]; int n;
+
+    pub void begin() { first = try Look::known("role") == 0; Ears::tone = try Ears::hz(first ? 0 : 1); start = time_ms(); }
+
+    void afresh() { got = 0; gaps = 0; last_at = 0; longest = 0; guest = 0; stood = 0; try Ears::begin(); }
+    void reset() { try afresh(); nfilm = 0; series++; many = 0; part = 0; }
+    void cut() {
+        ncut = many;
+        if (nfilm == 0) { return; }
+        byte name[64]; int k = try Bytes::put(name, 0, "film-"); k = try Bytes::put_number(name, k, series); k = try Bytes::put(name, k, "-"); try Bytes::put_number(name, k, 1000 + part);
+        try file_write_later(name, film, nfilm); nfilm = 0; part++;
+    }
+    pub void look() {
+        int now = time_ms();
+        if (got > 0 && Stream::on && now - last_at > longest) { longest = now - last_at; }
+        while (try Stream::next()) {
+            if (Stream::gap) { gaps++; }
+            got++; last_at = now;
+            if (nfilm + Stream::n > 1000000) { try cut(); }
+            try Bytes::move(film, nfilm, Stream::unit, 0, Stream::n); nfilm += Stream::n; many++;
+        }
+    }
+
+    pub void asked(const byte[] what, int k) { fill(order, 0); try Bytes::move(order, 0, what, 0, k); norder = k; }
+    bool begins(const byte[] with) { return norder >= len(with) && try Bytes::same(order, 0, with, 0, len(with)); }
+    void obey() {
+        if (norder == 0) { return; }
+        if (try begins("/")) {
+            fill(line, 0); try Bytes::move(line, 0, order, 0, norder); norder = 0;
+            try Prompt::focus(false); try Look::press(line, 0); try Look::tap(Keys::ENTER, 0); return;
+        }
+        if (try begins("join")) { try Phone::join(try Model::channel(try Look::known("place"))); }
+        if (try begins("reset")) { try reset(); }
+        if (try begins("count")) { try afresh(); }
+        if (try begins("cut")) { try cut(); }
+        if (try begins("print ")) { try Bytes::move(order, 0, order, 6, norder - 6); try order[norder - 6] = 0; print(" ", order); }
+        if (try begins("right ")) { Look::good++; }
+        if (try begins("wrong ")) { Look::bad++; try Bytes::move(order, 0, order, 6, norder - 6); try order[norder - 6] = 0; print("WRONG:", order); }
+        if (try begins("end")) { try Look::done(); }
+        norder = 0;
+    }
+
+    void put(const byte[] name, long v) { n = try Bytes::put(line, n, n > 1 ? ",\"" : "\""); n = try Bytes::put(line, n, name); n = try Bytes::put(line, n, "\":"); n = try Bytes::put_number(line, n, v); }
+    void put_text(const byte[] name, const byte[] v) { n = try Bytes::put(line, n, ",\""); n = try Bytes::put(line, n, name); n = try Bytes::put(line, n, "\":"); n = try Json::put(line, n, v, 0, try Bytes::length(v)); }
+    void put_secret(const byte[] name, int k) {
+        byte code[32]; byte hex[65];
+        if (try Mls::epoch(k) > 0) { try Mls::authenticator(k, code); for (int i = 0; i < 64; i++) { int v = (try code[i / 2] >> (i % 2 == 0 ? 4 : 0)) & 15; try hex[i] = (byte)(v < 10 ? '0' + v : 'a' + v - 10); } }
+        try put_text(name, hex);
+    }
+    void tell() {
+        n = try Bytes::put(line, 0, "{");
+        try put("order", done_orders); try put("phone", (int)Phone::state); try put("there", len(Phone::there)); try put("streaming", streams());
+        try put("epoch", try Mls::epoch(PHONE_LINE)); try put_secret("secret", PHONE_LINE); try put("epoch1", try Mls::epoch(STREAM_LINE)); try put_secret("secret1", STREAM_LINE); try put("epoch2", try Mls::epoch(SHOW_LINE)); try put_secret("secret2", SHOW_LINE);
+        try put("all", Ears::all); try put("a", Ears::heard[0]); try put("b", Ears::heard[1]); try put("tone", Ears::heard[2]); try put("aholes", Ears::holes[0]); try put("bholes", Ears::holes[1]); try put("toneholes", Ears::holes[2]);
+        try put("show", (int)Show::state); try put("shown", Show::seen ? 1 : 0); try put("showtries", Show::tries); try put("sent", Film::pictures);
+        try put("stream", (int)Stream::state); try put("streamtries", Stream::tries); try put("calltries", Phone::tries); try put("pictures", got); try put("cut", ncut); try put("gaps", gaps); try put("longest", longest); try put("width", Stream::width); try put("series", series);
+        try put("lost", Frames::lost); try put("repaired", Frames::repaired); try put("undone", Stream::bad); try put("refused", Dave::refused); try put("bad", Rtc::bad); try put("guest", guest); try put("stood", stood); try put("missed", Sound::lost); try put("dry", Sound::dry);
+        try put_text("notice", App::notice);
+        n = try Bytes::put(line, n, "}");
+        try Api::ask(CALL_OTHER, "POST", "/api/v9/test/says", line, n);
+    }
+    int streams() { int k = 0; for (Voice@ v in Voice) { if (try v.channel == Phone::channel && try v.streaming && try v.user != Model::me) { k++; } } return k; }
+    int done_orders;
+
+    pub void step() {
+        int now = time_ms(); long is = try utc_ms();
+        if (real != 0) { long by = is - real; if (by > 40) { stood += by; } }       // how long this computer held us up; time_ms() leaves such holes out
+        real = is;
+        if (now - start > 150000) { Look::bad++; print("WRONG: nobody ended it"); try Look::picture(); try Look::done(); return; }
+        if (Live::state != LIVE_ON || Ready::busy) { return; }
+        if (try Sound::speaking(try Look::known("third"))) { guest++; }
+        if (norder > 0) { try obey(); done_orders++; }
+        if (now - told_at > 150 && try Api::waiting() == 0) { told_at = now; try tell(); }
+    }
+}
+module Orders : Listeners(99) {
+    byte text[512];
+    void heard(const Json1[] list, const byte[] src, int t, int d) {
+        if (try Json::is(list, src, t, "TEST_DO")) { int k = try Json::text(list, src, try Json::get(list, src, d, "what"), text, 0, 500); try Test::asked(text, k); }
+    }
+}
+module Eyes : Works(15) { void begin() { } void step() { try Test::look(); } int due() { return -1; } }       // before LiveView takes them
+void init() { try file_write("settings.json", "{}", 2); try Look::begin("two:", 120, 40); try Test::begin(); }
+void tick() { try App::step(); try Test::step(); }

@@ -150,7 +150,8 @@ export class Shown {
   private spreads: number[] = []; private behind: { film: number[]; sound: number[] } = { film: [], sound: [] };
   private all: Buffer[] = []; private readonly parts = new Map<number, { body: Buffer; stamp: number; end: boolean; at: number }>();
   private next = -1; private newest = -1; private order = -1; private begun = false; private lastStamp = -1; private lastSound = -1; private asked = 0; private count = 0; private full = 0;
-  private readonly missing = new Map<number, number>(); private timer: ReturnType<typeof setInterval> | null = null;
+  /** Packets that did not come: when it was noticed, or asked for them last, and how often. */
+  private readonly missing = new Map<number, { at: number; asked: number }>(); private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(readonly me: string, id: string, viewer: string, before: Shown | null) {
     this.server = new VoiceServer(me, String(BigInt(id) - 1n)); this.wrong = before?.wrong ?? [];
@@ -198,7 +199,7 @@ export class Shown {
     if (this.newest < 0) { this.newest = seq; this.next = seq; }
     seq = this.newest + (((seq - this.newest) << 16) >> 16);
     if (seq < this.next || this.parts.has(seq)) { if (again) this.missing.delete(seq); return; }
-    for (let i = this.newest + 1; i < seq; i++) this.missing.set(i, 0);
+    for (let i = this.newest + 1; i < seq; i++) this.missing.set(i, { at: 0, asked: 0 });
     this.newest = Math.max(seq, this.newest); this.missing.delete(seq);
     this.parts.set(seq, { body: Buffer.from(body), stamp: head.readUInt32BE(4), end: head[1]! > 127, at: performance.now() });
     this.take();
@@ -232,7 +233,7 @@ export class Shown {
   }
   private step(): void {
     const now = performance.now(); const ask: number[] = [];
-    for (const [seq, at] of this.missing) if (now - at > 60) { ask.push(seq); this.missing.set(seq, now); }
+    for (const [seq, m] of this.missing) if (now - m.at > 60) { ask.push(seq); m.at = now; m.asked++; }
     while (ask.length > 0) {
       const first = ask.shift()!; let more = 0; while (ask.length > 0 && ask[0]! - first <= 16) more |= 1 << (ask.shift()! - first - 1);
       this.send(Buffer.concat([u8(0x81), u8(205), u16(3), u32(1), u32(this.film), u16(first & 0xffff), u16(more)]));
@@ -263,6 +264,6 @@ export class Shown {
   async tell(decode: boolean): Promise<string> {
     const mid = (l: number[]) => l.length ? Math.round([...l].sort((a, b) => a - b)[l.length >> 1]!) : -1;
     const decoded = decode ? await this.decoded() : `pictures ${this.pictures}`;
-    return `keys ${this.keys}, lost ${this.lost}, repeats ${this.repeats}, sounds ${this.sounds}, jumps ${this.jumps}, silences ${this.silences}, reports ${this.reports}, ${decoded}, spread ${mid(this.spreads)}, keywait ${Math.max(-1, ...this.waited)}, filmbehind ${mid(this.behind.film)}, soundbehind ${mid(this.behind.sound)}, missing ${this.missing.size}, bytes ${this.all.reduce((n, b) => n + b.length, 0)}, wrong ${this.wrong.length} ${this.wrong[0] ?? ""}`;
+    return `keys ${this.keys}, lost ${this.lost}, repeats ${this.repeats}, sounds ${this.sounds}, jumps ${this.jumps}, silences ${this.silences}, reports ${this.reports}, ${decoded}, spread ${mid(this.spreads)}, keywait ${Math.max(-1, ...this.waited)}, filmbehind ${mid(this.behind.film)}, soundbehind ${mid(this.behind.sound)}, missing ${[...this.missing.values()].filter((m) => m.asked > 4).length}, bytes ${this.all.reduce((n, b) => n + b.length, 0)}, wrong ${this.wrong.length} ${this.wrong[0] ?? ""}`;
   }
 }

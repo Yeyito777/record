@@ -1,0 +1,32 @@
+// In place of the microphone and the speakers: we hear a tone of our own, and listen for those of the others.
+// It is looked for in pieces of 20 ms.
+module Ears {
+    bool on; int since; long given; double turned;
+    pub int tone;                                   // in Hz: what we say
+    const double TURN = 6.283185307179586;
+
+    pub int state() { return on ? MIC_OPEN : MIC_CLOSED; }
+    pub void open(const byte[] name) { on = true; since = time_ms(); given = 0; }
+    pub void close() { on = false; }
+    pub int waiting() { if (!on) { return 0; } long n = (long)(time_ms() - since) * 48L - given; if (n > 48000) { given += n - 48000; n = 48000; } return (int)n; }
+    pub void read(float[] dst) { for (int i = 0; i < len(dst); i++) { try dst[i] = (float)(sin(turned) * 0.15); turned += TURN * tone / 48000.0; } if (turned > 1000000) { turned = 0; } given += len(dst); }
+
+    const int TONES = 3;
+    pub int hz(int k) { return k == 0 ? 700 : k == 1 ? 1100 : 440; }        // what A and B say, and what plays on the computer of whoever shows a stream
+    pub int all; pub int heard[TONES]; pub int holes[TONES]; bool been[TONES];      // pieces: all; with this tone; without it, since it was first heard
+    float last[960]; int nlast;
+
+    pub void begin() { all = 0; for (int i = 0; i < TONES; i++) { try heard[i] = 0; try holes[i] = 0; try been[i] = false; } }
+    pub void play(const float[] pairs) {
+        audio_push(pairs);
+        for (int i = 0; i * 2 + 1 < len(pairs) && nlast < 960; i++) { try last[nlast] = (try pairs[i * 2] + try pairs[i * 2 + 1]) / 2; nlast++; }
+        if (nlast < 960) { return; }
+        nlast = 0; all++;
+        for (int k = 0; k < TONES; k++) {
+            double re = 0; double im = 0; double by = TURN * try hz(k) / 48000.0;
+            for (int i = 0; i < 960; i++) { double w = try last[i] * (0.5 - 0.5 * cos(TURN * i / 960.0)); re += w * cos(by * i); im += w * sin(by * i); }
+            double size = sqrt(re * re + im * im) / 240;            // 1 for a tone as loud as can be
+            if (size > 0.03) { try heard[k] += 1; try been[k] = true; } else if (try been[k]) { try holes[k] += 1; }
+        }
+    }
+}

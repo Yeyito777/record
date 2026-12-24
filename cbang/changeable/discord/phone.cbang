@@ -236,7 +236,7 @@ module Phone {
     bool mic_said;
     void microphone(int now) {
         if (mic_said || Sound::muted || Sound::deaf || now - asked_at < 5000) { return; }
-        int m = mic_state();
+        int m = try Ears::state();
         if (m == MIC_OPEN || m == MIC_CLOSED) { return; }
         mic_said = true;
         try Discord::tell(m == MIC_REFUSED ? "dc may not use the microphone: others do not hear you." : m == MIC_GONE ? "There is no microphone: others do not hear you." : "The microphone does not answer: others do not hear you.");

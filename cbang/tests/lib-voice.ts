@@ -1,7 +1,7 @@
 // A voice server of Discord's with other people in it, for tests and for the demo. It speaks as
 // the real one does: a WebSocket (wss://...discord.media/?v=8) and packets over UDP, and it lets
 // people come and go, with the group they agree on their secrets in (../changeable/discord/dave.cbang).
-// The others are `davey`; only one client can be connected.
+// The others are `davey`; only one client can be connected. (lib-room.ts puts several of these together, one for each client.)
 import { createSocket, type RemoteInfo } from "node:dgram";
 import { randomBytes } from "node:crypto";
 import { adding, davey, removing, sender, u16, u32, u8, vec } from "./lib-dave";
@@ -29,11 +29,30 @@ function chacha(key: Uint32Array, nonce: number[], count: number, data: Buffer):
   }
   return out;
 }
-const number = (b: Buffer) => { let v = 0n; for (let i = b.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(b[i]!); return v; };
+/** Poly1305, in 13 bits at a time: the products of ten of them still fit a double exactly. */
 function poly(key: Buffer, data: Buffer): Buffer {
-  const p = (1n << 130n) - 5n; const r = number(key.subarray(0, 16)) & 0x0ffffffc0ffffffc0ffffffc0fffffffn; let h = 0n;
-  for (let at = 0; at < data.length; at += 16) { const b = data.subarray(at, at + 16); h = ((h + number(b) + (1n << BigInt(8 * b.length))) * r) % p; }
-  let t = (h + number(key.subarray(16, 32))) & ((1n << 128n) - 1n); const out = Buffer.alloc(16);
+  const split = (b: Buffer, at: number, n: number, out: Float64Array) => {
+    let bits = 0, some = 0, j = 0; out.fill(0);
+    for (let i = 0; i < 17; i++) { some |= (i < n ? b[at + i]! : i === n ? 1 : 0) << bits; bits += 8; while (bits >= 13) { out[j++] = some & 8191; some >>>= 13; bits -= 13; } }
+    out[j] = some;
+  };
+  const clamped = Buffer.from(key.subarray(0, 16)); for (const i of [3, 7, 11, 15]) clamped[i]! &= 15; for (const i of [4, 8, 12]) clamped[i]! &= 252;
+  const r = new Float64Array(11), m = new Float64Array(11), h = new Float64Array(10), sum = new Float64Array(10);
+  split(clamped, 0, 16, r); r[9]! -= 2048;                       // the 1 that split puts after them, which is only for what is hashed
+  for (let at = 0; at < data.length; at += 16) {
+    split(data, at, Math.min(16, data.length - at), m);
+    for (let i = 0; i < 10; i++) h[i]! += m[i]!;
+    let over = 0;
+    for (let i = 0; i < 10; i++) {
+      let v = over; for (let j = 0; j < 10; j++) v += h[j]! * (j <= i ? r[i - j]! : 5 * r[i + 10 - j]!);
+      over = Math.floor(v / 8192); sum[i] = v - over * 8192;
+    }
+    sum[0]! += over * 5; over = Math.floor(sum[0]! / 8192); sum[0]! -= over * 8192; sum[1]! += over;
+    h.set(sum);
+  }
+  let whole = 0n; for (let i = 9; i >= 0; i--) whole = whole * 8192n + BigInt(h[i]!);
+  let pad = 0n; for (let i = 31; i >= 16; i--) pad = (pad << 8n) | BigInt(key[i]!);
+  let t = (whole % ((1n << 130n) - 5n) + pad) & ((1n << 128n) - 1n); const out = Buffer.alloc(16);
   for (let i = 0; i < 16; i++) { out[i] = Number(t & 255n); t >>= 8n; }
   return out;
 }
@@ -50,7 +69,7 @@ function cipher(key: Buffer, count: Buffer) {
 }
 
 /** Where a commit that is followed by a welcome ends. */
-function commitSize(b: Buffer): number {
+export function commitSize(b: Buffer): number {
   let at = 4;
   const skip = () => { const kind = b[at]! >> 6; const n = kind === 0 ? b[at]! & 63 : kind === 1 ? b.readUInt16BE(at) & 0x3fff : b.readUInt32BE(at) & 0x3fffffff; at += [1, 2, 4][kind]! + n; };
   skip(); at += 13; skip(); at += 1; skip();                       // group, epoch and sender, extra, what it is, proposals
@@ -78,13 +97,17 @@ export class VoiceServer {
   ws: any = null; ssrc = 0; key = Buffer.alloc(32); back: RemoteInfo | null = null; inside = false; leaf = 0; pack = Buffer.alloc(0);
   session = ""; token = ""; beatMs = Number(process.env.DC_TEST_BEAT_MS ?? 1000); deaf = false; refuse = false;
   /** Every message since the last connection that was not a resumption, to send again what was missed. */
-  private sent: Array<{ seq: number; data: string | Buffer }> = []; private seq = 0; private count = 0; private transition = 1; private nextSsrc = 1000; private turned = 0;
+  private sent: Array<{ seq: number; data: string | Buffer }> = []; private seq = 0; private count = 0; private transition = 1; nextSsrc = 1000; private turned = 0;
   private waiting: Array<{ match: (op: number, d: any) => boolean; done: (d: any) => void }> = [];
   heard: (opus: Buffer, person: Person | null, seq: number, stamp: number) => void = () => {};
   events: (what: string, detail?: any) => void = () => {};
   /** A report of the client's on what arrived (RTCP). */
   reported: (b: Buffer) => void = () => {};
   speaking = 0;
+  /** Who else is there, if not only `people`; what the client says; and its packets, which are then only passed on: the readable head and the rest. */
+  others: () => Array<{ id: string; ssrc: number }> = () => this.people;
+  said: (op: number, d: any) => void = () => {};
+  passed: ((head: Buffer, body: Buffer) => void) | null = null;
   /** Where it may send pictures of its own, what it began with, and a packet with a part of one: head and body. */
   allotted: any[] = []; began: any = null; private films = 0; filmed: ((head: Buffer, body: Buffer) => void) | null = null;
   random: (n: number) => number = (n) => Math.floor(Math.random() * n);
@@ -120,12 +143,12 @@ export class VoiceServer {
       if (d.data.mode !== "aead_xchacha20_poly1305_rtpsize" || d.data.port !== this.back?.port || d.data.address !== "127.0.0.1") throw new Error("a wrong selection: " + data);
       this.key = randomBytes(32);
       this.say(4, { audio_codec: "opus", mode: d.data.mode, secret_key: [...this.key], media_session_id: "m", dave_protocol_version: this.version });
-      this.say(11, { user_ids: [this.me, ...this.people.map((p) => p.id)] });
-      for (const p of this.people) this.say(5, { speaking: 0, delay: 0, ssrc: p.ssrc, user_id: p.id });
+      this.say(11, { user_ids: [this.me, ...this.others().map((p) => p.id)] });
+      for (const p of this.others()) this.say(5, { speaking: 0, delay: 0, ssrc: p.ssrc, user_id: p.id });
       if (this.version) this.bytes(25, sender);
       this.events("selected");
     } else if (op === 5) { if (d.ssrc !== this.ssrc) throw new Error("another's ssrc"); this.speaking = d.speaking; }
-    this.arrived(op, d);
+    this.arrived(op, d); this.said(op, d);
   }
   private binary(op: number, b: Buffer): void { if (op === 26) this.pack = Buffer.from(b); }
   private identify(ws: any, d: any): void {
@@ -143,6 +166,10 @@ export class VoiceServer {
     }
     if (b.length === 8) { this.events("kept"); return; }
     if (!this.back || from.port !== this.back.port) return;
+    if (this.passed) {
+      const head = b[1]! >= 200 && b[1]! <= 207 ? 8 : b[0]! & 16 ? 16 : 12; const body = cipher(this.key, b.subarray(-4)).open(b.subarray(0, head), b.subarray(head, -4), this.films++ % 8 !== 0);
+      if (body) this.passed(Buffer.from(b.subarray(0, head)), body); else this.events("badPacket"); return;
+    }
     if (b[1]! >= 200 && b[1]! <= 207) { const text = cipher(this.key, b.subarray(-4)).open(b.subarray(0, 8), b.subarray(8, -4)); if (text) this.reported(Buffer.concat([b.subarray(0, 8), text])); else this.events("badPacket"); return; }
     if (this.filmed && (b[1]! & 127) !== 120) { const body = cipher(this.key, b.subarray(-4)).open(b.subarray(0, 16), b.subarray(16, -4), this.films++ % 8 !== 0); if (body) this.filmed(b.subarray(0, 16), body); else this.events("badPacket"); return; }
     const body = cipher(this.key, b.subarray(-4)).open(b.subarray(0, 12), b.subarray(12, -4));

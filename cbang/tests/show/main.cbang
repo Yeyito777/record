@@ -67,7 +67,7 @@ module Test {
         }
         if (s == 6) {
             if (!(try told_after(3500))) { return false; }
-            try Look::check(try count_of("wrong ") == 0 && try count_of("repeats ") > 50 && try count_of("missing ") < 40, "what gets lost is sent again");
+            try Look::check(try count_of("wrong ") == 0 && try count_of("repeats ") > 50 && try count_of("missing ") < 10, "what gets lost is sent again");
         }
         if (s == 7) { return Show::tries > 0; }
         if (s == 8) { if (Show::state != SHOW_ON || !(try told_after(2500))) { return false; } try Look::check(Show::seen && try count_of("wrong ") == 0 && try count_of("pictures ") > 15, "back after its server forgot us"); }
