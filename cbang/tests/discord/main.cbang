@@ -1,6 +1,6 @@
 // The whole of discord/ against the fake Discord: joining, reading, writing, and every way of being cut off.
 module Test {
-    int good; int bad; int stage; int since; bool entered;
+    int good; int bad; int stage; int since; bool entered; bool entered_away;
     byte truth[4096]; int ntruth;
     byte words[4096]; int nwords; byte raw[262144]; Json1 parts[20000]; JsonReader@ reader;
     Channel@ big; Channel@ direct; Message@ mine; Channel@ away; int had; int resumed; int joined; long latest;
@@ -251,8 +251,18 @@ module Test {
             try trick("leave");
             try next();
         } else if (stage == 18) {
+            if (first) { Live::away_ms = 300; }
             Guild@ g = try Model::guild(try known("left"));
             if (alive(g)) { return; }
+            if (!entered_away && !Live::told_away) { return; }          // with the next heartbeat
+            if (!entered_away) {
+                entered_away = true; Live::away_ms = 60000; try Live::touch();
+                try check(!Live::told_away, "somebody is there again");
+                Discord::notices = 0; try Api::ask(CALL_EDIT, "POST", "/api/v9/test/away", "", 0);
+                return;
+            }
+            if (Discord::notices == 0) { return; }
+            try check(try Bytes::is(Discord::notice, 0, try Bytes::length(Discord::notice), "Edit failed: away no yes no"), "Discord is told when nobody is there, and when somebody is");
             try same(count(Guild), try known("servers") - 1, "left a server");
             try check(try rows_left(), "nothing of it is left");
             try trick("logout");

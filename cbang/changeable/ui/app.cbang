@@ -113,6 +113,7 @@ module App {
         while (!(try Clipboard::busy())) {               // until p has its text, what was typed after it waits
             Input e = try Keys::next();
             if (e.kind == IN_NONE) { break; }
+            if (e.kind == IN_KEY || e.kind == IN_PASTE || e.kind == IN_MOUSE) { try Live::touch(); }
             input(e) catch (wrong) { try failed("a key", wrong); }
         }
         int now = time_ms();

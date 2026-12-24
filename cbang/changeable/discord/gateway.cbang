@@ -135,6 +135,7 @@ module Live {
             unanswered = true;
             beat_at = now + beat_every;
             try beat();
+            if (!told_away && try away()) { try say_presence(); }
         }
         try names();
         for (int i = 0; i < 200 && alive(w); i++) {
@@ -228,9 +229,18 @@ module Live {
         try add_text(presence);
         try add(",\"since\":0,\"activities\":");
         try add_quote();
-        try add(",\"afk\":false}}");
+        try add_away();
+        try add("}}");
         try say();
     }
+
+    // Whether nobody is at this dc: only then does Discord send messages to the phone.
+    pub int away_ms;                            // 0: ten minutes
+    int touched; pub bool told_away;
+    pub void touch() { touched = time_ms(); if (told_away && !Api::looks) { try say_presence(); } }
+    bool away() { return time_ms() - touched > (away_ms > 0 ? away_ms : 600000); }
+    void add_away() { told_away = Api::looks || try away(); try add(told_away ? ",\"afk\":true" : ",\"afk\":false"); }
+
     void add_quote() {
         if (quote[0] == 0 && quote_emoji[0] == 0) { try add("[]"); return; }
         try add("[{\"name\":\"Custom Status\",\"type\":4,\"state\":");
@@ -272,7 +282,8 @@ module Live {
         try add_text(presence);
         try add(",\"since\":null,\"activities\":");
         try add_quote();
-        try add(",\"afk\":false}}}");
+        try add_away();
+        try add("}}}");
         try say();
         fill(out, 0);                           // the token is in it
     }

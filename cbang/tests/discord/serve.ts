@@ -14,6 +14,7 @@ let deaf = false;               // heartbeats go unanswered
 let refuse: Array<() => Response> = [];   // what the next requests for messages get
 let connections = 0;
 let missed = false;
+const aways: boolean[] = [];    // what we were told of somebody being there, each time it changed
 let line: (FakeGatewaySocket & { ws: any }) | null = null;
 
 let firm = false;               // the next change of a mute is refused
@@ -98,6 +99,7 @@ const tricks: Record<string, () => Response | Promise<Response> | void> = {
   forbid: () => { refuse = [() => json({ message: "Missing Access", code: 50001 }, 403)]; },
   broken: () => { refuse = [1, 2].map(() => () => new Response("<html>bad gateway</html>", { status: 502 })); },
   logout: () => line?.serverClose(4004, "Authentication failed."),
+  away: () => json({ message: "away" + aways.map((each) => each ? " yes" : " no").join("") }, 400),
   acks: () => json({ message: `acks ${server.requests.filter((r) => r.endsWith("/ack")).length}, lines ${connections}` }, 400),
   holds: () => { held_back = new Promise((done) => { let_go = done; }); },
   lets: () => { let_go(); },
@@ -230,6 +232,7 @@ const web = Bun.serve({
       if (ws.data.voice) { try { ws.data.voice.message(ws, text); } catch (e) { console.error("voice:", e); ws.close(4001); } return; }
       const payload = JSON.parse(String(text));
       if (payload.op === 2) calls.login();
+      if (payload.op === 3 && payload.d.afk !== aways.at(-1)) aways.push(payload.d.afk);
       if (payload.op === 4) { calls.request(payload.d); return; }
       if (payload.op === 18 || payload.op === 21 || payload.op === 22) { calls.show(payload.op, payload.d); return; }
       if (payload.op === 19 || payload.op === 20) { calls.watch(payload.op, payload.d.stream_key); return; }
