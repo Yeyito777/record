@@ -13,7 +13,8 @@ const int SHOW_LINE = 2;                // of Rtc
 
 module Show {
     pub ShowState state; pub bool on; pub Channel@ channel;
-    pub bool seen;                      // pictures went out: it is a stream now
+    pub bool seen;                      // there were pictures for whoever watches: it is a stream now
+    bool alone;                         // nobody watches yet, so there is no key to encrypt them with
     byte name[128]; long guild; long server; long place; byte token[256]; byte where[256]; byte session[128];
     bool has_place; bool has_server; bool asked; int asked_at; int not_before; int wanted_at; int on_at; int began;
     pub int tries;                      // to get it back, since it last went well
@@ -127,7 +128,7 @@ module Show {
     float pairs[1920]; byte opus[1500];
 
     void start(int now) {
-        try Film::begin();
+        try Film::begin(); alone = false;
         try System::random(r, 0, 8);
         film_base = try get_int(r, 0); sound_stamp = try get_int(r, 4);
         has_film = false; seen_any = false; has_sound = false; quiet = 1000; told_at = now; sound_packets = 0; sound_bytes = 0; sound_time = now;
@@ -145,15 +146,17 @@ module Show {
             if (late - quickest < 0) { quickest = late; }
             if (late - film_quick < 0) { film_quick = late; }
             if (now - quick_until >= 0) { film_quick = quickest; quickest = late; quick_until = now + 3000; }     // of the last seconds: clocks drift, and beginnings are odd
+            if (!seen) { seen = true; opened_at = now; try Tunes::once(TUNE_STREAM); }
+            if (!(try Dave::sends(SHOW_LINE))) { alone = true; Film::holed = true; continue; }
+            if (alone) { alone = false; Film::wants_key = true; }
             if (!(try Film::takes(Capture::n, Capture::key))) { continue; }
             int stamp = film_base + at * 90;
             if (seen_any && stamp - film_at <= 0) { stamp = film_at + 90; }
             int size = try Dave::seal_film(SHOW_LINE, Capture::unit, Capture::n, Capture::starts, Capture::m);
-            if (size < 0) { Film::holed = true; Film::wants_key = true; continue; }         // nobody has our keys yet
+            if (size < 0) { Film::holed = true; Film::wants_key = true; continue; }
             if (Capture::key) { Film::wants_key = false; }
             film_at = stamp; seen_any = true;
             try Film::add(Capture::unit, size, Capture::starts, Capture::m, stamp, Capture::key, now);
-            if (!seen) { seen = true; opened_at = now; try Tunes::once(TUNE_STREAM); }
         }
         if (Film::wants_key) { try Capture::key_next(); }
         if (seen && opened_at != 0 && (Capture::heard || Capture::silent)) {

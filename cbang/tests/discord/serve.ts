@@ -177,6 +177,7 @@ const web = Bun.serve({
     const path = url.pathname;
     const host = request.headers.get("host") ?? "";
     if (host === "latency.discord.media") return json([{ region: "toronto", ips: ["127.0.0.1"] }, { region: "newark", ips: ["127.0.0.1"] }]);
+    if (/^demo-\d+\./.test(host) && !/^\/\d+$/.test(path)) return new Response("", { status: 404 });         // a call's address has the channel in it
     if (request.headers.get("upgrade")) return bun.upgrade(request, { data: { voice: /^demo-/.test(host) ? calls.socket(host) : undefined } }) ? undefined : new Response("", { status: 400 });
     const [, called, how] = /\/channels\/(\d+)\/call\/(ring|stop-ringing)$/.exec(path) ?? [];
     if (called) { const { recipients } = JSON.parse(await request.text()); if (how === "ring") calls.ring(called, recipients); else { calls.stopped = recipients; calls.update(called, []); } return new Response(null, { status: 204 }); }

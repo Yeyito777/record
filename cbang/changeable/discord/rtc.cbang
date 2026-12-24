@@ -112,19 +112,24 @@ module Rtc {
         int m = try Bytes::put(headers, 0, "Origin: https://discord.com\nUser-Agent: ");
         m = try Agent::put(headers, m);
         try Bytes::put(headers, m, "\n");
-        // "c-yyz04-1b2c3d.discord.media:443"
+        // "c-yyz04-1b2c3d.discord.media:443" or "snam.discord.media:443/1330888217817518154"
         int port = 0; int size = try Bytes::length(line[k].place); int i = 0;
-        while (i < size && try line[k].place[i] != ':') { try host[i] = try line[k].place[i]; i++; }
-        for (i++; i < size; i++) { port = port * 10 + try line[k].place[i] - '0'; }
+        while (i < size && try line[k].place[i] != ':' && try line[k].place[i] != '/') { try host[i] = try line[k].place[i]; i++; }
+        if (i < size && try line[k].place[i] == ':') { for (i++; i < size && try line[k].place[i] != '/'; i++) { port = port * 10 + try line[k].place[i] - '0'; } }
+        byte path[300]; int np = size - i;
+        if (np > 0) { try Bytes::move(path, 0, line[k].place, i, np); } else { path[0] = '/'; np = 1; }
+        try Bytes::put(path, np, "?v=8");
         try line[k].got = 0; try line[k].beat_every = 0; try line[k].unanswered = false; try line[k].back = back;
         try turn(k, RTC_GREETING);
         try line[k].w = null;
-        Socket@ w = Hosts::socket(host, port == 0 ? 443 : port, "/?v=8", headers) catch (e) { if (e == OutOfBudget) { fail e; } try ended(k, 0, e); return; }
+        Socket@ w = Hosts::socket(host, port == 0 ? 443 : port, path, headers) catch (e) { if (e == OutOfBudget) { fail e; } try ended(k, 0, e); return; }
         try line[k].w = w;
     }
 
     void ended(int k, int code, Error why) {
         try hush(k);
+        byte place[256]; try copy(place, line[k].place);
+        print("voice line", k, "ended in", (int)(try line[k].state), "with", code, why, place);
         try line[k].code = code; try line[k].why = why;
         try turn(k, RTC_ENDED);
     }

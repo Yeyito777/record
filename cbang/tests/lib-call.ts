@@ -58,7 +58,7 @@ export class Calls {
       await server.change([], there.map((id) => server.person(id)), "away");
       const pack = server.next((op) => op === 26); const selected = server.next((op) => op === 1);
       this.state(guild, channel, this.me, session, this.mute);
-      this.told("VOICE_SERVER_UPDATE", { ...(guild ? { guild_id: guild } : { guild_id: null, channel_id: channel }), token: server.token, endpoint: `demo-${call.number}.discord.media:2083` });
+      this.told("VOICE_SERVER_UPDATE", { ...(guild ? { guild_id: guild } : { guild_id: null, channel_id: channel }), token: server.token, endpoint: `demo-${call.number}.discord.media:2083/${channel}` });
       await selected; await pack;
       if (there.length > 0) await server.change([], [], "comes");
     });

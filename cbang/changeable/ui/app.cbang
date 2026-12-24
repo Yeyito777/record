@@ -222,7 +222,7 @@ module App {
         try Screen::unclip();
         Rect all = try rect(0, 0, rows, cols);
         for (int i = Overlays::count - 1; i >= 0; i--) {
-            if (try Overlays::open(i)) { Overlays::draw(i, all, chat_rect, prompt_rect.row) catch (e) { try failed("a window", e); } }
+            if (try Overlays::open(i)) { Overlays::draw(i, all, chat_rect, prompt_rect.row) catch (e) { print("window", i); try failed("a window", e); } }
         }
         try Screen::unclip();
         try Screen::show();

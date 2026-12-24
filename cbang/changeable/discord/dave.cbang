@@ -81,6 +81,9 @@ module Dave {
         return false;
     }
 
+    // Whether what we send can be encrypted, or need not be. While nobody else is in the group it cannot.
+    pub bool sends(int k) { return try line[k].version == 0 || try line[k].ready; }
+
     // From now on we send with the newest secrets.
     void ours(int k) {
         try line[k].ready = false;
