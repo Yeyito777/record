@@ -41,7 +41,7 @@ module Viewer : Overlays(10) {
         int cols = screen.w - 8; int rows = screen.h - 6;
         if (cols < 1 || rows < 1) { try ViewerFrame::tiny(screen); return; }
         bool known = v.wide > 0 && v.tall > 0;
-        if (!known && alive(v.small)) { v.wide = try v.small.w; v.tall = try v.small.h; }
+        if (!known && alive(v.small)) { v.wide = try v.small.w; v.tall = try v.small.h; known = try v.small.most_w == 0; }     // the whole of it is there, not one made smaller
         Rect r = try Pictures::grown_box(v.wide, v.tall, cols, rows, known ? 1.0 : 1000.0);
         if (r.w == 0) { r.w = cols < 40 ? cols : 40; r.h = rows < 10 ? rows : 10; }
         int n = try Store::get(v.url, words, 0, len(words));
