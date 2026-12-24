@@ -114,6 +114,16 @@ module People {
         return p;
     }
     int text(const byte[] b, Field m, int id) { Field f = try Proto::field(b, m, id); return try Store::put(b, f.at, f.n); }
+    // The jid for an id of the screen's; 0 if nobody known has it.
+    pub int jid_of(long id, byte[] dst) {
+        byte called_[128]; fill(dst, 0);
+        for (Person@ p = try rows[(int)id & 2047]; p != null; p = try p.next) { if (try p.id == id) { return try Store::get(try p.jid, dst, 0, len(dst) - 1); } }
+        for (Kept@ k = try Keep::after(null, "who."); k != null; k = try Keep::after(k, "who.")) {
+            int n = try Keep::title(k, called_) - 4;
+            if (try Homes::id(HOME_WHATSAPP, try Homes::hash(called_, 4, n)) == id) { return copy(dst, 0, called_, 4, n); }
+        }
+        return 0;
+    }
     pub Person@ make(const byte[] jid) {
         Person@ p = try get(jid);
         if (p != null) { return p; }

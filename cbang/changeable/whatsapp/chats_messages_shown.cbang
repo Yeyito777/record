@@ -4,12 +4,15 @@
 //     bool any = try Shown::one(f, 0);                             // a message goes to the end of Shown::text; false: it is not shown
 //     try Shown::news("MESSAGE_UPDATE", f, 0);                     // tells the screen of it; nonce: the id it was shown with while it was sent
 //     try Shown::page(c, CALL_OLDER, id, true);
+struct Odd { long id; LetterState state; int why; }              // one of ours that nobody has confirmed
+
 module Shown {
     pub byte text[8000000]; pub int n;
     Json1 list[60000]; JsonReader@ reader;
     byte own[262144]; byte other[262144]; byte words[262144];
     byte whom[1024][32]; int nwhom;                                 // those a message mentions, by the digits that stand in its text
     byte who[1024][128];
+    Odd odd[*];
 
     void put(const byte[] t) { n = try Bytes::put(text, n, t); }
     void number(long v) { n = try Bytes::put_number(text, n, v); }
@@ -158,6 +161,7 @@ module Shown {
         Talk@ c = try f.page.sheet.talk; long id = try Pages::id(f);
         int k = try Pages::body(f, own); Letter l = try Written::open(own, k);
         if (l.gone) { return false; }
+        if (l.state != LETTER_FINE) { Odd o; o.id = id; o.state = l.state; o.why = try Store::put(own, l.why.at, l.why.n); try push(odd, o); }
         byte chat[128]; try Chats::jid(c, chat);
         try put("{\"type\":"); try put(l.quote.id != 0 ? "19" : "0");
         try put(",\"id\":\""); try number(id); try put("\",\"channel_id\":\""); try number(try c.id);
@@ -181,9 +185,10 @@ module Shown {
     }
     void tell() { try parse(); int t = try Json::first(list, 1); try Discord::news(list, text, t, try Json::next(list, t)); }
 
+    void clear_odd() { for (int i = 0; i < len(odd); i++) { try Store::drop(try odd[i].why); } try resize(odd, 0); }
     pub void news(const byte[] what, Found f, long nonce) {
         if (!alive(try f.page.sheet.talk.channel)) { return; }
-        n = 0; try put("[\""); try put(what); try put("\",");
+        n = 0; try clear_odd(); try put("[\""); try put(what); try put("\",");
         if (!try one(f, nonce)) { return; }
         try put("]"); try tell();
     }
@@ -204,7 +209,7 @@ module Shown {
     const int MANY = 50;
     pub int page(Talk@ c, CallKind what, long from, bool end, bool none) {
         int all = 0; bool all_of_it = false;
-        n = 0; try put("[");
+        n = 0; try put("["); try clear_odd();
         Found f;
         if (what == CALL_NEWEST) { f = try Pages::last(c); }
         else {
@@ -219,14 +224,23 @@ module Shown {
             long id = try Pages::id(f); int sheet = try f.page.sheet.file;
             if (what == CALL_NEWER && id <= from) { break; }
             int was = n;
-            if (all > 0) { try put(","); }
-            if (try one(f, 0L)) { all++; } else { n = was; }
+            if (!try Posts::hides(id)) {
+                if (all > 0) { try put(","); }
+                if (try one(f, 0L)) { all++; } else { n = was; }
+            }
             f = try Pages::by_id(c, id);                            // making it may have moved pages
             f = try Pages::before(f);
         }
         if (all == 0 && none) { return 0; }
         try put("]"); try parse();
         try Discord::page(try c.channel, list, text, what, from, what == CALL_NEWER ? all_of_it : end && f.page == null);
+        for (int i = 0; i < len(odd); i++) {
+            Odd o = try odd[i]; Message@ m = try Model::message(o.id); byte why[300]; int k = try Store::get(o.why, why, 0, 300);
+            if (!alive(m)) { continue; }
+            Message@ before = Discord::unsent;
+            if (o.state == LETTER_WAITS) { try m.state = MESSAGE_SENDING; } else if (o.state == LETTER_UNSURE) { try Discord::unsure(m, why, k); } else { try Discord::failed(m, why, k); }
+            Discord::unsent = before;                               // nobody has just written it
+        }
         return all;
     }
 }

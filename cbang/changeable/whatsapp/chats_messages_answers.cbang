@@ -117,7 +117,7 @@ module Missed {
         }
     }
     void phone(Miss m) {
-        byte t[128]; int from = Proto::n; byte id[32];
+        byte t[128]; int from = Proto::n; byte id[64];
         try Proto::number(2, 16);
         int a = try Proto::open(16); try Proto::number(1, 4);
             int b = try Proto::open(5); int k = try Proto::open(1);

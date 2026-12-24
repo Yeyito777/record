@@ -34,7 +34,7 @@ module WhatsApp : Services(10) {
             try Cable::join();
         }
         try Lists::watch(alive(App::chat) && try Homes::of(try App::chat.id) == HOME_WHATSAPP ? try App::chat.id : 0L);
-        try Cable::step(); try Lists::step();
+        try Cable::step(); try Mail::step(); try Lists::step();
         for (int i = 0; i < len(Lists::moves); i++) {               // two chats became one
             Move m = try Lists::moves[i]; try Folders::moved(m.from, m.to);
             if (looked == m.from) { try App::go(try Model::channel(m.to)); }
@@ -63,15 +63,28 @@ module WhatsApp : Services(10) {
     void refresh() { }
     void turn(bool yes) { LinkWindow::shown = false; if (yes) { begun = false; } else { try Cable::stop(); } }
 
-    // The chats are not there yet.
-    void ask(Channel@ c, CallKind what, Message@ m) { }
-    bool may_send(Channel@ c, int n, int files, byte[] why) { copy(why, "WhatsApp is not connected."); return false; }
-    void post(Message@ m) { }
-    void dropped(Message@ m) { }
-    void edit(Message@ m, const byte[] words, int n, int before) { try Store::drop(before); }
-    void delete(Channel@ c, long id, int before) { try Store::drop(before); }
-    void react(Message@ m, const byte[] emoji, int n, bool yes) { }
-    void read(Channel@ c) { }
+    void ask(Channel@ c, CallKind what, Message@ m) { try Mail::ask(c, what, m); }
+    Talk@ talk(Channel@ c) { return alive(c) ? try Chats::of(try c.id) : null; }
+    bool may_send(Channel@ c, int n, int files, byte[] why) {
+        fill(why, 0);
+        if (try talk(c) != null && try Cable::joined()) { return true; }
+        if (Cable::state == CABLE_WAITING) { try Bytes::put(why, 0, "WhatsApp is reconnecting; your draft was not sent."); }
+        else if (try Cable::busy()) { try Bytes::put(why, 0, "WhatsApp is still connecting; your draft was not sent."); }
+        else { try Bytes::put(why, 0, "WhatsApp is not connected. Run /login whatsapp; your draft was not sent."); }
+        return false;
+    }
+    void post(Message@ m) {
+        Talk@ t = try talk(try m.channel);
+        if (t == null) { byte why[64]; try Discord::failed(m, why, try Bytes::put(why, 0, "The chat is gone.")); return; }
+        try Posts::send(m, t);
+    }
+    void dropped(Message@ m) { Talk@ t = try talk(try m.channel); if (t != null) { try Posts::dropped(m, t); } }
+    // Whether what we have can be changed now.
+    bool may_change(Channel@ c) { byte no[300]; if (try may_send(c, 0, 0, no)) { return true; } try App::tell("WhatsApp is not connected.", TONE_WARNING); return false; }
+    void edit(Message@ m, const byte[] words, int n, int before) { if (try may_change(try m.channel)) { try Posts::edit(m, try talk(try m.channel), words, n, before); } else { try Discord::not_edited(before, try m.id); } }
+    void delete(Channel@ c, long id, int before) { if (try may_change(c)) { try Posts::revoke(try talk(c), id, before); } else { try Discord::not_deleted(c, before, id); } }
+    void react(Message@ m, const byte[] emoji, int n, bool yes) { if (try may_change(try m.channel)) { try Posts::react(m, try talk(try m.channel), emoji, yes ? n : 0); } }
+    void read(Channel@ c) { Talk@ t = try Chats::of(try c.id); if (t != null) { try Seen::read(t); } }
     void typing(Channel@ c) { }
     void mute(Channel@ c, bool yes) { Talk@ t = try Chats::of(try c.id); if (t != null) { try Lists::mute(t, yes); } }
     void fetch(Fetch@ f) {
@@ -83,7 +96,8 @@ module WhatsApp : Services(10) {
 module WhatsAppWork : Works(60) {
     void begin() { }
     void step() { }
-    int due() { int a = try Cable::due(); int b = try Lists::due(); return a < 0 ? b : b < 0 || a < b ? a : b; }
+    int due() { return try sooner(try sooner(try Cable::due(), try Lists::due()), try Mail::due()); }
+    int sooner(int a, int b) { return a < 0 ? b : b < 0 || a < b ? a : b; }
 }
 
 // That it is connecting is said wherever one is.

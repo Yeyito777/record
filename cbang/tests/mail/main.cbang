@@ -1,0 +1,123 @@
+// The messages of WhatsApp chats against the people of serve.ts, which tells what to do here and looks at what is kept
+// and shown then. Asked for by POST /test/look, a line each: a verb and what it needs, with tabs between.
+module Test {
+    Http@ h; byte b[8000000]; int size; int sent; byte answer[1000000]; int got; int asked; int n; bool scanning; bool scanned; bool over;
+    byte word[6][100000]; int long_[6]; int words;
+
+    void ask(const byte[] path) { h = try Hosts::open("web.whatsapp.com"); size = n; sent = 0; got = 0; try Web::start(h, "POST", path, "", n); }
+    bool told() {
+        sent += try Web::body(h, b, sent, size - sent); got += try Web::read(h, answer, got, len(answer));
+        if (try h.state != HTTP_DONE && try h.state != HTTP_FAILED) { return false; }
+        if (try h.state == HTTP_FAILED) { got = 0; }
+        try Web::close(h); h = null; asked = time_ms();
+        return true;
+    }
+
+    void add(const byte[] text) { n = try Bytes::put(b, n, text); }
+    void number(long x) { n = try Bytes::put_number(b, n, x); }
+    // Everything that is kept, chat by chat from the newest message on, and then what the open chat shows.
+    byte own[262144];
+    void dump() {
+        byte jid[128];
+        for (Talk@ c in Talk) {
+            try Chats::jid(c, jid);
+            Found f = try Pages::last(c);
+            while (f.page != null) {
+                long id = try Pages::id(f); int k = try Pages::body(f, own); Letter l = try Written::open(own, k);
+                if (!l.gone) {
+                    try add("{\"chat\":\""); try add(jid); try add("\",\"wa\":\""); copy(b, n, own, l.wa.at, l.wa.n); n += l.wa.n; try add("\",\"state\":"); try number((int)l.state); try add(",\"timer\":"); try number(try c.timer); try add(",\"unread\":"); try number(try c.unread); try add(",\"m\":");
+                    Shown::n = 0; try Shown::one(try Pages::by_id(c, id), 0L);
+                    copy(b, n, Shown::text, 0, Shown::n); n += Shown::n; try add("}\n");
+                }
+                f = try Pages::before(try Pages::by_id(c, id));
+            }
+        }
+        if (alive(App::chat)) {
+            for (Message@ m = try App::chat.newest; m != null; m = try m.older) {
+                try add("{\"shown\":"); try number((int)(try m.state)); try add(",\"nonce\":\""); try number(try m.id); try add("\",\"why\":"); int k = try Store::get(try m.why, own, 0, 1000); n = try Json::put(b, n, own, 0, k);
+                try add(",\"m\":"); k = try Store::get(try m.raw, own, 0, len(own)); copy(b, n, own, 0, k); n += k; try add("}\n");
+            }
+            for (Typing@ t in Typing) { try add("{\"typing\":\""); try number(try t.user.id); try add("\"}\n"); }
+        }
+        try add("{\"odd\":"); try number(Cable::odd_ones); try add(",\"what\":"); try number((int)Cable::odd); try add(",\"notice\":"); n = try Json::put(b, n, App::notice, 0, try Bytes::length(App::notice)); try add("}\n");
+    }
+
+    // The one the screen has for WhatsApp's id in word[i]; ours or theirs.
+    Message@ message(Talk@ c, int i) {
+        Found f = try Pages::by_name(c, word[i], 0, try long_[i], true, 0L);
+        if (f.page == null) { f = try Pages::by_name(c, word[i], 0, try long_[i], false, 0L); }
+        return f.page == null ? null : try Model::message(try Pages::id(f));
+    }
+    // word[i], with <@id> for {jid}, to `own`.
+    int written(int i) {
+        int k = 0; byte jid[128];
+        for (int at = 0; at < try long_[i]; at++) {
+            int c = try word[i][at];
+            if (c != '{') { try own[k] = (byte)c; k++; continue; }
+            fill(jid, 0); int j = 0; at++;
+            while (try word[i][at] != '}') { try jid[j] = try word[i][at]; j++; at++; }
+            k = try Bytes::put(own, k, "<@"); k = try Bytes::put_number(own, k, try Shown::id_of(jid)); k = try Bytes::put(own, k, ">");
+        }
+        return k;
+    }
+    // Of the newest that the screen has in the state `s`.
+    Message@ newest(MessageState s) { if (!alive(App::chat)) { return null; } Message@ m = try App::chat.newest; while (m != null && try m.state != s) { m = try m.older; } return m; }
+
+    bool verb(const byte[] what) { return try Bytes::is(word[0], 0, long_[0], what); }
+    void act() {
+        byte jid[128]; copy(jid, 0, word[1], 0, long_[1] < 127 ? long_[1] : 127);
+        Talk@ c = jid[0] == 0 ? null : try Chats::get(jid);
+        if (try verb("dump")) { try dump(); }
+        else if (try verb("open")) { if (c != null) { try App::go(try Lists::show(c)); } }
+        else if (try verb("leave")) { App::chat = null; }
+        else if (try verb("send")) {
+            byte no[300];
+            if (!try Services::may_send(try Homes::serving(HOME_WHATSAPP), App::chat, long_[3], 0, no)) { try add(no); return; }
+            try Discord::send(App::chat, own, try written(3), long_[2] > 0 ? try message(c, 2) : null, true);
+        }
+        else if (try verb("edit")) { try Discord::edit(try message(c, 2), own, try written(3)); }
+        else if (try verb("delete")) { try Discord::delete(try message(c, 2)); }
+        else if (try verb("react")) { try Discord::react(try message(c, 2), 0L, word[3], long_[3], long_[3] > 0); }
+        else if (try verb("drop")) { Message@ m = try newest(MESSAGE_UNSURE); if (m == null) { m = try newest(MESSAGE_FAILED); } if (m != null) { try Discord::delete(m); } }
+        else if (try verb("stop")) { try Cable::stop(); }
+        else if (try verb("start")) { try Cable::join(); }
+        else if (try verb("end")) { print(word[1]); over = true; quit(); }
+        else { print("no verb", word[0]); }
+    }
+    void acts() {
+        int at = 0;
+        while (at < got) {
+            words = 0; fill(long_, 0); for (int i = 0; i < 4; i++) { try fill(word[i], 0, 0, 200); }
+            while (at < got && try answer[at] != '\n') {
+                int k = 0;
+                while (at < got && try answer[at] != '\n' && try answer[at] != '\t') { try word[words][k] = (byte)(try answer[at] == 1 ? '\n' : try answer[at]); k++; at++; }
+                try long_[words] = k; words++;
+                if (at < got && try answer[at] == '\t') { at++; }
+            }
+            at++;
+            if (words > 0) { try act(); }
+        }
+    }
+
+    pub void step() {
+        if (over) { return; }
+        if (scanning) { if (!try told()) { return; } scanning = false; LinkWindow::shown = false; return; }
+        if (h == null) {
+            if (Linked::jid[0] == 0 && Cable::state == CABLE_OFF) { try Cable::link(); return; }
+            if (Cable::state == CABLE_SCAN && Cable::code[0] != 0 && !scanned) { n = try Bytes::put(b, 0, Cable::code); scanning = true; scanned = true; try ask("/test/scan"); return; }
+            if (time_ms() - asked > 5) { try ask("/test/look"); }
+            return;
+        }
+        if (!try told()) { return; }
+        n = 0; try acts();
+    }
+}
+
+void init() {
+    byte b[200]; int n = try asset_read("whatsapp.txt", b); int port = 0; int i = 5;
+    while (try b[i] != '\n') { port = port * 10 + try b[i] - '0'; i++; }
+    copy(Hosts::via, "127.0.0.1"); Hosts::port = port; Hosts::whatsapp = port; try asset_read("whatsapp-root.bin", Noise::root);
+    Screen::cols = 120; Screen::rows = 40;
+    try App::begin();
+}
+void tick() { try App::step(); tick_wait(1); try Test::step(); }

@@ -1,13 +1,578 @@
-// What we send.
+// What we send: one after another, each a little further every tick.
+//
+//     try Posts::send(m, c);                               a message the screen shows as being sent
+//     try Posts::edit(m, c, words, n, was); try Posts::revoke(c, id, was); try Posts::react(m, c, emoji, n);
+//     try Posts::dropped(m, c);                            one that was not sent is thrown away
+//     try Posts::peer(src, from, n, id);                   a question to our own phone
+//
+// In the order of baileys: who is in the group, which devices all of them have, sessions with those where there is none,
+// and then the message, encrypted for each device, or in a group once for all, with the group's key for those who have not got that.
+//
+// A message is in its chat and in Keep before any of it goes out, as LETTER_WAITS, and "out.ID" says that nobody has
+// confirmed it: that may be WhatsApp's ack, a receipt of anybody, or its coming back with the history. It is never sent again by
+// itself. If the connection goes before it could be told, or dc ends, it is LETTER_UNSURE. "sent.ID" has the Message for
+// a day, for devices that ask for it once more.
+enum PostKind { POST_NEW, POST_CHANGE, POST_AGAIN, POST_ALL, POST_PEER }        // CHANGE: of another message. AGAIN: the same to one device that could not read it, ALL: to all
+enum PostStep { POST_WAITS, POST_MEMBERS, POST_DEVICES, POST_LISTS, POST_SESSIONS, POST_KEYS, POST_SEALS, POST_SAID, POST_FAILED, POST_UNSURE }
+
+struct Post {
+    PostKind kind; PostStep step;
+    int chat; int wa;                       // texts of Store: the jid it goes to, its id
+    int body; int media;                    // the Message, once it is made; the fields of its file
+    int who; int count;                     // AGAIN: the device, and which time it asks
+    int edit;                               // what WhatsApp is told: 1 an edit, 7 a deletion, 8 one as an admin
+    long shown; long letter;                // the id the screen shows it with, and that of the letter: its own, or the one it changes
+    int was; bool on;                       // CHANGE: what the screen showed before; a reaction that is not taken back
+    bool anew;                              // everybody's devices are asked for, known or not
+    long at; int since;
+}
+struct Seal { int to; int at; int n; bool first; }                              // to: in Devices::list
+struct Asking { long of; int times; byte base[32]; }                            // of: a message and a device
+
 module Posts {
-    pub void peer(const byte[] src, int from, int n, byte[] id) { }
-    pub void again(int node, const byte[] chat, const byte[] who) { }
-    pub void acked(int node) { }
-    pub void arrived(int node) { }
-    pub void grouped(long about, int node) { }
+    pub Post@ line[*]; Post@ current;
+    int cursor; int round; bool unknown; int lost;
+    byte jid[128]; byte wa[128]; bool group;        // of the current one
+    byte people[131072]; Part parts[*];             // whose devices it goes to
+    int targets[*]; Seal seals[*]; byte sealed[4194304]; int nsealed; Seal common; Seal single;
+    byte clear[262144]; int nclear; byte twin[262144]; int ntwin;        // the message, and as our own other devices get it
+    long given[16384]; int ngiven;                  // the devices that have the group's key, by their hash
+    Asking askers[*]; long tidied; bool begun; int looked;
+    byte own[262144];
+
+    int put(const byte[] t) { return try Store::put(t, 0, try Bytes::length(t)); }
+    int keep(int from) { int k = try Store::put(Proto::b, from, Proto::n - from); Proto::n = from; return k; }
+    void name(const byte[] before, const byte[] id, byte[] dst) { fill(dst, 0); try Bytes::put(dst, try Bytes::put(dst, 0, before), id); }
+
+    // ---- what is to be sent ----
+
+    // baileys' form of an id.
+    void fresh(byte[] dst) {
+        byte some[18]; byte hex[17]; copy(hex, "0123456789ABCDEF"); try System::random(some, 0, 18); fill(dst, 0);
+        int n = try Bytes::put(dst, 0, "3EB0");
+        for (int i = 0; i < 18; i++) { int v = (int)(try some[i]) & 255; try dst[n] = try hex[v >> 4]; try dst[n + 1] = try hex[v & 15]; n += 2; }
+    }
+    Post@ make(PostKind kind, const byte[] to, const byte[] id) {
+        Post@ p = try new Post;
+        try p.kind = kind; try p.chat = try put(to); try p.wa = try put(id); try p.at = utc_ms() / 1000; try p.since = time_ms();
+        try push(line, p);
+        return p;
+    }
+    void drop(Post@ p) {
+        int k = 0;
+        for (int i = 0; i < len(line); i++) { if (try line[i] != p) { try line[k] = try line[i]; k++; } }
+        try resize(line, k);
+        if (current == p) { current = null; }
+        try Store::drop(try p.chat); try Store::drop(try p.wa); try Store::drop(try p.body); try Store::drop(try p.media); try Store::drop(try p.who); try Store::drop(try p.was);
+        try free p;
+    }
+
+    pub void send(Message@ m, Talk@ c) {
+        byte to[128]; byte id[128]; byte called[160];
+        for (int i = len(line) - 1; i >= 0; i--) { if (try line[i].shown == try m.id && try line[i].kind == POST_NEW) { try dropped(m, c); } }
+        try Chats::jid(c, to); try fresh(id);
+        Post@ p = try make(POST_NEW, to, id);
+        try p.shown = m.id;
+        int from = Proto::n;
+        try Proto::text(1, id); try Proto::flag(2, true); try Proto::number(4, try p.at);
+        try Drafts::letter(m, c);
+        try Proto::number(12, (int)LETTER_WAITS);
+        try Mail::keep(c, from, true);
+        try p.letter = try Pages::id(Mail::spot);
+        try name("out.", id, called); try Keep::write(called, to, try Bytes::length(to));
+        try Lists::came(c, try p.at * 1000, true, true);
+    }
+    Post@ change(Talk@ c, long target, int from) {
+        byte to[128]; byte id[128];
+        try Chats::jid(c, to); try fresh(id);
+        Post@ p = try make(POST_CHANGE, to, id);
+        try p.letter = target; try p.body = try keep(from);
+        return p;
+    }
+    pub void edit(Message@ m, Talk@ c, const byte[] text, int n, int was) {
+        int from = Proto::n;
+        if (!try Drafts::edit(c, try m.id, text, n)) { try Discord::not_edited(was, try m.id); return; }
+        Post@ p = try change(c, try m.id, from); try p.edit = 1; try p.was = was;
+    }
+    pub void revoke(Talk@ c, long id, int was) {
+        int from = Proto::n;
+        if (!try Drafts::revoke(c, id)) { try Store::drop(was); return; }
+        Field key = try Proto::field(Proto::b, try Proto::field(Proto::b, try Proto::whole(from, Proto::n - from), 12), 1); Field ours = try Proto::field(Proto::b, key, 2);
+        Post@ p = try change(c, id, from); try p.edit = try c.group && ours.value == 0 ? 8 : 7; try p.was = was;
+    }
+    // It shows at once, and is taken back if it could not be sent.
+    pub void react(Message@ m, Talk@ c, const byte[] emoji, int n) {
+        int from = Proto::n;
+        if (!try Drafts::reaction(c, try m.id, emoji, n)) { return; }
+        Post@ p = try change(c, try m.id, from); try p.on = n > 0;
+        int k = try Pages::body(try Pages::by_id(c, try m.id), own); Letter l = try Written::open(own, k);
+        for (Field f = l.wa; f.id != 0; f = try Proto::next(own, f)) {
+            if (f.id != 10) { continue; }
+            Field ours = try Proto::field(own, f, 2); Field was = try Proto::field(own, f, 3);
+            if (ours.value != 0 && was.n > 0) { byte before[64]; copy(before, 0, own, was.at, was.n); try Discord::reacted(m, 0L, before, was.n, false); }
+        }
+        if (n > 0) { try Discord::reacted(m, 0L, emoji, n, true); }
+    }
+    pub void peer(const byte[] src, int from, int n, byte[] id) {
+        byte me[128]; try Acks::plain(Linked::jid, me); try fresh(id);
+        Post@ p = try make(POST_PEER, me, id);
+        if (n > len(own)) { fail TooBig; }
+        copy(own, 0, src, from, n);                 // it may stand where we write
+        int at = Proto::n; try Proto::bytes(12, own, 0, n); try p.body = try keep(at);
+    }
+
+    // ---- one after another ----
+
+    // The first that can go. Those of one chat keep their order.
+    Post@ next_one() {
+        for (int i = 0; i < len(line); i++) { Post@ p = try line[i]; if (try p.step == POST_WAITS) { return p; } }
+        return null;
+    }
+    pub void step() {
+        int now = time_ms();
+        if (!begun) { begun = true; try left_over(); }
+        if (len(back) > 0) { for (int i = 0; i < len(back); i++) { byte id[128]; try Devices::name(try back[i], id); try Store::drop(try back[i]); try confirmed(id); } try resize(back, 0); }
+        if (try Cable::joined()) {
+            if (current == null) { current = try next_one(); cursor = 0; round = 0; }
+            long until = time_us() + 1000; Post@ p = current;
+            while (p != null && time_us() < until) {
+                bool more = further(p) catch (e) {
+                    if (e == OutOfBudget) { fail e; }
+                    Cable::odd = e; Cable::odd_ones++; try Out::tidy(); try failed(p, "The message could not be encrypted."); break;
+                }
+                if (!more || current != p) { break; }
+            }
+        }
+        if (now - looked < 500) { return; }
+        looked = now;
+        for (int i = len(line) - 1; i >= 0; i--) {
+            Post@ p = try line[i]; PostStep s = try p.step;
+            if (s == POST_SAID && now - try p.since > 60000) { try unsure(p, "WhatsApp has not confirmed it. Check your phone before resending."); }
+            else if ((int)s < (int)POST_SAID && !try Cable::joined() && now - lost > 30000) { try failed(p, "Connection Closed"); }
+        }
+        if (utc_ms() - tidied > 3600000) { tidied = utc_ms(); try tidy(); }
+    }
+    pub int due() { return current != null && try current.step != POST_MEMBERS && !try Devices::waiting() || try next_one() != null && try Cable::joined() ? 0 : -1; }
+
+    void add_person(const byte[] who) { Part q; q.at = len(parts) == 0 ? 0 : try end_of(len(parts) - 1); q.n = try Bytes::length(who); copy(people, q.at, who, 0, q.n); try push(parts, q); }
+    int end_of(int i) { Part q = try parts[i]; return q.at + q.n; }
+
+    // Does the next bit of it. False: something is to come first.
+    bool further(Post@ p) {
+        switch (try p.step) {
+            case POST_WAITS: { try begin(p); return true; }
+            case POST_DEVICES: {
+                if (cursor < len(parts)) {
+                    Part q = try parts[cursor]; byte who[128]; copy(who, 0, people, q.at, q.n); cursor++;
+                    if (round == 0 && try p.anew) { try Devices::drop(who); }
+                    if (!try Devices::add(who)) { unknown = true; }
+                    return true;
+                }
+                if (unknown && round == 0) { try Devices::look_up(); round = 1; try p.step = POST_LISTS; return false; }
+                try p.step = POST_SESSIONS; cursor = 0;
+                return true;
+            }
+            case POST_LISTS: {
+                if (try Devices::waiting()) { return false; }
+                try Devices::begin(); cursor = 0; unknown = false; try p.step = POST_DEVICES;
+                return true;
+            }
+            case POST_SESSIONS: {
+                if (cursor < len(Devices::list)) {
+                    byte one[128]; try Devices::name(try Devices::list[cursor], one); int i = cursor; cursor++;
+                    if (group && try p.kind != POST_AGAIN) {
+                        if (try Devices::number(one) == 99 || try Mail::ends(one, "@hosted") || try Mail::ends(one, "@hosted.lid") || try has_key(one)) { return true; }
+                    }
+                    try push(targets, i);
+                    if (!try Sessions::has(one)) { try Devices::need(one); }
+                    return true;
+                }
+                try p.step = POST_KEYS;
+                if (try Devices::needs() > 0) { try Devices::fetch(false); return false; }
+                return true;
+            }
+            case POST_KEYS: {
+                if (try Devices::waiting()) { return false; }
+                if (len(Devices::list) == 0) {                      // it waited for the keys of the one that asks
+                    byte one[128]; try Devices::name(try p.who, one); try Devices::only(one); cursor = 0; try p.step = POST_SESSIONS;
+                    return true;
+                }
+                try prepare(p); cursor = 0; try p.step = POST_SEALS;
+                return true;
+            }
+            case POST_SEALS: {
+                if (cursor < len(targets)) { try seal_for(try targets[cursor]); cursor++; return true; }
+                if (len(targets) > 0 && len(seals) == 0 || len(targets) == 0 && !group) { try failed(p, "All encryptions failed"); return false; }
+                try say(p);
+                return false;
+            }
+            default: return false;
+        }
+    }
+
+    void begin(Post@ p) {
+        try Devices::name(try p.chat, jid); try Devices::name(try p.wa, wa);
+        group = try Mail::ends(jid, "@g.us"); unknown = false;
+        try resize(targets, 0); try resize(seals, 0); try resize(parts, 0); nsealed = 0; ngiven = 0;
+        try Devices::begin();
+        if (try p.kind == POST_AGAIN) { try p.step = POST_KEYS; return; }
+        if (try p.kind == POST_PEER) { try Devices::only(jid); try p.step = POST_SESSIONS; return; }
+        if (group) {
+            try p.step = POST_MEMBERS;
+            try Out::open("iq"); try Out::attr("type", "get"); try Out::attr("xmlns", "w:g2"); try Out::attr("to", jid); try Cable::ask(ASKED_MEMBERS, try p.letter);
+                try Out::open("query"); try Out::attr("request", "interactive"); try Out::close();
+            try Out::close();
+            return;
+        }
+        byte me[128]; bool lid = try Mail::ends(jid, "@lid") && Linked::lid[0] != 0;
+        if (lid) { try Acks::plain(Linked::lid, me); } else { try Acks::plain(Linked::jid, me); }
+        try add_person(me); if (!try Bytes::same(me, 0, jid, 0, 128)) { try add_person(jid); }
+        try p.step = POST_DEVICES;
+    }
+    pub void grouped(long about, int node) {
+        Post@ p = current;
+        if (p == null || try p.step != POST_MEMBERS || about != try p.letter) { return; }
+        if (try Nodes::child(node, "group") == 0) { try failed(p, node == 0 ? "Timed Out" : "WhatsApp did not say who is in the group."); return; }
+        try Lists::group(node, jid);
+        for (int i = 0; i < len(Lists::members); i++) { try push(parts, try Lists::members[i]); }
+        copy(people, Lists::who); by_lid = Lists::by_lid;
+        try load_keys();
+        try p.step = POST_DEVICES; cursor = 0;
+    }
+    bool by_lid;                                    // the group knows its members by their LIDs
+
+    // ---- who has the group's key ----
+
+    long hash(const byte[] one) { long h = try Homes::hash(one, 0, try Bytes::length(one)); return h == 0 ? 1L : h; }
+    int place(long h) { int i = (int)h & 16383; while (try given[i] != 0 && try given[i] != h) { i = (i + 1) & 16383; } return i; }
+    bool has_key(const byte[] one) { long h = try hash(one); return try given[try place(h)] == h; }
+    void gets_key(const byte[] one) { long h = try hash(one); int i = try place(h); if (try given[i] == 0 && ngiven < 12000) { try given[i] = h; ngiven++; } }
+    void load_keys() {
+        byte called[160]; try name("group.", jid, called);
+        fill(given, 0L); ngiven = 0;
+        int n = try Keep::read(called, own);
+        for (int at = 0; at + 8 <= n; at += 8) { long h = try Pages::long_at(own, at); try given[try place(h)] = h; ngiven++; }
+    }
+    void keep_keys() {
+        byte called[160]; try name("group.", jid, called); int n = 0;
+        for (int i = 0; i < 16384; i++) { if (try given[i] != 0) { try Pages::put_long(own, n, try given[i]); n += 8; } }
+        try Keep::write(called, own, n);
+    }
+
+    // ---- encrypting ----
+
+    // A Message with one of ours in it, or the sender key of the group, to dst.
+    int sent_by_us(const byte[] src, int n, byte[] dst, bool secret) {
+        int from = Proto::n; int at = try Proto::open(31); try Proto::text(1, jid); try Proto::bytes(2, src, 0, n); try Proto::close(at);
+        Field box = try Proto::field(src, try Proto::whole(0, n), 35);
+        if (secret && box.id != 0) { try Proto::bytes(35, src, box.at, box.n); }
+        int k = Proto::n - from; Proto::n = from;
+        if (k > len(dst)) { fail TooBig; }
+        return copy(dst, 0, Proto::b, from, k);
+    }
+    int invitation(const byte[] me, const byte[] rest, int n, byte[] dst) {
+        byte key[1000]; int k = try Groups::invite(jid, me, key, 0); int from = Proto::n;
+        int at = try Proto::open(2); try Proto::text(1, jid); try Proto::bytes(2, key, 0, k); try Proto::close(at);
+        copy(Proto::b, Proto::n, rest, 0, n); Proto::n += n;
+        k = Proto::n - from; Proto::n = from;
+        if (k > len(dst)) { fail TooBig; }
+        return copy(dst, 0, Proto::b, from, k);
+    }
+    void whoever(byte[] me) { if (by_lid && Linked::lid[0] != 0) { copy(me, Linked::lid); } else { copy(me, Linked::jid); } }
+
+    void prepare(Post@ p) {
+        byte called[160];
+        if (try p.body == 0) {                                      // the letter becomes a Message now
+            Talk@ c = try Chats::get(jid); Found f;
+            if (c != null) { f = try Pages::by_id(c, try p.letter); }
+            if (f.page == null) { fail BadProto; }
+            int n = try Pages::body(f, own); int nmedia = try Store::get(try p.media, clear, 0, len(clear)); int from = Proto::n;
+            try Drafts::body(c, own, n, clear, nmedia);
+            try p.body = try keep(from);
+        }
+        nclear = try Store::get(try p.body, clear, 0, len(clear));
+        if (try p.kind == POST_NEW || try p.kind == POST_CHANGE) {
+            int from = Proto::n; try Proto::text(1, jid); try Proto::bytes(2, clear, 0, nclear); try Proto::number(3, utc_ms() / 1000);
+            try name("sent.", wa, called); try Keep::write_from(called, Proto::b, from, Proto::n - from); Proto::n = from;
+        }
+        ntwin = try sent_by_us(clear, nclear, twin, true);
+        if (!group || try p.kind == POST_AGAIN) { return; }
+        byte me[128]; try whoever(me);
+        int k = try invitation(me, clear, 0, twin);
+        common.at = nsealed; common.n = try Groups::encrypt(jid, me, clear, 0, nclear, sealed, nsealed); nsealed += common.n;
+        nclear = copy(clear, 0, twin, 0, k); ntwin = nclear;        // the others get the key alone
+    }
+    bool ours(const byte[] one) { return try Known::us(one); }
+    Seal seal(const byte[] one, const byte[] b, int n) {
+        Seal s; s.at = nsealed;
+        s.n = try Sessions::encrypt(one, b, 0, n, sealed, nsealed);
+        s.first = Sessions::first; nsealed += s.n;
+        return s;
+    }
+    void seal_for(int i) {
+        byte one[128]; try Devices::name(try Devices::list[i], one);
+        bool us = try ours(one);
+        if (!try Sessions::has(one)) { return; }                    // it goes without
+        Seal s; if (us) { s = try seal(one, twin, ntwin); } else { s = try seal(one, clear, nclear); }
+        s.to = i; try push(seals, s);
+    }
+
+    // ---- the stanza ----
+
+    void enc(Seal s, const byte[] type, const byte[] medium, bool hide, int count_) {
+        try Out::open("enc"); try Out::attr("v", "2"); try Out::attr("type", type);
+        if (count_ > 0) { try Out::attr_number("count", count_); }
+        else { if (try medium[0] != 0) { try Out::attr("mediatype", medium); } if (hide) { try Out::attr("decrypt-fail", "hide"); } }
+        try Out::bytes(sealed, s.at, s.n); try Out::close();
+    }
+    void say(Post@ p) {
+        PostKind kind = try p.kind; bool again = kind == POST_AGAIN; bool peer_ = kind == POST_PEER;
+        byte medium[20]; int n = try Store::get(try p.body, own, 0, len(own)); int what = try Drafts::kind(own, n); bool hide = what == 46; bool first = again;
+        byte one[128]; Talk@ c = try Chats::get(jid);
+        try Drafts::media(own, n, medium);
+        if (again) { try once_more(p, n); }
+        try Out::open("message"); try Out::attr("id", wa);
+        if (!again || group) { try Out::attr("to", jid); } else { try Devices::name(try p.who, one); try Out::attr("to", one); }
+        try Out::attr("type", what == 46 ? "reaction" : medium[0] != 0 ? "media" : "text");
+        if (peer_) { try Out::attr("category", "peer"); try Out::attr("push_priority", "high_force"); }
+        if (try p.edit > 0) { try Out::attr_number("edit", try p.edit); }
+        if (again) {
+            try Devices::name(try p.who, one);
+            if (group) { try Out::attr("participant", one); }
+            else { try Out::attr("device_fanout", "false"); if (!try Mail::ends(one, "lid") && try ours(one)) { try Out::attr("recipient", jid); } }
+        } else if (group) {
+            if (c != null && try c.timer > 0) { try Out::attr_number("expiration", try c.timer); }
+            try Out::attr("addressing_mode", by_lid ? "lid" : "pn");
+        }
+        if (group && !again) { try enc(common, "skmsg", medium, hide, 0); }
+        if (again) { first = true; try enc(single, single.first ? "pkmsg" : "msg", medium, false, try p.count); }
+        if (peer_) { Seal s = try seals[0]; first = s.first; try enc(s, s.first ? "pkmsg" : "msg", medium, hide, 0); }
+        else if (len(seals) > 0) {
+            try Out::open("participants");
+            for (int i = 0; i < len(seals); i++) {
+                Seal s = try seals[i]; first = first || s.first;
+                try Devices::name(try Devices::list[s.to], one);
+                try Out::open("to"); try Out::attr("jid", one); try enc(s, s.first ? "pkmsg" : "msg", medium, hide, 0); try Out::close();
+            }
+            try Out::close();
+        }
+        if (first) { byte account[2000]; int k = try Keep::read("wire.account", account); try Out::open("device-identity"); try Out::bytes(account, 0, k); try Out::close(); }
+        byte token[16];
+        if (!again && try Drafts::token(own, n, wa, jid, token) > 0) { try Out::open("reporting"); try Out::open("reporting_token"); try Out::attr("v", "2"); try Out::bytes(token, 0, 16); try Out::close(); try Out::close(); }
+        bool alone = !group && !again && !peer_;
+        if (alone && Lists::privacy_on_1to1) { try Trust::put(jid, false); }
+        if (peer_) { try Out::open("meta"); try Out::attr("appdata", "default"); try Out::close(); }
+        try Out::close();
+        if (alone && what != 12) { try Trust::wrote(jid); }
+        if (group && !again) {
+            for (int i = 0; i < len(targets); i++) { try Devices::name(try Devices::list[try targets[i]], one); try gets_key(one); }
+            try keep_keys();
+        }
+        if (kind == POST_NEW || kind == POST_CHANGE) { try p.step = POST_SAID; try p.since = time_ms(); current = null; } else { try drop(p); }
+    }
+    // For a device that could not read it: in a group with the key.
+    void once_more(Post@ p, int n) {
+        byte who[128]; try Devices::name(try p.who, who);
+        copy(clear, 0, own, 0, n); nclear = n;
+        if (group) {
+            byte me[128]; bool any = true;
+            if (Linked::lid[0] != 0 && try Groups::has(jid, Linked::lid)) { copy(me, Linked::lid); } else { copy(me, Linked::jid); any = try Groups::has(jid, me); }
+            if (any) { nclear = try invitation(me, own, n, clear); }
+        }
+        if (try ours(who)) { nclear = copy(clear, 0, twin, 0, try sent_by_us(clear, nclear, twin, false)); }
+        single = try seal(who, clear, nclear);
+    }
+
+    // ---- how it went ----
+
+    Post@ find(const byte[] id) {
+        byte have[128];
+        for (int i = 0; i < len(line); i++) { Post@ p = try line[i]; if ((int)(try p.kind) <= (int)POST_CHANGE) { try Devices::name(try p.wa, have); if (try Bytes::same(have, 0, id, 0, 128)) { return p; } } }
+        return null;
+    }
+    // Its letter is there under `id`, and now in this state.
+    Found becomes(Talk@ c, Found f, LetterState s, const byte[] why) {
+        int n = try Pages::body(f, own); int from = Proto::n;
+        try Written::copied(own, n, 12, 12, 18);
+        if (s != LETTER_FINE) { try Proto::number(12, (int)s); try Proto::text(18, why); }
+        int k = Proto::n - from; Proto::n = from;
+        return try Pages::change(f, true, Proto::b, from, k);
+    }
+    // Somebody has it.
+    void confirmed(const byte[] id) {
+        Post@ p = try find(id); byte called[160]; byte to[128];
+        if (p != null && try p.kind == POST_CHANGE) {
+            int n = try Store::get(try p.body, own, 0, len(own)); try Devices::name(try p.chat, to);
+            try Mail::ours(own, n, to, id, try p.at); try drop(p);
+            return;
+        }
+        try name("out.", id, called);
+        fill(to, 0); if (try Keep::read(called, to) <= 0) { return; }
+        try Keep::remove(called);
+        Talk@ c = try Chats::get(to); Found f;
+        if (c != null) { f = try Pages::by_name(c, id, 0, try Bytes::length(id), true, 0L); }
+        if (f.page != null) {
+            f = try becomes(c, f, LETTER_FINE, "");
+            long at = try Pages::id(f);
+            try Shown::news("MESSAGE_CREATE", f, p == null ? 0L : try p.shown);
+            Message@ m = try Model::message(at); if (alive(m)) { try m.state = MESSAGE_SENT; Model::changed++; }
+        }
+        if (p != null) { try drop(p); }
+    }
+    void failed(Post@ p, const byte[] why) {
+        if (current == p) { current = null; }
+        if (try p.kind == POST_CHANGE) { try undo(p, why); return; }
+        if (try p.kind != POST_NEW) { try drop(p); return; }
+        byte id[128]; byte called[160]; try Devices::name(try p.wa, id); try name("out.", id, called); try Keep::remove(called);
+        try p.step = POST_FAILED; try mark(p, LETTER_FAILED, why);
+        Message@ m = try Model::message(try p.shown); if (alive(m)) { try Discord::failed(m, why, try Bytes::length(why)); }
+        try Lists::tell("WhatsApp send failed: ", why, "");
+    }
+    void unsure(Post@ p, const byte[] why) {
+        if (try p.kind == POST_CHANGE) { try undo(p, why); return; }
+        try p.step = POST_UNSURE; try mark(p, LETTER_UNSURE, why);
+        Message@ m = try Model::message(try p.shown); if (alive(m)) { try Discord::unsure(m, why, try Bytes::length(why)); }
+    }
+    void mark(Post@ p, LetterState s, const byte[] why) {
+        byte to[128]; try Devices::name(try p.chat, to); Talk@ c = try Chats::get(to);
+        if (c == null) { return; }
+        Found f = try Pages::by_id(c, try p.letter);
+        if (f.page != null) { try becomes(c, f, s, why); }
+    }
+    // A change that did not come about: the letter is as it was.
+    void undo(Post@ p, const byte[] why) {
+        byte to[128]; try Devices::name(try p.chat, to); Talk@ c = try Chats::get(to); long id = try p.letter; int was = try p.was; int edit_ = try p.edit;
+        try p.was = 0;
+        if (edit_ == 1) { try Discord::not_edited(was, id); }
+        else if (edit_ > 0) { if (c != null) { try Discord::not_deleted(try c.channel, was, id); } else { try Store::drop(was); } }
+        else if (c != null) { Found f = try Pages::by_id(c, id); if (f.page != null) { try Shown::news("MESSAGE_UPDATE", f, 0L); } }
+        try Lists::tell(edit_ == 1 ? "WhatsApp did not take the edit: " : edit_ > 0 ? "WhatsApp did not delete the message: " : try p.on ? "Could not add reaction: " : "Could not remove reaction: ", why, "");
+        try drop(p);
+    }
+
+    pub void acked(int node) {
+        byte id[128]; Part q = try Nodes::attr(node, "id"); Part bad = try Nodes::attr(node, "error");
+        if (q.n == 0 || q.n > 127) { return; }
+        try Nodes::copy_of(q, id);
+        if (bad.n == 0) { try confirmed(id); return; }
+        byte why[80]; Post@ p = try find(id);
+        if (try Nodes::says(node, "error", "463")) { byte from[128]; Part f = try Nodes::attr(node, "from"); if (f.n > 0 && f.n < 128) { try Nodes::copy_of(f, from); try Trust::issue(from, utc_ms() / 1000); } }
+        int n = try Bytes::put(why, 0, "WhatsApp refused it (error "); copy(why, n, Nodes::b, bad.at, bad.n < 20 ? bad.n : 20); try Bytes::put(why, n + (bad.n < 20 ? bad.n : 20), ").");
+        if (p != null && try p.step == POST_SAID) { try failed(p, why); }
+    }
+    // A receipt from somebody else: they have all it names.
+    pub void arrived(int node) {
+        byte id[128];
+        try Nodes::copy_of(try Nodes::attr(node, "id"), id); try confirmed(id);
+        for (int i = try Nodes::first(try Nodes::child(node, "list")); i != 0; i = try Nodes::next(i)) { try Nodes::copy_of(try Nodes::attr(i, "id"), id); try confirmed(id); }
+    }
+    // One of ours has come back, with the history or from another device.
+    pub void came(const byte[] src, Field id) { if (id.n < 128) { try push(back, try Store::put(src, id.at, id.n)); } }
+    int back[*];
+
+    // Whether the screen shows this letter under another id: that of what it was sent as.
+    pub bool hides(long letter) {
+        for (int i = 0; i < len(line); i++) { Post@ p = try line[i]; if (try p.kind == POST_NEW && try p.letter == letter && alive(try Model::message(try p.shown))) { return true; } }
+        return false;
+    }
+    pub void dropped(Message@ m, Talk@ c) {
+        long id = try m.id; byte called[160]; byte who[128];
+        for (int i = len(line) - 1; i >= 0; i--) { Post@ p = try line[i]; if (try p.kind == POST_NEW && (try p.shown == try m.id || try p.letter == try m.id)) { id = try p.letter; try drop(p); } }
+        Mail::spot = try Pages::by_id(c, id);
+        if (Mail::spot.page == null) { return; }
+        int n = try Pages::body(Mail::spot, own); Letter l = try Written::open(own, n);
+        if (l.state == LETTER_FINE) { return; }
+        copy(who, 0, own, l.wa.at, l.wa.n);
+        try name("out.", who, called); try Keep::remove(called); try name("sent.", who, called); try Keep::remove(called);
+        try Mail::erase(true);
+    }
+
     pub void hosted(int node) { }
     pub void opened() { }
-    pub void closed() { }
-    pub void step() { }
-    pub void forget() { }
+    pub void closed() {
+        lost = time_ms();
+        for (int i = len(line) - 1; i >= 0; i--) {
+            Post@ p = try line[i]; PostStep s = try p.step;
+            if (s == POST_SAID) { try unsure(p, "The connection was lost before delivery was confirmed. Check your phone before resending."); }
+            else if ((int)s < (int)POST_SAID) { if (try p.kind == POST_PEER) { try drop(p); } else { try p.step = POST_WAITS; } }        // none of it has gone out
+        }
+        current = null;
+    }
+    // What was on its way when dc ended.
+    void left_over() {
+        try resize(old, 0);
+        for (Kept@ k = try Keep::after(null, "out."); k != null; k = try Keep::after(k, "out.")) { byte called[160]; try Keep::title(k, called); try push(old, try put(called)); }
+        for (int i = 0; i < len(old); i++) {
+            byte called[160]; byte to[128]; byte id[128]; try Devices::name(try old[i], called); try Store::drop(try old[i]);
+            try Keep::read(called, to); copy(id, 0, called, 4, 124);
+            Talk@ c = try Chats::get(to); Found f;
+            if (c != null) { f = try Pages::by_name(c, id, 0, try Bytes::length(id), true, 0L); }
+            if (f.page == null) { try Keep::remove(called); continue; }
+            int n = try Pages::body(f, own); Letter l = try Written::open(own, n);
+            if (l.state == LETTER_WAITS) { try becomes(c, f, LETTER_UNSURE, "dc closed before delivery was confirmed. Check your phone before resending."); }
+        }
+        try resize(old, 0);
+    }
+    int old[*];
+    // Nobody asks for it once more after a day.
+    void tidy() {
+        long now = utc_ms() / 1000;
+        for (Kept@ k = try Keep::after(null, "sent."); k != null; k = try Keep::after(k, "sent.")) {
+            int n = try Keep::body(k, own); Field at = try Proto::field(own, try Proto::whole(0, n), 3);
+            if (now - at.value > 86400) { byte called[160]; try Keep::title(k, called); try push(old, try put(called)); }
+        }
+        for (int i = 0; i < len(old); i++) { byte called[160]; try Devices::name(try old[i], called); try Keep::remove(called); try Store::drop(try old[i]); }
+        try resize(old, 0);
+    }
+    pub void forget() { while (len(line) > 0) { try drop(try line[0]); } try resize(askers, 0); begun = false; tidied = 0; }
+
+    // ---- who could not read it ----
+
+    // <receipt type="retry">: a device asks for messages once more, by what baileys does then.
+    pub void again(int node, const byte[] chat, const byte[] who) {
+        byte id[128]; byte to[128]; int k = try Nodes::child(node, "retry"); int times = (int)(try Nodes::number(k, "count")); if (times < 1) { times = 1; }
+        try Nodes::copy_of(try Nodes::attr(node, "id"), id);
+        int a = try asking(id, who);
+        if (id[0] == 0 || try askers[a].times >= 5) { return; }
+        try askers[a].times += 1;
+        try Known::name_of(chat, to);
+        bool has = false; int keys = try Nodes::child(node, "keys"); int theirs = try Devices::registration(node); Part five = try Nodes::content(try Nodes::child(keys, "type"));
+        if (keys != 0 && five.n == 1 && try Nodes::b[five.at] == 5 && try Devices::bundle(keys, theirs)) {
+            has = true; Sessions::begin(who, Devices::them) catch (e) { if (e == OutOfBudget) { fail e; } has = false; }
+        }
+        if (!has && theirs != 0) { int ours_ = try Sessions::registration(who); if (ours_ > 0 && ours_ != theirs) { try Sessions::drop(who); } }
+        if (try Sessions::has(who)) {
+            byte base[32]; try Sessions::base(who, base);
+            if (times == 2) { try copy(askers[a].base, base); }
+            else if (times > 2) { if (try Bytes::same(askers[a].base, 0, base, 0, 32)) { try Sessions::drop(who); } try fill(askers[a].base, 0); }
+        }
+        if (times > 1 && !has) { try Devices::renew(who); }
+        if (!has) { try Devices::again(who); }
+        if (try Mail::ends(to, "@g.us")) { byte called[160]; try name("group.", to, called); try Keep::remove(called); }
+        try once(to, who, id, times);
+        for (int i = try Nodes::first(try Nodes::child(node, "list")); i != 0; i = try Nodes::next(i)) { try Nodes::copy_of(try Nodes::attr(i, "id"), id); try once(to, who, id, times); }
+    }
+    int asking(const byte[] id, const byte[] who) {
+        long h = try Homes::hash(id, 0, try Bytes::length(id)) * 31 + try Homes::hash(who, 0, try Bytes::length(who));
+        for (int i = 0; i < len(askers); i++) { if (try askers[i].of == h) { return i; } }
+        Asking a; a.of = h;
+        if (len(askers) < 512) { try push(askers, a); return len(askers) - 1; }
+        int i = (int)h & 511; try askers[i] = a; return i;
+    }
+    void once(const byte[] to, const byte[] who, const byte[] id, int times) {
+        byte called[160]; byte chat[128];
+        if (try id[0] == 0) { return; }
+        int a = try asking(id, who);
+        if (try askers[a].times >= 5) { return; }
+        try name("sent.", id, called); int n = try Keep::read(called, own);
+        if (n <= 0) { return; }
+        Field m = try Proto::whole(0, n); Field c = try Proto::field(own, m, 1); Field body = try Proto::field(own, m, 2);
+        copy(chat, 0, own, c.at, c.n);
+        if (!try Bytes::same(chat, 0, to, 0, 128)) { return; }                      // it was never sent there
+        try askers[a].times += 1;
+        bool all = try Devices::number(who) == 0;
+        Post@ p = try make(all ? POST_ALL : POST_AGAIN, to, id);
+        try p.body = try Store::put(own, body.at, body.n); try p.count = times; try p.anew = all;
+        if (!all) { try p.who = try put(who); }
+    }
 }

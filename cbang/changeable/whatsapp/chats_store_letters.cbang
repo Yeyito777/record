@@ -2,16 +2,16 @@
 //   1 WhatsApp's id   2 it is ours   3 who wrote it, their one name (Known)   4 seconds   5 what they call themselves
 //   6 LetterKind   7 its text   8 its file: 1 type 2 name 3 size 4 width 5 height 6 seconds 7 flags 8 key 9 path 10 url
 //   9 what it answers: 1 its id 2 whose 3 the beginning of its text   10 a reaction: 1 whose 2 ours 3 emoji, empty for one taken back
-//   11 seconds of its last edit   12 LetterState   13 somebody it mentions   14 it was deleted
+//   11 seconds of its last edit   12 LetterState, and 18 why   13 somebody it mentions   14 it was deleted
 //   17 it came by the LID of the chat, or in a group of who wrote it: they are answered by the name they used
 //
 //     Letter l = try Written::open(b, n);          // its fields are places in b
 //     try Written::without(b, n, 10);              // all but these goes to the end of Proto::b, where others can follow
 enum LetterKind { LETTER_NONE, LETTER_TEXT, LETTER_IMAGE, LETTER_VIDEO, LETTER_AUDIO, LETTER_FILE, LETTER_STICKER, LETTER_UNKNOWN }    // the last: `text` says what it is, as we cannot show it
-enum LetterState { LETTER_FINE, LETTER_WAITS, LETTER_UNSURE }
+enum LetterState { LETTER_FINE, LETTER_WAITS, LETTER_UNSURE, LETTER_FAILED }      // of those we send, see Posts
 
 struct Letter {
-    Field wa; Field from; Field nick; Field words; Field file; Field quote;
+    Field wa; Field from; Field nick; Field words; Field file; Field quote; Field why;
     bool mine; bool gone; long at; long edited; LetterKind kind; LetterState state;
 }
 
@@ -34,7 +34,7 @@ module Written {
             case 5: return LETTER_FILE; case 6: return LETTER_STICKER; case 7: return LETTER_UNKNOWN; default: return LETTER_NONE;
         }
     }
-    LetterState state_of(long v) { return v == 1 ? LETTER_WAITS : v == 2 ? LETTER_UNSURE : LETTER_FINE; }
+    LetterState state_of(long v) { return v == 1 ? LETTER_WAITS : v == 2 ? LETTER_UNSURE : v == 3 ? LETTER_FAILED : LETTER_FINE; }
 
     pub Letter open(const byte[] b, int n) {
         Letter l;
@@ -52,6 +52,7 @@ module Written {
                 case 11: l.edited = f.value;
                 case 12: l.state = try state_of(f.value);
                 case 14: l.gone = f.value != 0;
+                case 18: l.why = f;
                 default: { }
             }
         }

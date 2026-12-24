@@ -41,7 +41,7 @@ module Devices {
     }
     // Its other name, if that is the LID.
     void by_lid(byte[] jid) { byte lid[128]; if (!try Bytes::has(jid, try Bytes::length(jid), "lid") && try Signal::lid_of(jid, lid) > 0) { copy(jid, lid); } }
-    int number(const byte[] jid) {
+    pub int number(const byte[] jid) {
         int n = try Bytes::length(jid); int k = 0; int v = 0;
         while (k < n && try jid[k] != ':' && try jid[k] != '@') { k++; }
         if (k == n || try jid[k] == '@') { return 0; }
@@ -72,6 +72,8 @@ module Devices {
         }
         return true;
     }
+    // This one alone.
+    pub void only(const byte[] jid) { try begin(); try push(list, try keep(jid)); }
     bool this_one(const byte[] jid) { int n = try Bytes::length(jid); return try Bytes::is(jid, 0, n, Linked::jid) || try Bytes::is(jid, 0, n, Linked::lid); }
 
     pub void look_up() {
@@ -164,6 +166,7 @@ module Devices {
     }
     pub bool waiting() { return lists_asked > 0 || keys_asked > 0 || begun < len(got); }
 
+    pub int due() { return begun < len(got) ? 0 : -1; }
     pub void step() {
         long until = time_us() + 1000;
         while (begun < len(got)) {

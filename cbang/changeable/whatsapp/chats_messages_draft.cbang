@@ -1,0 +1,240 @@
+// What a message of ours says: first in our own fields (Written), as it is kept and shown, then as WhatsApp's protobuf,
+// made as baileys makes it.
+//
+//     try Drafts::letter(m, c);                            the fields 6, 7, 9 and 13 of what the screen shows, at the end of Proto::b
+//     try Drafts::body(c, src, n, media, nmedia);          the Message for a letter; media: the fields of its file, see Attached
+//     try Drafts::edit(c, target, words, n); try Drafts::revoke(c, target); try Drafts::reaction(c, target, emoji, n);
+//     int k = try Drafts::token(src, n, wa, jid, dst);     what WhatsApp can check it by if somebody reports it; 0: there is none
+module Drafts {
+    byte raw[262144]; Json1 list[8000]; JsonReader@ reader;
+    byte words[262144]; int nwords; byte named[256][128]; int nnamed;           // a text as WhatsApp has it, and whom it mentions
+    byte own[262144]; byte other[262144];
+
+    void open(Message@ m) {
+        int n = try Store::get(try m.raw, raw, 0, len(raw));
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        if (!try Json::parse(reader, raw, list, len(list))) { fail TooBig; }
+    }
+    int get(const byte[] name) { return try Json::get(list, raw, 1, name); }
+
+    // Whether those in it go by their LIDs, as they do in nearly all groups by now: as in the last messages of others.
+    bool lids(Talk@ c) {
+        if (!try c.group) { return false; }
+        Found f = try Pages::last(c);
+        for (int i = 0; i < 50 && f.page != null; i++) {
+            int n = try Pages::body(f, other); Letter l = try Written::open(other, n);
+            if (!l.mine && !l.gone) { return try Proto::field(other, try Proto::whole(0, n), 17).id != 0; }
+            f = try Pages::before(f);
+        }
+        return true;
+    }
+
+    // src has <@id> for whom it mentions, as in Discord. Into `words`: their numbers there.
+    void unmention(Talk@ c, const byte[] src, int at, int n) {
+        nwords = 0; nnamed = 0;
+        int end = at + n; bool by_lid = false; bool asked = false;
+        while (at < end) {
+            int k = at + 2; long id = 0;
+            if (try src[at] == '<' && at + 3 < end && try src[at + 1] == '@') { while (k < end && try src[k] >= '0' && try src[k] <= '9') { id = id * 10 + try src[k] - '0'; k++; } }
+            if (id != 0 && k < end && try src[k] == '>' && nnamed < 256) {
+                byte jid[128]; byte lid[128];
+                if (try People::jid_of(id, jid) > 0) {
+                    if (!asked) { by_lid = try lids(c); asked = true; }
+                    if (by_lid && try Signal::lid_of(jid, lid) > 0) { copy(jid, lid); }
+                    try words[nwords] = '@'; nwords++;
+                    for (int i = 0; try jid[i] != 0 && try jid[i] != '@'; i++) { try words[nwords] = try jid[i]; nwords++; }
+                    bool before = false;
+                    for (int i = 0; i < nnamed; i++) { before = before || try Bytes::same(named[i], 0, jid, 0, 128); }
+                    if (!before) { try copy(named[nnamed], jid); nnamed++; }
+                    at = k + 1; continue;
+                }
+            }
+            try words[nwords] = try src[at]; nwords++; at++;
+        }
+    }
+
+    pub void letter(Message@ m, Talk@ c) {
+        try open(m);
+        int n = try Json::text(list, raw, try get("content"), own, 0, len(own) - 1);
+        long to = try Json::id(list, raw, try Json::get(list, raw, try get("message_reference"), "message_id"));
+        try unmention(c, own, 0, n);
+        try Proto::number(6, (int)LETTER_TEXT);
+        if (nwords > 0) { try Proto::bytes(7, words, 0, nwords); }
+        if (to != 0) { try quote(c, to); }
+        for (int i = 0; i < nnamed; i++) { byte jid[128]; int k = try Known::name_of(named[i], jid); try Proto::bytes(13, jid, 0, k); }
+    }
+    void quote(Talk@ c, long to) {
+        Found f = try Pages::by_id(c, to);
+        if (f.page == null) { return; }
+        int n = try Pages::body(f, own); Letter l = try Written::open(own, n); byte jid[128];
+        if (l.gone) { return; }
+        if (l.mine) { try Known::me(jid); } else if (l.from.n > 0) { copy(jid, 0, own, l.from.at, l.from.n); } else { try Chats::jid(c, jid); }
+        int k = 0; int letters = 0;
+        while (k < l.words.n) { if ((try own[l.words.at + k] & 0xc0) != 0x80) { letters++; if (letters > 160) { break; } } k++; }
+        int at = try Proto::open(9);
+        try Proto::bytes(1, own, l.wa.at, l.wa.n); try Proto::text(2, jid); if (k > 0) { try Proto::bytes(3, own, l.words.at, k); }
+        try Proto::close(at);
+    }
+
+    // ---- WhatsApp's ----
+
+    byte context[262144]; int ncontext;                     // a ContextInfo
+
+    // What it answers, whom it mentions and when it disappears.
+    void surround(Talk@ c, const byte[] src, Letter l) {
+        int from = Proto::n; byte jid[128];
+        Field wa = try Proto::field(src, l.quote, 1); Field whose = try Proto::field(src, l.quote, 2); Field said = try Proto::field(src, l.quote, 3);
+        if (wa.n > 0) {
+            byte me[128]; bool ours = false;
+            copy(jid, 0, src, whose.at, whose.n); ours = try Known::us(jid);
+            Found f = try Pages::by_name(c, src, wa.at, wa.n, ours, 0L); Letter q;
+            if (f.page != null) { int n = try Pages::body(f, own); q = try Written::open(own, n); if (!ours && try c.group) { try Seen::called(jid, try Proto::field(own, try Proto::whole(0, n), 17).id != 0); } }
+            if (ours) { try Known::me(me); copy(jid, me); }
+            try Proto::bytes(1, src, wa.at, wa.n); try Proto::text(2, jid);
+            int at = try Proto::open(3);
+            if (q.kind == LETTER_TEXT || q.kind == LETTER_UNKNOWN) { try Proto::bytes(1, own, q.words.at, q.words.n); }
+            else if (q.kind != LETTER_NONE && q.words.n > 0) { int k = try Proto::open(6); try Proto::bytes(1, own, q.words.at, q.words.n); try Proto::close(k); }
+            else if (q.kind != LETTER_NONE) { try Proto::text(1, ""); }
+            else { try Proto::bytes(1, src, said.at, said.n); }
+            try Proto::close(at);
+        }
+        bool by_lid = false; bool asked = false;
+        for (Field f = l.wa; f.id != 0; f = try Proto::next(src, f)) {
+            if (f.id != 13) { continue; }
+            if (!asked) { by_lid = try lids(c); asked = true; }
+            byte lid[128]; fill(jid, 0); copy(jid, 0, src, f.at, f.n);
+            if (by_lid && try Signal::lid_of(jid, lid) > 0) { copy(jid, lid); }
+            try Proto::text(15, jid);
+        }
+        if (try c.timer > 0) { try Proto::number(25, try c.timer); }
+        if (asked) { try Proto::number(70, 0); }
+        ncontext = Proto::n - from; Proto::n = from;
+        copy(context, 0, Proto::b, from, ncontext);
+    }
+    // One of WhatsApp's proofs that a message is ours; those who react to it encrypt with it.
+    void secret() {
+        byte some[32]; try System::random(some, 0, 32);
+        int at = try Proto::open(35); try Proto::bytes(3, some, 0, 32); try Proto::close(at);
+    }
+
+    pub void body(Talk@ c, const byte[] src, int n, const byte[] media, int nmedia) {
+        Letter l = try Written::open(src, n);
+        try surround(c, src, l);
+        if (l.kind == LETTER_TEXT) {
+            int at = try Proto::open(6); try Proto::bytes(1, src, l.words.at, l.words.n); if (ncontext > 0) { try Proto::bytes(17, context, 0, ncontext); } try Proto::close(at);
+            try secret(); return;
+        }
+        int id = l.kind == LETTER_IMAGE ? 3 : l.kind == LETTER_VIDEO ? 9 : l.kind == LETTER_AUDIO ? 8 : 7; int under = id == 3 ? 3 : id == 9 ? 7 : 20;
+        bool text = l.words.n > 0 && id != 8; bool around = ncontext > 0;
+        int at = try Proto::open(id);
+        for (Field f = try Proto::first(media, try Proto::whole(0, nmedia)); ; f = try Proto::next(media, f)) {
+            if (text && (f.id == 0 || f.id > under)) { try Proto::bytes(under, src, l.words.at, l.words.n); text = false; }
+            if (around && (f.id == 0 || f.id > 17) && !(text && under < 17)) { try Proto::bytes(17, context, 0, ncontext); around = false; }
+            if (f.id == 0) { break; }
+            try Proto::bytes_or_number(media, f);
+        }
+        if (text) { try Proto::bytes(under, src, l.words.at, l.words.n); }
+        try Proto::close(at); try secret();
+    }
+
+    // The key of one of our letters, in own[0..n).
+    void key(Talk@ c, int n) {
+        Letter l = try Written::open(own, n); byte jid[128];
+        int at = try Proto::open(1);
+        try Chats::jid(c, jid); try Proto::text(1, jid); try Proto::flag(2, l.mine); try Proto::bytes(3, own, l.wa.at, l.wa.n);
+        if (!l.mine && try c.group) {
+            fill(jid, 0); copy(jid, 0, own, l.from.at, l.from.n);
+            try Seen::called(jid, try Proto::field(own, try Proto::whole(0, n), 17).id != 0); try Proto::text(4, jid);
+        }
+        try Proto::close(at);
+    }
+    // These change another: false if there is no such.
+    pub bool edit(Talk@ c, long target, const byte[] text, int n) {
+        Found f = try Pages::by_id(c, target);
+        if (f.page == null) { return false; }
+        try unmention(c, text, 0, n);
+        int k = try Pages::body(f, own);
+        int at = try Proto::open(12);
+            try key(c, k); try Proto::number(2, 14);
+            int e = try Proto::open(14); int t = try Proto::open(6); try Proto::bytes(1, words, 0, nwords);
+            if (nnamed > 0) { int x = try Proto::open(17); for (int i = 0; i < nnamed; i++) { try Proto::text(15, named[i]); } try Proto::number(70, 0); try Proto::close(x); }
+            try Proto::close(t); try Proto::close(e);
+            try Proto::number(15, utc_ms());
+        try Proto::close(at); try secret();
+        return true;
+    }
+    pub bool revoke(Talk@ c, long target) {
+        Found f = try Pages::by_id(c, target);
+        if (f.page == null) { return false; }
+        int k = try Pages::body(f, own); int at = try Proto::open(12);
+        try key(c, k); try Proto::number(2, 0);
+        try Proto::close(at); try secret();
+        return true;
+    }
+    pub bool reaction(Talk@ c, long target, const byte[] emoji, int n) {
+        Found f = try Pages::by_id(c, target);
+        if (f.page == null) { return false; }
+        int k = try Pages::body(f, own); Letter l = try Written::open(own, k); int at = try Proto::open(46);
+        try key_of_reaction(c, k, l); try Proto::bytes(2, emoji, 0, n); try Proto::number(4, utc_ms());
+        try Proto::close(at);
+        return true;
+    }
+    // In a group, one of our own names us too.
+    void key_of_reaction(Talk@ c, int n, Letter l) {
+        if (!l.mine || !try c.group) { try key(c, n); return; }
+        byte jid[128]; int at = try Proto::open(1);
+        try Chats::jid(c, jid); try Proto::text(1, jid); try Proto::flag(2, true); try Proto::bytes(3, own, l.wa.at, l.wa.n);
+        try Known::me(jid); try Proto::text(4, jid);
+        try Proto::close(at);
+    }
+
+    // ---- what it is ----
+
+    // The number of the field that says it.
+    pub int kind(const byte[] src, int n) {
+        for (Field f = try Proto::first(src, try Proto::whole(0, n)); f.id != 0; f = try Proto::next(src, f)) { if (f.id != 2 && f.id != 35) { return f.id; } }
+        return 0;
+    }
+    // As the server is told: an image, a voice message; nothing for a text.
+    pub void media(const byte[] src, int n, byte[] dst) {
+        int k = try kind(src, n); Field m = try Proto::field(src, try Proto::whole(0, n), k); fill(dst, 0);
+        if (k == 3) { copy(dst, "image"); } else if (k == 7) { copy(dst, "document"); }
+        else if (k == 9) { Field gif = try Proto::field(src, m, 8); copy(dst, gif.value != 0 ? "gif" : "video"); }
+        else if (k == 8) { Field voice = try Proto::field(src, m, 6); copy(dst, voice.value != 0 ? "ptt" : "audio"); }
+    }
+
+    // The fields that count for that, and of these the ones in them; of the kinds that we send.
+    bool counts(int kind, int id) {
+        switch (kind) {
+            case 3: return id == 2 || id == 3 || id == 8 || id == 11 || id == 25;
+            case 6: return id == 1 || id == 30;
+            case 7: return id == 2 || id == 7 || id == 10 || id == 20;
+            case 8: return id == 2 || id == 7 || id == 9 || id == 21;
+            case 9: return id == 2 || id == 6 || id == 7 || id == 13 || id == 20;
+            case 12: return id == 1 || id == 2 || id == 15;
+            default: return false;
+        }
+    }
+    pub int token(const byte[] src, int n, const byte[] wa, const byte[] jid, byte[] dst) {
+        int k = try kind(src, n); Field m = try Proto::field(src, try Proto::whole(0, n), k); Field all = try Proto::whole(0, n);
+        Field box = try Proto::field(src, all, 35); Field key = try Proto::field(src, box, 3);
+        if (key.n != 32 || k == 46) { return 0; }
+        int from = Proto::n;
+        // the library counts the padding too, as far as that reads as fields: a new one for each sending
+        byte dice[1]; try System::random(dice, 0, 1); int pad = ((int)dice[0] & 15) + 1;
+        if (pad != 5 && pad != 8 && pad != 9 && pad != 16) { return 0; }
+        for (int i = 0; i < pad && (pad == 8 || pad == 9); i++) { try Proto::b[Proto::n] = (byte)pad; Proto::n++; }
+        int at = try Proto::open(k);
+        for (Field f = try Proto::first(src, m); f.id != 0; f = try Proto::next(src, f)) { if (try counts(k, f.id)) { try Proto::bytes_or_number(src, f); } }
+        if (Proto::n == at) { Proto::n = from; return 0; }
+        try Proto::close(at);
+        byte info[512]; byte secret_[32]; byte none[32]; byte real[32]; byte sum[32]; int i = 0;
+        i = try Bytes::put(info, i, wa); i = try Bytes::put(info, i, jid); i = try Bytes::put(info, i, jid); try Bytes::put(info, i, "Report Token");
+        copy(secret_, 0, src, key.at, 32);
+        try Hmac::hkdf(none, 32, secret_, 32, info, real, 32);
+        try Hmac::of(real, 32, Proto::b, from, Proto::n - from, sum, 0);
+        Proto::n = from; copy(dst, 0, sum, 0, 16);
+        return 16;
+    }
+}

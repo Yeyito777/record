@@ -111,8 +111,8 @@ module Pages {
         try s.talk.count += try p.count - try s.count; try s.count = try p.count;
         return p;
     }
-    long long_at(const byte[] b, int at) { return try get_int(b, at) & 0xffffffffL | (long)(try get_int(b, at + 4)) << 32; }
-    void put_long(byte[] b, int at, long v) { try put_int(b, at, (int)v); try put_int(b, at + 4, (int)(v >> 32)); }
+    pub long long_at(const byte[] b, int at) { return try get_int(b, at) & 0xffffffffL | (long)(try get_int(b, at + 4)) << 32; }
+    pub void put_long(byte[] b, int at, long v) { try put_int(b, at, (int)v); try put_int(b, at + 4, (int)(v >> 32)); }
 
     void flush(Page@ p) {
         if (!try p.dirty || !alive(try p.sheet)) { return; }

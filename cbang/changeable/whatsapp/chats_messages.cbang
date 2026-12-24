@@ -72,7 +72,7 @@ module Mail : Hears(10) {
         if (p.n >= len(dst)) { fail TooBig; }
         return try Nodes::copy_of(p, dst);
     }
-    bool ends(const byte[] jid, const byte[] server) { return try Bytes::has(jid, try Bytes::length(jid), server); }
+    pub bool ends(const byte[] jid, const byte[] server) { return try Bytes::has(jid, try Bytes::length(jid), server); }
     pub bool group(int kept) { byte jid[128]; try Store::get(kept, jid, 0, 127); return try ends(jid, "@g.us"); }
     pub bool person(const byte[] jid) { return try ends(jid, "@s.whatsapp.net") || try ends(jid, "@lid") || try ends(jid, "@hosted") || try ends(jid, "@hosted.lid"); }
     bool lid(const byte[] jid) { return try ends(jid, "@lid"); }
@@ -189,6 +189,7 @@ module Mail : Hears(10) {
     // The one of the envelope, whose content is the Message m.
     void taken(const byte[] src, Field m) {
         m = try Content::bare(src, m);
+        if (m.id == 0) { try not_waiting(); return; }
         Field p = try Proto::field(src, m, 12); Field r = try Proto::field(src, m, 46);
         if (p.id != 0) { try protocol(src, p); return; }
         if (!try shown_here()) { return; }
@@ -299,6 +300,12 @@ module Mail : Hears(10) {
         try taken(src, try Proto::field(src, web, 2));
     }
 
+    // A change of ours that WhatsApp has taken.
+    pub void ours(const byte[] src, int n, const byte[] chat, const byte[] id, long at) {
+        copy(in_chat, chat); copy(in_who, Linked::jid); copy(wa_id, id); nwa = try Bytes::length(id); in_mine = true; in_admin = false; in_at = at; nnick = 0; by_lid = false;
+        try taken(src, try Proto::whole(0, n));
+    }
+
     // ---- receipts, and who writes ----
 
     void receipt(int node) {
@@ -383,6 +390,11 @@ module Mail : Hears(10) {
         Known::me_id = Linked::jid[0] == 0 ? 0L : try Shown::id_of(Linked::jid);
         try Pages::step(); try give(); try Missed::step(); try Devices::step(); try Posts::step(); try Attached::step();
     }
+    // Whether the next tick has something to do, in ms; -1: not that we know.
+    pub int due() {
+        for (int i = 0; i < len(wants); i++) { if (!try wants[i].phone) { return 0; } }
+        int a = try Devices::due(); return a == 0 ? a : try Posts::due();
+    }
     pub void forget() { try resize(wants, 0); online = false; try Missed::forget(); try Devices::forget(); try Posts::forget(); try Attached::forget(); try Seen::forget(); }
 
     // Asks our own phone for something: src has a ProtocolMessage. `id` becomes what its answer will name.
@@ -425,7 +437,7 @@ module Mail : Hears(10) {
             try Proto::bytes_or_number(made, f); changed = true;
         }
         if (l.edited > o.edited) { try Proto::number(11, l.edited); }
-        if (o.state != LETTER_FINE && l.state == LETTER_FINE) { try Proto::number(12, 0L); changed = true; }
+        if (o.state != LETTER_FINE && l.state == LETTER_FINE) { try Proto::number(12, 0L); changed = true; try Posts::came(made, l.wa); }
         n = Proto::n - from; Proto::n = from;
         if (!changed) { return false; }
         spot = try Pages::change(spot, live, Proto::b, from, n); other = true;

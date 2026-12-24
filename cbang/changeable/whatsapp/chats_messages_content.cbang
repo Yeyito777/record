@@ -324,8 +324,9 @@ module Content {
             default: {                                      // a poll
                 try say("[Poll]"); try behind(src, f, 2);
                 for (Field o = try Proto::first(src, f); o.id != 0; o = try Proto::next(src, o)) {
+                    if (o.id != 3) { continue; }
                     Field t = try Proto::field(src, o, 1);
-                    if (o.id != 3 || t.n == 0 || t.n > 1000) { continue; }
+                    if (t.n == 0 || t.n > 1000) { continue; }
                     byte k[1010]; int n = try Bytes::put(k, 0, "• "); copy(k, n, src, t.at, t.n); try line(k, 0, n + t.n);
                 }
                 return try said("");
