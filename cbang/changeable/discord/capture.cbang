@@ -54,7 +54,7 @@ module Capture {
 
     // ffmpeg reads commands as if they were typed; this one marks the next pictures as new scenes, one or two of them.
     pub void key_next() {
-        if (film == 0 || time_ms() - asked_at < 400) { return; }
+        if (film == 0 || !headed || time_ms() - asked_at < 400) { return; }         // before it runs, the pty would only say it back to us; and the first one is one
         asked_at = time_ms();
         pty_write(film, "cmetadata@key -1 enable lt(st(0,ld(0)+1),3)\n", 44) catch { }
     }

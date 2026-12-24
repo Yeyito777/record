@@ -154,7 +154,8 @@ export class Calls {
     if (!this.shown) return;
     const c = this.call; this.shown.stop(4014); if (!unavailable) this.shown = null;
     if (c && !unavailable) this.state(c.guild, c.channel, this.me, c.server.session, { ...this.mute, self_stream: false });
-    this.told("STREAM_DELETE", { stream_key: this.shownAs, reason, unavailable });
+    const tell = () => this.told("STREAM_DELETE", { stream_key: this.shownAs, reason, unavailable });
+    if (reason === "unauthorized") setTimeout(tell, 100); else tell();        // the line often ends before the reason is known
   }
 
   socket(host: string): VoiceServer | null { return this.shown && host.startsWith(`demo-o${this.shows_}.`) ? this.shown.server : this.stream && host.startsWith(`demo-s${this.streams}.`) ? this.stream.server : this.call && host.startsWith(`demo-${this.call.number}.`) ? this.call.server : null; }

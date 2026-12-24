@@ -197,7 +197,8 @@ module Show {
     pub void news(const Json1[] list, const byte[] src, int t, int d) {
         byte which[128];
         int k = try Json::text(list, src, try Json::get(list, src, d, "stream_key"), which, 0, 127);
-        if (!on || !asked || k != try Bytes::length(name) || !(try Bytes::same(which, 0, name, 0, k))) { return; }
+        if (!on || k != try Bytes::length(name) || !(try Bytes::same(which, 0, name, 0, k))) { return; }
+        if (!asked && !(try Json::is(list, src, t, "STREAM_DELETE"))) { return; }
         if (try Json::is(list, src, t, "STREAM_CREATE")) {
             server = try Json::id(list, src, try Json::get(list, src, d, "rtc_server_id")); place = try Json::id(list, src, try Json::get(list, src, d, "rtc_channel_id"));
             has_place = server != 0;
@@ -211,12 +212,12 @@ module Show {
         } else if (try Json::is(list, src, t, "STREAM_DELETE")) {
             k = try Json::text(list, src, try Json::get(list, src, d, "reason"), which, 0, 127);
             bool gone = try Json::yes(list, try Json::get(list, src, d, "unavailable"));
-            if (!gone && try Bytes::is(which, 0, k, "user_requested")) { if (state != SHOW_ASKING) { try over("it was ended elsewhere"); } return; }        // or an earlier wish of ours
+            if (!gone && try Bytes::is(which, 0, k, "user_requested")) { if (state != SHOW_ASKING || (!asked && tries > 0)) { try over("it was ended elsewhere"); } return; }        // or an earlier wish of ours
             has_place = false;
             if (!gone && try Bytes::is(which, 0, k, "unauthorized")) { try over("you may not stream here"); }
             else if (!gone && try Bytes::is(which, 0, k, "stream_full")) { try over("the stream is full"); }
             else if (!gone && (try Bytes::is(which, 0, k, "invalid_channel") || try Bytes::is(which, 0, k, "safety_guild_rate_limited"))) { try over("Discord does not allow it here"); }
-            else { try again("its server cannot be reached"); }
+            else if (asked) { try again("its server cannot be reached"); }        // the line may end before this is said: then we are at it already
         }
     }
 }
