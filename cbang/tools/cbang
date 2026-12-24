@@ -1,7 +1,9 @@
 #!/bin/sh
 # C! as dc needs it: floor level 31 (the sound's name and delay). CBANG names another.
 # What it tells about a running dc goes through a filter, as a Discord token must not end up in a log or a chat.
-cbang=${CBANG:-$HOME/Workspace/active-development/cbang/cbang}
+cbang=$CBANG
+for each in "$HOME/Workspace/active-development/cbang/cbang" "$HOME/Desktop/cbang/cbang"; do [ -n "$cbang" ] || [ ! -x "$each" ] || cbang=$each; done
+[ -n "$cbang" ] || { echo "dc needs C!: https://github.com/Yeyito777/cbang" >&2; exit 1; }
 case $1 in
     dump|errors|net|pty|status|perf)
         said=$("$cbang" "$@" 2>&1); code=$?

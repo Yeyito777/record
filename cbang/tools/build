@@ -6,6 +6,7 @@ export CBANG_JOBS="${CBANG_JOBS:-3}"
 d="${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-builds"
 mkdir -p "$d/tmp"
 export TMPDIR="$d/tmp"         # for the compiler's own files: /tmp is in memory, and has been full
+command -v flock >/dev/null || exec "$@"        # a Mac has none
 exec 9>"$d/queue"
 flock 9                         # who has it is the next
 while :; do
