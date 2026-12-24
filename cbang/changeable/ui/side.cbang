@@ -637,7 +637,7 @@ module Side {
 
     // ---- doing something with the selected row ----
 
-    void open(Channel@ c) { if (alive(c)) { try App::go(c); } }
+    void open(Channel@ c) { if (alive(c)) { SideRows::current = try SideRows::place_of(c); try App::go(c); } }
 
     // Enter and a click.
     void act() {

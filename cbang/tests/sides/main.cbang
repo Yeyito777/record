@@ -36,7 +36,7 @@ module Test {
         if (s == 21) { try Look::press("jj", 0); try enter(); }
         if (s == 22) { try Look::press("m", 0); try enter(); }
         if (s == 23) { try Look::press("m", 0); }
-        if (s == 24) { try Look::press("/quiet", 0); try enter(); try enter(); try Look::press(":noh", 0); try enter(); }
+        if (s == 24) { try find_quiet(); try Look::press("gg", 0); try enter(); try find_quiet(); }
         if (s == 25) { try Chat::pinned(); try Shortcuts::to(FOCUS_SIDE); try Look::tap(Keys::ESCAPE, 0); try Look::press(";", Keys::CTRL); }
         if (s == 26) { try Shortcuts::to(FOCUS_MEMBERS); try Look::press("G", 0); }
         if (s == 27) { try Shortcuts::to(FOCUS_SIDE); try Look::press("/quiet", 0); try enter(); try Look::press(";j", 0); try enter(); try enter(); }
@@ -52,6 +52,8 @@ module Test {
         if (s == 37) { try Look::press("l", 0); }
         if (s == 38) { try Look::press("h", 0); }
     }
+
+    void find_quiet() { try Look::press("/quiet", 0); try enter(); try enter(); try Look::press(":noh", 0); try enter(); }
 
     bool right(int s) {
         if (s == 0) {
@@ -100,6 +102,7 @@ module Test {
         if (s == 24) {
             if (App::chat == null || try App::chat.asking) { return false; }
             try Look::check(try Look::shows("Record Lounge / #quiet"), "a channel opened");
+            try Look::check(SideRows::server == try SideRows::place_of(App::chat), "one that is open already is found again, in its server");
         }
         if (s == 25) { if (!(try Look::shows(" Members (47)"))) { return false; } try Look::check(try Look::shows("▸ Demo User"), "the member list, on ourselves"); try Look::check(!Chat::pins, "escape in the sidebar leaves the pinned messages"); }
         if (s == 26) { try Look::check(Members::at == 46, "its end"); }
