@@ -63,7 +63,7 @@ async function begin() {
 // The questions for older ones.
 async function questions() {
   for (;; await wait(50)) for (const each of post.came.splice(0)) for (const m of each.by.values()) {
-    const q = m.protocolMessage?.peerDataOperationRequestMessage?.historySyncOnDemandRequest; if (!q) continue;
+    const q = m.deviceSentMessage?.message?.protocolMessage?.peerDataOperationRequestMessage?.historySyncOnDemandRequest; if (!q) continue;
     const list = data.messagesByChatId.get(q.chatJid!) ?? []; const at = list.findIndex((x) => x.id === q.oldestMsgId);
     await wait(400); await tell(await account.history({ syncType: 6, conversations: [at < 0 ? { id: q.chatJid, messages: [] } : await page(q.chatJid!, at, q.onDemandMsgCount!)] } as any, { request: each.id }));
     break;
