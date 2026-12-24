@@ -28,7 +28,7 @@ module ChatKeys {
             return;
         }
         if (normal && (t == 'r' || t == 'R')) { try drop(); try Prompt::reply(m, t == 'r'); return; }
-        if (normal && t == 'e' && count == 0 && alive(m) && try m.state == MESSAGE_SENT && try Prompt::mine(m)) { try Prompt::edit(m); return; }
+        if (normal && t == 'e' && count == 0 && alive(m) && try m.state == MESSAGE_SENT && try Homes::service(try m.channel) < 0 && try Prompt::mine(m)) { try Prompt::edit(m); return; }
         if (len(Chat::flow) == 0 || !alive(ChatCursor::at.m)) {
             if (e.key == Keys::ESCAPE) { Prompt::mode = MODE_NORMAL; }
             if (t == 'i' || t == 'a') { try Prompt::focus(t == 'a'); }
@@ -117,6 +117,11 @@ module ChatKeys {
     // Once marks it, twice deletes it.
     void remove(Message@ m) {
         if (!alive(m)) { doomed = 0; return; }
+        if (try Homes::service(try m.channel) >= 0 && try m.state != MESSAGE_NOTE) {
+            doomed = 0;
+            if (try m.state == MESSAGE_SENT || try m.state == MESSAGE_SENDING) { try App::tell("Deleting external messages is not supported yet.", TONE_WARNING); } else { try Discord::delete(m); }
+            return;
+        }
         if (doomed != try m.id) { doomed = try m.id; return; }
         doomed = 0;
         try Discord::delete(m);

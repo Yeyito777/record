@@ -31,6 +31,7 @@ struct Mark {
     int line; int col; int h; int w;    // where a picture goes; h 0: not until its size is known, or never
     Rect box; bool gone;            // the room it was to have; gone: it could not be had, and words say so
     int most_h; int wide; int tall; // its pixels, as Discord says
+    bool guess; bool stays;         // guess: nobody said, they are what such pictures mostly have. stays: it keeps the room it has if it turns out otherwise
 }
 
 struct Bared { long id; int nth; }
@@ -602,6 +603,7 @@ module Lay {
             Mark f; f.kind = MARK_FILE; f.id = try id(a, "id"); f.image = image; f.cover = try cover(a); f.size = try id(a, "size");
             f.wide = try Json::number(parts, raw, try get(a, "width")); f.tall = try Json::number(parts, raw, try get(a, "height"));
             f.url = try kept(a, "url"); f.name = try kept(a, "filename");
+            if (!image && !details && try plays_above(v, a)) { try Marks::drop(f); continue; }
             if (try Kinds::voice(parts, raw, v)) {
                 Pen q = try Theme::ink(Theme::accent); q.tag = try Marks::add(f);
                 try Rich::say("🎤 Voice message", q); try Rich::raw(words, 0, try Kinds::length(parts, raw, a, words, 0), try Theme::ink(Theme::muted));
@@ -632,17 +634,49 @@ module Lay {
     // Whether Discord says of a file or a picture that it moves.
     pub bool animated(int a) { return (try Json::number(parts, raw, try get(a, "flags")) & 32) != 0; }
 
+    // Whether the file is the film of a picture that is shown, and plays there.
+    bool plays_above(int v, int film) {
+        if (!PictureFilms::able) { return false; }
+        for (int a = try Json::first(parts, try get(v, "attachments")); a != 0; a = try Json::next(parts, a)) {
+            int m = try get(a, "moves"); int u = try get(film, "url");
+            if (m != 0 && try shown(try id(a, "id")) && try parts[m].n == try parts[u].n && try Bytes::same(raw, try parts[m].at, raw, try parts[u].at, try parts[u].n)) { return true; }
+        }
+        return false;
+    }
+
+    // An attachment that is a picture.
+    Mark still(int a) {
+        Mark m; m.kind = MARK_PICTURE; m.id = try id(a, "id"); m.size = try id(a, "size"); m.image = true; m.cover = try cover(a);
+        m.url = try kept(a, "url"); m.name = try kept(a, "filename");
+        m.wide = try Json::number(parts, raw, try get(a, "width")); m.tall = try Json::number(parts, raw, try get(a, "height"));
+        if (m.wide <= 0 || m.tall <= 0) { m.wide = try Json::number(parts, raw, try get(a, "placeholder_width")); m.tall = try Json::number(parts, raw, try get(a, "placeholder_height")); m.guess = m.wide > 0; }
+        byte name[512];
+        int n = try Store::get(m.name, name, 0, len(name));
+        if (try get(a, "moves") != 0) { m.moves = try kept(a, "moves"); }
+        else if (try ends(name, n, ".gif") || try animated(a)) { m.moves = try kept(a, "url"); }
+        return m;
+    }
+
     // The pictures of a message, under its text.
     void pictures(int v) {
-        for (int a = try Json::first(parts, try get(v, "attachments")); a != 0; a = try Json::next(parts, a)) {
-            if (!(try picture(a)) || !(try shown(try id(a, "id")))) { continue; }
-            Mark m; m.kind = MARK_PICTURE; m.id = try id(a, "id"); m.size = try id(a, "size"); m.image = true; m.cover = try cover(a);
-            m.url = try kept(a, "url"); m.name = try kept(a, "filename");
-            m.wide = try Json::number(parts, raw, try get(a, "width")); m.tall = try Json::number(parts, raw, try get(a, "height"));
-            byte name[512];
-            int n = try Store::get(m.name, name, 0, len(name));
-            if (try ends(name, n, ".gif") || try animated(a)) { m.moves = try kept(a, "url"); }
-            try boxed(m, 0, 72, 16);
+        int all = try Json::first(parts, try get(v, "attachments"));
+        int album[32]; int nalbum = 0;
+        if (try Json::yes(parts, try get(v, "grid"))) {
+            for (int a = all; a != 0 && nalbum < len(album); a = try Json::next(parts, a)) {
+                if (!(try picture(a)) || !(try shown(try id(a, "id")))) { continue; }
+                Mark m = try fit(try still(a), ((most < 72 ? most : 72) - 1) / 2, 8);
+                if (!m.gone && m.wide > 0) { try album[nalbum] = a; nalbum++; }
+                try Marks::drop(m);
+            }
+            if (nalbum < 2) { nalbum = 0; }
+            for (int k = 0; k < nalbum; k += 2) { try side_by_side(try album[k], k + 1 < nalbum ? try album[k + 1] : 0); }
+        }
+        for (int a = all; a != 0; a = try Json::next(parts, a)) {
+            bool there = false;
+            for (int k = 0; k < nalbum; k++) { if (try album[k] == a) { there = true; } }
+            if (there || !(try picture(a)) || !(try shown(try id(a, "id")))) { continue; }
+            int tall = try Json::number(parts, raw, try get(a, "max_rows"));
+            try boxed(try still(a), 0, 72, tall > 0 && tall < 16 ? tall : 16);
         }
         for (int s = try Json::first(parts, try stickers(parts, raw, v)); s != 0; s = try Json::next(parts, s)) {
             int format = try Json::number(parts, raw, try get(s, "format_type"));
@@ -656,6 +690,22 @@ module Lay {
             if (format != 1) { m.moves = try Store::put(url, 0, n); }
             try boxed(m, 0, 72, 16);
         }
+    }
+
+    // Two pictures of an album side by side; b may be 0.
+    void side_by_side(int a, int b) {
+        int half = ((most < 72 ? most : 72) - 1) / 2; int col = 0; int tall = 0; int tag = 0; int at = len(lines) - first_line;
+        for (int i = 0; i < 2; i++) {
+            if (i == 1 && b == 0) { break; }
+            Mark m = try still(i == 0 ? a : b); m.stays = true;
+            m = try fit(m, half, 8);
+            m.line = at; m.col = col; m.say = m.w;
+            int t = try Marks::add(m);
+            if (tag == 0) { tag = t; }
+            col += m.w + 1;
+            if (m.h > tall) { tall = m.h; }
+        }
+        for (int y = 0; y < tall; y++) { try open(PART_PICTURE, false); try lines[len(lines) - 1].mark = tag; try close(); }
     }
 
     // Rows of its own for a picture, `indent` columns in.
@@ -678,6 +728,10 @@ module Lay {
     // With the cells it takes. One that could not be had takes none.
     pub Mark fit(Mark m, int most_w, int most_h) {
         if (m.cover && (m.wide <= 0 || m.tall <= 0)) { m.wide = 320; m.tall = 180; }       // it is not asked for
+        if (m.guess && !m.stays && !m.cover) {
+            Picture@ p = try ChatPaint::picture_of(m);
+            if (!(try Pictures::like(p, m.wide, m.tall))) { m.wide = try p.w; m.tall = try p.h; }
+        }
         m.box = try measure(m, most_w, most_h); m.most_h = most_h;
         m.gone = !m.cover && try ChatPaint::lost(m);
         if (!m.gone) { m.h = m.box.h; m.w = m.box.w; }

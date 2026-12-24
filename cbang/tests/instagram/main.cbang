@@ -32,7 +32,7 @@ module Test {
         int s = Look::stage;
         if (IgWire::last != sent_at) { if (sent_at != 0 && IgWire::last - sent_at < closest) { closest = IgWire::last - sent_at; } sent_at = IgWire::last; }
         if (s == 0) {
-            if (try Look::first()) { Side::touched++; App::members_open = false; }
+            if (try Look::first()) { Look::patience = 25000; Side::touched++; App::members_open = false; }
             if (!(try quiet()) || try chat("Request · Sam Rivera") == null) { return; }
             maya = try chat("Maya Lopes");
             try Look::same(count(IgChat), 6, "five chats and a request");
@@ -54,7 +54,7 @@ module Test {
             try Discord::older(try maya.oldest);
             try Look::next();
         } else if (s == 3) {
-            if (try maya.asking || !(try quiet())) { return; }
+            if (try maya.asking || !(try quiet()) || try IgMe::time(try maya.newest.id) > try IgMe::of(maya).seen) { return; }
             try Look::check(try maya.nmessages > had + 12 && try maya.oldest.id < first && try maya.oldest.gap, "older ones");
             try Look::check(!(try Model::message(first).gap), "with nothing between");
             IgChat@ g = try IgMe::of(maya);

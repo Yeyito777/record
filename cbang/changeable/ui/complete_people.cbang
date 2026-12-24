@@ -68,7 +68,7 @@ module Mentions : Sources(10) {
         of = c; made_at = time_ms(); made_from = Model::changed;
         for (int i = 0; i < len(list); i++) { try Store::drop(try list[i].about); }
         try resize(list, 0);
-        if (!alive(c)) { return; }
+        if (!alive(c) || try Homes::service(c) >= 0) { return; }
         Guild@ g = try c.guild;
         if (alive(g)) {
             for (Member@ m in Member) { if (try m.guild == g) { try person(g, try m.user); } }

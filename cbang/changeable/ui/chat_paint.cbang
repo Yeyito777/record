@@ -84,7 +84,7 @@ module ChatPaint {
         if (m.cover) { try covered(m, row, pane, h, tag, selected); return; }
         Picture@ p = try wanted(m);
         if (!alive(p)) { return; }
-        if (try Pictures::lost(p) != m.gone || (m.h == 0 && try p.state == PICTURE_READY)) { try Lay::laids[try Chat::lay(i)].version = 0; try App::redraw(); return; }      // it could not be had, or its size is now known
+        if (try Pictures::lost(p) != m.gone || (m.h == 0 && try p.state == PICTURE_READY) || (m.guess && !m.stays && !(try Pictures::like(p, m.wide, m.tall)))) { try Lay::laids[try Chat::lay(i)].version = 0; try App::redraw(); return; }      // it could not be had, or its size is now known
         if (m.gone) { return; }
         int left = pane.col + 1 + m.col;
         Pen back; back.tag = tag; back.bg = bg;
@@ -108,10 +108,10 @@ module ChatPaint {
 
     pub Picture@ wanted(Mark m) {
         int n = try Store::get(m.url, url, 0, len(url));
-        return try Pictures::fitting(url, 0, n, m.wide, m.tall, m.box);
+        return try Pictures::fitting(url, 0, n, m.guess ? 0 : m.wide, m.tall, m.box);
     }
     // The same without having it loaded.
-    pub Picture@ picture_of(Mark m) { return try Pictures::sized(url, 0, try Store::get(m.url, url, 0, len(url)), m.wide, m.tall, m.box); }
+    pub Picture@ picture_of(Mark m) { return try Pictures::sized(url, 0, try Store::get(m.url, url, 0, len(url)), m.guess ? 0 : m.wide, m.tall, m.box); }
     pub bool lost(Mark m) { return try Pictures::lost(try picture_of(m)); }
     // The pictures of a message that is so many rows out of view.
     pub void far(int i, int rows) {

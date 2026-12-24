@@ -212,6 +212,7 @@ module Chat {
         pins = false; built = -1;
         Message@ m = try Model::message(id);
         if (alive(m)) { try arrive(m); return; }
+        if (try Homes::service(c) >= 0) { try App::tell("That quoted message is not in the loaded history.", TONE_MUTED); return; }
         wanted = id;
         try Discord::around(c, id);
         try App::redraw();
@@ -397,6 +398,7 @@ module Chat {
     // Shows the pinned ones, or all again.
     pub void pinned() {
         if (!alive(App::chat)) { return; }
+        if (try Homes::service(App::chat) >= 0) { try App::tell("Open a Discord message channel before using /pinned.", TONE_WARNING); return; }
         bool on = !pins;
         try LiveView::leave();
         try restart();

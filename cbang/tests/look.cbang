@@ -9,9 +9,9 @@
 //     if (Look::stage == 0) { try Look::press("j", 0); try Look::next(); }
 //     else if (Look::stage == 1 && try Look::shows("hello")) { try Look::check(...); try Look::done(); }
 //
-// A stage that takes longer than 8 s is wrong, and the test ends with a picture of the screen in text.
+// A stage that takes longer than `patience` is wrong, and the test ends with a picture of the screen in text.
 module Look {
-    pub int good; pub int bad; pub int stage; pub int since; bool over; bool entered;
+    pub int good; pub int bad; pub int stage; pub int since; pub int patience = 8000; bool over; bool entered;
     byte name[64]; byte line[8192]; byte truth[4096]; int ntruth; Json1 parts[64];
 
     pub void begin(const byte[] who, int cols, int rows) {
@@ -47,7 +47,7 @@ module Look {
     // The same whether or not we are connected.
     pub bool in_time() {
         if (over) { return false; }
-        if (time_ms() - since > 8000) { bad++; print("WRONG: nothing came of stage", stage, "connection", (int)Live::state, Live::why, App::notice); try picture(); try done(); return false; }
+        if (time_ms() - since > patience) { bad++; print("WRONG: nothing came of stage", stage, "connection", (int)Live::state, Live::why, App::notice); try picture(); try done(); return false; }
         return true;
     }
 

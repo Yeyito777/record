@@ -70,13 +70,22 @@ module Pictures {
 
     // What the address says of who may read it changes, and the picture does not.
     int named(const byte[] url, int at, int n) {
-        for (int i = 0; i + 4 <= n; i++) { if (try url[at + i] == '?') { return try Bytes::same(url, at + i + 1, "ex=", 0, 3) ? i : n; } }
+        int host = 0;
+        for (int i = 0; i + 4 <= n; i++) {
+            int c = try url[at + i];
+            if (c == '/' && i > 7 && host == 0) { host = i; }
+            if (c == '?') { return try Bytes::same(url, at + i + 1, "ex=", 0, 3) || try ends_in(url, at, host, ".cdninstagram.com") || try ends_in(url, at, host, ".fbcdn.net") ? i : n; }
+        }
         return n;
     }
+    bool ends_in(const byte[] text, int at, int n, const byte[] with) { return n >= len(with) && try Bytes::same(text, at + n - len(with), with, 0, len(with)); }
+
+    bool kept_as(int text, const byte[] url, int at, int n) { byte was[4096]; return try Store::get(text, was, 0, len(was)) == n && try Bytes::same(was, 0, url, at, n); }
 
     // That picture, or a new one. Nobody gets it until it is asked for.
     Picture@ get(const byte[] url, int at, int n, int most_w, int most_h, bool film) {
-        long key = try mix(0x4bf29ce484222325L, url, at, try named(url, at, n));
+        int known = try named(url, at, n);
+        long key = try mix(0x4bf29ce484222325L, url, at, known);
         key = (((key ^ most_w) * 0x100000001b3L ^ most_h) * 0x100000001b3L ^ (film ? 1 : 0)) * 0x100000001b3L;
         if (len(table) == 0 || used * 3 > len(table) * 2) { try tidy(); }
         int i = try spot(key);
@@ -87,6 +96,9 @@ module Pictures {
             try p.key = key; try p.url = try Store::put(url, at, n);
             try p.most_w = most_w; try p.most_h = most_h; try p.film = film;
             try PictureFiles::known(p);
+        } else if (known < n && try p.state != PICTURE_READY && !(try p.loading) && !(try kept_as(try p.url, url, at, n))) {     // an address that may be good for longer
+            try Store::drop(try p.url); try p.url = try Store::put(url, at, n);
+            if (try p.state == PICTURE_FAILED) { try p.state = PICTURE_LOADING; try p.tries = 0; try p.not_before = time_ms(); }
         }
         return p;
     }
@@ -207,6 +219,14 @@ module Pictures {
     pub bool starts(const byte[] text, int at, int n, const byte[] with) { return n >= len(with) && try Bytes::same(text, at, with, 0, len(with)); }
 
     // ---- showing ----
+
+    // Whether it has the shape of so many pixels, as far as is known.
+    pub bool like(Picture@ p, int wide, int tall) {
+        if (!alive(p) || try p.state != PICTURE_READY || wide <= 0) { return true; }
+        float off = (float)(try p.w) * (float)tall / (float)wide - (float)(try p.h);
+        if (off < 0.0) { off = -off; }
+        return off <= 2.0 || off <= (float)(try p.h) * 0.02;
+    }
 
     // Where in r a picture goes that turns out to have other proportions than Discord said: it is made smaller, never stretched.
     pub Rect shape(Picture@ p, int wide, int tall, Rect r) {
