@@ -1,5 +1,395 @@
-// The messages of WhatsApp's chats: what comes in is decrypted, answered, kept and shown.
-module Mail {
+// The messages of WhatsApp's chats as they come: decrypted, answered, kept and shown.
+//
+//     try Mail::step();                    each tick
+//     try Mail::ask(c, what, m);           what the screen asks for, as in Services: ends in Discord::page
+//     try Mail::named(src, at, n);         what we call ourselves, which has come from the phone
+//
+// Everything a message brings - its text, the key it used up, the receipt for it - is there by the end of one tick, so the
+// disk has all of it or nothing (Keep) and WhatsApp hears that we have it only after that. What cannot be decrypted is
+// Missed's, what we send is Posts'.
+struct Wanted { Channel@ c; CallKind what; long from; bool phone; }      // phone: it has been asked for what was before all we have
+
+module Mail : Hears(10) {
+    byte plain[4194304]; int nplain;                // what was in the <enc>s, one behind the other: a protobuf with all of it
+    byte in_chat[128]; byte in_who[128];            // the one that is being taken: the names it came with, and who wrote it with their device
+    byte wa_id[128]; int nwa; bool in_mine; long in_at; byte in_nick[1000]; int nnick; bool in_admin; bool by_lid;
+    pub bool online;                                // we have told WhatsApp that we are here
+    Wanted wants[*];
+
+    // ---- what comes ----
+
+    bool heard(int node) {
+        if (try Nodes::is(node, "message")) { try message(node); return true; }
+        if (try Nodes::is(node, "receipt")) { receipt(node) catch (e) { try odd(e); } try Acks::ack(node, "receipt", 0); return true; }
+        if (try Nodes::is(node, "call")) { try Acks::ack(node, "call", 0); return true; }
+        if (try Nodes::is(node, "ack")) { if (try Nodes::says(node, "class", "message")) { try Posts::acked(node); } return true; }
+        if (try Nodes::is(node, "chatstate")) { try typing(node); return true; }
+        if (try Nodes::is(node, "presence")) { return true; }
+        if (!try Nodes::is(node, "notification")) { return false; }
+        if (try Nodes::says(node, "type", "devices")) { Devices::told(node) catch (e) { try odd(e); } }
+        else if (try Nodes::says(node, "type", "mediaretry")) { Attached::told(node) catch (e) { try odd(e); } }
+        else if (try Nodes::says(node, "type", "privacy_token")) { Trust::told(node) catch (e) { try odd(e); } }
+        else if (try Nodes::says(node, "type", "encrypt") && !try Nodes::says(node, "from", "@s.whatsapp.net")) { Devices::moved(node) catch (e) { try odd(e); } }
+        else { return false; }
+        try Acks::ack(node, "notification", 0);
+        return true;
+    }
+    void odd(Error e) { if (e == OutOfBudget) { fail e; } Cable::odd = e; Cable::odd_ones++; try Out::tidy(); }
+
+    void answered(Asked what, long about, int node) {
+        switch (what) {
+            case ASKED_DEVICES: try Devices::listed(node);
+            case ASKED_KEYS: try Devices::given(node);
+            case ASKED_MEMBERS: try Posts::grouped(about, node);
+            case ASKED_TRUST: try Trust::issued(about, node);
+            case ASKED_HOSTS: try Posts::hosted(node);
+            default: { }
+        }
+    }
+    void opened() {
+        online = Linked::name[0] != 0;
+        if (online) { try Cable::unified(); try present(true); }
+        try Seen::opened();
+        try Posts::opened();
+    }
+    void closed() { online = false; try Devices::closed(); try Posts::closed(); try Missed::closed(); }
+
+    void present(bool available) {
+        byte me[256]; int k = 0;
+        for (int i = 0; i < 255 && try Linked::name[i] != 0; i++) { if (try Linked::name[i] != '@' || !available) { try me[k] = try Linked::name[i]; k++; } }
+        try Out::open("presence"); try Out::attr_of("name", me, 0, k); if (available) { try Out::attr("type", "available"); } try Out::close();
+    }
+    pub void named(const byte[] src, int at, int n) {
+        if (n <= 0 || n >= 256 || try Bytes::is(src, at, n, Linked::name)) { return; }
+        fill(Linked::name, 0); copy(Linked::name, 0, src, at, n); try Linked::keep();
+        if (try Cable::joined()) { try present(false); }
+    }
+
+    // ---- a message ----
+
+    int text(int node, const byte[] what, byte[] dst) {
+        Part p = try Nodes::attr(node, what);
+        if (p.n >= len(dst)) { fail TooBig; }
+        return try Nodes::copy_of(p, dst);
+    }
+    bool ends(const byte[] jid, const byte[] server) { return try Bytes::has(jid, try Bytes::length(jid), server); }
+    pub bool group(int kept) { byte jid[128]; try Store::get(kept, jid, 0, 127); return try ends(jid, "@g.us"); }
+    pub bool person(const byte[] jid) { return try ends(jid, "@s.whatsapp.net") || try ends(jid, "@lid") || try ends(jid, "@hosted") || try ends(jid, "@hosted.lid"); }
+    bool lid(const byte[] jid) { return try ends(jid, "@lid"); }
+
+    // Who has written it and where, from the attributes. Fails for one that makes no sense.
+    void envelope(int node) {
+        byte from[128]; byte to[128]; byte part[128];
+        nwa = try text(node, "id", wa_id); try text(node, "from", from); try text(node, "recipient", to); try text(node, "participant", part);
+        if (nwa == 0 || from[0] == 0) { fail BadJid; }
+        in_at = try Nodes::number(node, "t"); if (in_at < 0) { in_at = utc_ms() / 1000; }
+        nnick = 0; Part nick = try Nodes::attr(node, "notify");
+        if (nick.n < 1000) { nnick = copy(in_nick, 0, Nodes::b, nick.at, nick.n); }
+        in_admin = try Nodes::says(node, "edit", "8");
+        bool theirs = to[0] != 0 && !try Bytes::is(to, 0, try Bytes::length(to), "13135550002@c.us");         // the last: Meta's AI
+        if (try person(from)) {
+            in_mine = try Known::us(from);
+            if (theirs && !in_mine) { fail BadJid; }
+            copy(in_chat, from); copy(in_who, from); if (theirs) { copy(in_chat, to); }
+        } else {
+            if (try ends(from, "@newsletter")) { copy(in_who, from); }
+            else if (part[0] == 0 || !try ends(from, "@g.us") && !try ends(from, "@broadcast")) { fail BadJid; }
+            else { copy(in_who, part); }
+            in_mine = try Known::us(in_who); copy(in_chat, from);
+        }
+        by_lid = try person(from) ? try lid(in_chat) : try lid(in_who);
+        // the other name of each
+        bool mode = try Nodes::attr(node, "addressing_mode").n > 0 ? try Nodes::says(node, "addressing_mode", "lid") : try lid(in_who);
+        try same(in_who, node, mode ? "participant_pn" : "participant_lid"); try same(in_who, node, mode ? "sender_pn" : "sender_lid");
+        if (theirs && try person(to)) { try same(in_chat, node, mode ? "peer_recipient_pn" : "peer_recipient_lid"); }
+    }
+    void same(const byte[] jid, int node, const byte[] what) {
+        byte alt[128]; Part p = try Nodes::attr(node, what);
+        if (p.n == 0 || p.n > 127 || !try person(jid)) { return; }
+        try Nodes::copy_of(p, alt);
+        if (try lid(alt) != try lid(jid)) { try Known::paired(jid, alt); }
+    }
+
+    void message(int node) {
+        int enc = try Nodes::child(node, "enc");
+        if (try Nodes::says(enc, "type", "msmsg")) { try Acks::ack(node, "message", 495); return; }
+        envelope(node) catch (e) { try odd(e); try Acks::ack(node, "message", 500); return; }
+        bool peer = try Nodes::says(node, "category", "peer"); bool news = try ends(in_chat, "@newsletter"); bool status = try Bytes::is(in_chat, 0, try Bytes::length(in_chat), "status@broadcast");
+        int unavailable = try Nodes::child(node, "unavailable"); bool once = try Nodes::says(unavailable, "type", "view_once");
+        int pieces = 0; Error wrong = NoError; bool hide = false;
+        nplain = 0;
+        for (int c = try Nodes::first(node); c != 0; c = try Nodes::next(c)) {
+            if (try Nodes::is(c, "verified_name")) { try verified(c); }
+            bool clear = try Nodes::is(c, "plaintext");
+            if (!clear && !try Nodes::is(c, "enc") || try Nodes::content(c).at == 0) { continue; }
+            pieces++; hide = hide || try Nodes::says(c, "decrypt-fail", "hide");
+            piece(c, clear) catch (e) { if (e == OutOfBudget) { fail e; } wrong = e; }
+        }
+        if (nnick > 0 && !in_mine) { Person@ p = try People::make(in_who); if (try People::set(p, 2, in_nick, 0, nnick)) { try Lists::person(in_who); } }
+        if (nnick > 0 && in_mine) { try named(in_nick, 0, nnick); }
+
+        if (!peer && (wrong != NoError || pieces == 0 && !once)) {
+            long age = utc_ms() / 1000 - in_at;
+            if (wrong == Repeated) { try Acks::ack(node, "message", 487); return; }
+            if (pieces == 0) {
+                bool viewed = try Nodes::says(unavailable, "type", "view_once_unavailable_fanout");
+                bool never = viewed || try Nodes::says(unavailable, "type", "bot_unavailable_fanout") || try Nodes::says(unavailable, "type", "hosted_unavailable_fanout");
+                if (!never && age <= 14L * 86400L) { try Missed::ask(in_chat, in_who, wa_id, in_mine, 2000); }
+                try Acks::ack(node, "message", 0);
+                if (!never || viewed) { try stands_for(viewed ? "[View once message]" : "[Waiting for this message]"); }
+                return;
+            }
+            if (status && age > 86400L) { try Acks::ack(node, "message", 0); return; }
+            try Missed::retry(node, in_chat, in_who, wa_id, in_mine, enc == 0);
+            try Acks::ack(node, "message", 500);
+            if (!hide) { try stands_for("[Waiting for this message]"); }
+            return;
+        }
+        try Missed::came(wa_id);
+        if (news) { try Acks::ack(node, "message", 0); return; }
+        try Acks::received(node, in_chat, in_who, in_mine, peer, online);
+        Field m = try Proto::whole(0, nplain);
+        if (try Proto::field(plain, try Proto::field(plain, try Content::bare(plain, m), 12), 6).id != 0) { try Acks::history(wa_id, in_chat); }
+        if (once && pieces == 0) { try stands_for("[View once message]"); return; }
+        taken(plain, m) catch (e) { try odd(e); try stands_for("[Unsupported WhatsApp message: unknown]"); }
+    }
+
+    // One <enc>, to the end of `plain`.
+    void piece(int c, bool clear) {
+        Part p = try Nodes::content(c); int n = 0;
+        if (clear) { if (p.n > len(plain) - nplain) { fail TooBig; } n = copy(plain, nplain, Nodes::b, p.at, p.n); }
+        else if (try Nodes::says(c, "type", "skmsg")) { n = try Groups::decrypt(in_chat, in_who, Nodes::b, p.at, p.n, plain, nplain); }
+        else {
+            bool first = try Nodes::says(c, "type", "pkmsg");
+            if (!first && !try Nodes::says(c, "type", "msg")) { fail BadVersion; }
+            n = try Sessions::decrypt(in_who, first, Nodes::b, p.at, p.n, plain, nplain);
+        }
+        Field inner = try Proto::field(plain, try Proto::field(plain, try Proto::whole(nplain, n), 31), 2);        // for another of our devices
+        if (inner.id != 0) { copy(plain, nplain, plain, inner.at, inner.n); n = inner.n; }
+        Field key = try Proto::field(plain, try Proto::whole(nplain, n), 2);
+        if (key.id != 0) { invited(key) catch (e) { try odd(e); } }
+        nplain += n;
+    }
+    void invited(Field key) {
+        Field group = try Proto::field(plain, key, 1); Field with = try Proto::field(plain, key, 2); byte jid[128];
+        if (group.n == 0 || group.n > 127) { fail BadProto; }
+        copy(jid, 0, plain, group.at, group.n);
+        try Groups::learn(jid, in_who, plain, with.at, with.n);
+    }
+    void verified(int c) {
+        Part p = try Nodes::content(c);
+        Field name = Proto::field(Nodes::b, try Proto::field(Nodes::b, try Proto::whole(p.at, p.n), 1), 4) catch (e) { if (e == OutOfBudget) { fail e; } return; }
+        if (name.n > 0) { Person@ who = try People::make(in_who); if (try People::set(who, 3, Nodes::b, name.at, name.n)) { try Lists::person(in_who); } }
+    }
+
+    // ---- what it says ----
+
+    bool shown_here() { return try person(in_chat) || try ends(in_chat, "@g.us"); }
+
+    // The one of the envelope, whose content is the Message m.
+    void taken(const byte[] src, Field m) {
+        m = try Content::bare(src, m);
+        Field p = try Proto::field(src, m, 12); Field r = try Proto::field(src, m, 46);
+        if (p.id != 0) { try protocol(src, p); return; }
+        if (!try shown_here()) { return; }
+        if (r.id != 0) { try reacts(src, r); return; }
+        int from = Proto::n; long id = 0;
+        try begin_letter();
+        if (!try Content::put(src, m, in_mine)) { Proto::n = from; try not_waiting(); return; }
+        Talk@ c = try Chats::make(in_chat);
+        int after = try Content::timer(src, m);
+        if (after >= 0 && after != try c.timer) { try c.timer = after; try Chats::keep(c); }
+        try stored(c, from);
+    }
+    // The fields that say which it is, at the end of Proto::b.
+    void begin_letter() {
+        byte jid[128]; int n = try Known::name_of(in_who, jid);
+        try Proto::bytes(1, wa_id, 0, nwa); try Proto::flag(2, in_mine);
+        if (!in_mine) { try Proto::bytes(3, jid, 0, n); }
+        try Proto::number(4, in_at);
+        if (nnick > 0) { try Proto::bytes(5, in_nick, 0, nnick); }
+        if (by_lid) { try Proto::flag(17, true); }
+    }
+    void stored(Talk@ c, int from) {
+        if (try keep(c, from, true)) { long id = try Pages::id(spot); try Lists::came(c, in_at * 1000, in_mine, true); spot = try Pages::by_id(c, id); try Shown::news("MESSAGE_CREATE", spot, 0L); }
+        else if (other) { try Shown::news("MESSAGE_UPDATE", spot, 0L); }
+    }
+    // Shown until it comes in a form that can be read.
+    void stands_for(const byte[] words) {
+        if (!try shown_here()) { return; }
+        Talk@ c = try Chats::make(in_chat);
+        if (try Pages::by_name(c, wa_id, 0, nwa, in_mine, in_at).page != null) { return; }
+        int from = Proto::n;
+        try begin_letter(); try Proto::number(6, (int)LETTER_UNKNOWN); try Proto::text(7, words);
+        try stored(c, from);
+    }
+    // It has come, and there is nothing to show of it.
+    void not_waiting() {
+        Talk@ c = try Chats::get(in_chat);
+        if (c == null) { return; }
+        spot = try Pages::by_name(c, wa_id, 0, nwa, in_mine, in_at);
+        if (spot.page == null) { return; }
+        int m = try Pages::body(spot, was); Letter o = try Written::open(was, m);
+        if (o.kind == LETTER_UNKNOWN) { long id = try Pages::id(spot); try erase(true); try Shown::gone(c, id); }
+    }
+
+    // Somebody has changed something: one of the messages, or the chat.
+    void protocol(const byte[] src, Field p) {
+        Field type = try Proto::field(src, p, 2); Field key = try Proto::field(src, p, 1);
+        if (type.value == 5 || type.value == 6 || type.value == 22 || type.value == 17) {
+            if (!in_mine) { return; }
+            if (type.value == 17) { try Missed::sent_again(src, try Proto::field(src, p, 17)); } else { try Lists::protocol(src, p, wa_id); }
+            return;
+        }
+        if (!try shown_here()) { return; }
+        try not_waiting();
+        Talk@ c = try Chats::get(in_chat);
+        if (c == null) { return; }
+        if (type.value == 3) { Field t = try Proto::field(src, p, 4); if ((int)t.value != try c.timer) { try c.timer = (int)t.value; try Chats::keep(c); } return; }
+        if (type.value != 0 && type.value != 14) { return; }
+        Field id = try Proto::field(src, key, 3); Field theirs = try Proto::field(src, key, 2); Field part = try Proto::field(src, key, 4);
+        if (id.n == 0 || id.n > 127) { return; }
+        // by the writer, whose key says fromMe; or by an admin of the group, who names whose it is
+        bool own = type.value == 14 || theirs.value != 0 || part.n == 0; bool mine = in_mine;
+        if (!own) {
+            if (part.n > 127 || !try c.group || !in_admin && !in_mine) { return; }
+            byte jid[128]; try Known::name(src, part.at, part.n, jid); mine = try Known::us(jid);
+        }
+        spot = try Pages::by_name(c, src, id.at, id.n, mine, 0L);
+        if (spot.page == null) { return; }
+        int n = try Pages::body(spot, was); Letter o = try Written::open(was, n);
+        byte author[128]; try Known::name_of(in_who, author);
+        if (o.gone || own && !mine && o.from.n > 0 && !try Bytes::is(was, o.from.at, o.from.n, author)) { return; }
+        if (type.value == 0) { long at = try Pages::id(spot); try erase(true); try Shown::gone(c, at); try Lists::changed(c); return; }
+        Field when = try Proto::field(src, p, 15); int from = Proto::n;
+        try Proto::bytes(1, src, id.at, id.n); try Proto::flag(2, mine); try Proto::number(4, o.at);
+        try Proto::number(11, when.value > 0 ? when.value / 1000 : in_at);
+        if (!try Content::put(src, try Content::bare(src, try Proto::field(src, p, 14)), mine)) { Proto::n = from; return; }
+        try keep(c, from, true);
+        if (other) { try Shown::news("MESSAGE_UPDATE", spot, 0L); }
+    }
+
+    void reacts(const byte[] src, Field r) {
+        Field key = try Proto::field(src, r, 1); Field emoji = try Proto::field(src, r, 2);
+        Field id = try Proto::field(src, key, 3); Field theirs = try Proto::field(src, key, 2); Field part = try Proto::field(src, key, 4); Field remote = try Proto::field(src, key, 1);
+        Talk@ c = try Chats::get(in_chat);
+        if (c == null || id.n == 0 || id.n > 127) { return; }
+        bool ours = theirs.value != 0;                          // said by us; by others it means that it is theirs
+        if (!in_mine) {
+            Field whose = part.n > 0 ? part : remote; byte jid[128]; ours = false;
+            if (theirs.value == 0 && whose.n > 0 && whose.n < 128) { try Known::name(src, whose.at, whose.n, jid); ours = try Known::us(jid); }
+        }
+        byte me[128]; try Known::name_of(in_who, me);
+        if (try react(c, src, id.at, id.n, ours, me, in_mine, src, emoji.at, emoji.n)) { try Shown::news("MESSAGE_UPDATE", spot, 0L); }
+    }
+
+    // One we had missed, from our own phone: a WebMessageInfo. What it leaves out is as it was in what came before.
+    pub void again(const byte[] src, Field web, const byte[] chat, const byte[] who) {
+        Field key = try Proto::field(src, web, 1); Field id = try Proto::field(src, key, 3); Field jid = try Proto::field(src, key, 1); Field part = try Proto::field(src, key, 4); Field at = try Proto::field(src, web, 3); Field nick = try Proto::field(src, web, 19);
+        if (id.n == 0 || id.n > 127 || jid.n > 127 || part.n > 127) { fail BadProto; }
+        fill(wa_id, 0); nwa = copy(wa_id, 0, src, id.at, id.n);
+        in_mine = try Proto::field(src, key, 2).value != 0; in_at = at.value > 0 ? at.value : utc_ms() / 1000; in_admin = false;
+        nnick = nick.n > 0 && nick.n < 1000 ? copy(in_nick, 0, src, nick.at, nick.n) : 0;
+        if (try chat[0] != 0) { copy(in_chat, chat); copy(in_who, who); }
+        else {
+            fill(in_chat, 0); copy(in_chat, 0, src, jid.at, jid.n);
+            if (part.n > 0) { fill(in_who, 0); copy(in_who, 0, src, part.at, part.n); } else if (in_mine) { copy(in_who, Linked::jid); } else { copy(in_who, in_chat); }
+        }
+        by_lid = try person(in_chat) ? try lid(in_chat) : try lid(in_who);
+        try taken(src, try Proto::field(src, web, 2));
+    }
+
+    // ---- receipts, and who writes ----
+
+    void receipt(int node) {
+        byte from[128]; byte to[128]; byte part[128];
+        try text(node, "from", from); try text(node, "recipient", to); try text(node, "participant", part);
+        if (part[0] == 0) { copy(part, from); }                 // who says so
+        bool ours = try Known::us(part); bool group = try ends(from, "@g.us");
+        bool elsewhere = ours && !group && to[0] != 0;          // the chat is the one of the recipient
+        Part type = try Nodes::attr(node, "type");
+        if (try Bytes::is(Nodes::b, type.at, type.n, "retry")) {
+            if (elsewhere) { try Posts::again(node, to, part); } else if (to[0] == 0 || ours) { try Posts::again(node, from, part); }
+            return;
+        }
+        Talk@ c = elsewhere ? try Chats::get(to) : try Chats::get(from);
+        if (c == null) { return; }
+        bool read = try Bytes::is(Nodes::b, type.at, type.n, "read") || try Bytes::is(Nodes::b, type.at, type.n, "read-self");
+        if (!ours) { try Posts::arrived(node); return; }
+        if (!read) { return; }
+        // read on another of our devices, up to the newest of those it names
+        Found last = try newest(c);
+        if (last.page == null || try named_in(node, last)) { try Lists::seen(c); try Seen::told(c); }
+    }
+    // The newest that others have written.
+    Found newest(Talk@ c) {
+        Found f = try Pages::last(c);
+        for (int i = 0; f.page != null && i < 200; i++) {
+            int n = try Pages::body(f, was); Letter o = try Written::open(was, n);
+            if (!o.mine && !o.gone) { return f; }
+            f = try Pages::before(f);
+        }
+        Found none; return none;
+    }
+    bool named_in(int node, Found f) {
+        int n = try Pages::body(f, was); Letter o = try Written::open(was, n);
+        if (try is_id(try Nodes::attr(node, "id"), o.wa)) { return true; }
+        for (int c = try Nodes::first(try Nodes::child(node, "list")); c != 0; c = try Nodes::next(c)) { if (try is_id(try Nodes::attr(c, "id"), o.wa)) { return true; } }
+        return false;
+    }
+    bool is_id(Part p, Field wa) { return p.n == wa.n && try Bytes::same(Nodes::b, p.at, was, wa.at, wa.n); }
+
+    void typing(int node) {
+        byte from[128]; byte part[128];
+        try text(node, "from", from); try text(node, "participant", part);
+        Talk@ c = try Chats::get(from);
+        if (c == null) { return; }
+        if (part[0] == 0) { copy(part, from); }
+        if (try Nodes::child(node, "composing") != 0) { try Shown::writes(c, part, true); }
+        if (try Nodes::child(node, "paused") != 0) { try Shown::writes(c, part, false); }
+    }
+
+    // ---- what the screen asks for ----
+
+    pub void ask(Channel@ c, CallKind what, Message@ m) {
+        Wanted w; w.c = c; w.what = what;
+        if (m != null) { w.from = try m.id; }
+        try push(wants, w);
+    }
+    void unwant(int i) { for (int k = i + 1; k < len(wants); k++) { try wants[k - 1] = try wants[k]; } try resize(wants, len(wants) - 1); }
+    // One a tick. What was before all we have is asked of the phone.
+    void give() {
+        for (int i = 0; i < len(wants); i++) {
+            Wanted w = try wants[i];
+            if (w.phone) { continue; }
+            if (!alive(w.c)) { try unwant(i); return; }
+            Talk@ c = try Chats::of(try w.c.id);
+            if (c == null) { try unwant(i); try Discord::no_page(w.c, w.what); return; }
+            bool older = w.what == CALL_OLDER || w.what == CALL_NEWEST;
+            if (try Shown::page(c, w.what, w.from, false, older) == 0 && older) { try wants[i].phone = true; try Lists::older(c); } else { try unwant(i); }
+            return;
+        }
+    }
+    // The phone has sent what was before all we had, or `more` is false: there is nothing more.
+    pub void older_came(Talk@ c, bool more) {
+        for (int i = len(wants) - 1; i >= 0; i--) {
+            Wanted w = try wants[i];
+            if (!w.phone || !alive(w.c) || try w.c.id != try c.id) { continue; }
+            try unwant(i); try Shown::page(c, w.what, w.from, !more, false);
+        }
+    }
+
+    pub void step() {
+        Known::me_id = Linked::jid[0] == 0 ? 0L : try Shown::id_of(Linked::jid);
+        try Pages::step(); try give(); try Missed::step(); try Devices::step(); try Posts::step(); try Attached::step();
+    }
+    pub void forget() { try resize(wants, 0); online = false; try Missed::forget(); try Devices::forget(); try Posts::forget(); try Attached::forget(); try Seen::forget(); }
+
+    // Asks our own phone for something: src has a ProtocolMessage. `id` becomes what its answer will name.
+    pub void peer(const byte[] src, int from, int n, byte[] id) { try Posts::peer(src, from, n, id); }
+
+    // ---- the message in its page ----
+
     byte made[262144]; byte was[262144];
 
     // Keeps the message that stands in Proto::b from `from` on, and takes it from there. One we have stays as it is, unless
@@ -24,10 +414,11 @@ module Mail {
         bool newer = l.edited > o.edited || (o.kind == LETTER_UNKNOWN && l.kind != LETTER_UNKNOWN);
         Field key = try Proto::field(was, o.file, 8); Field theirs = try Proto::field(made, l.file, 8);
         bool file = !newer && o.file.id != 0 && key.n == 0 && theirs.n > 0;
-        if (newer) { try Written::envelope(was, m); } else if (file) { try Written::without(was, m, 8); } else { copy(Proto::b, from, was, 0, m); Proto::n = from + m; }
+        bool stays = newer && o.file.id != 0 && theirs.n == 0 && l.edited > 0;     // an edit of what is written under it
+        if (stays) { try Written::copied(was, m, 7, 7, 13); } else if (newer) { try Written::envelope(was, m); } else if (file) { try Written::without(was, m, 8); } else { copy(Proto::b, from, was, 0, m); Proto::n = from + m; }
         bool changed = newer || file;
         for (Field f = l.wa; f.id != 0; f = try Proto::next(made, f)) {
-            bool takes = newer && (f.id >= 6 && f.id <= 8 || f.id == 13) || file && f.id == 8
+            bool takes = newer && (f.id == 7 || !stays && (f.id == 6 || f.id == 8) || f.id == 13) || file && f.id == 8
                        || f.id == 5 && o.nick.id == 0 || f.id == 3 && o.from.id == 0 && !o.mine || f.id == 9 && o.quote.id == 0;
             if (f.id == 10) { Field whose = try Proto::field(made, f, 1); takes = !try reacted_before(was, m, made, whose); }
             if (!takes) { continue; }
@@ -89,15 +480,4 @@ module Mail {
         int n = Proto::n - from; Proto::n = from;
         spot = try Pages::change(spot, live, Proto::b, from, n);
     }
-
-    // Asks our own phone for something: src is a ProtocolMessage. `id` is what its answer will name.
-    pub void peer(const byte[] src, int from, int n, byte[] id) { }
-    // The phone has sent what was before all we had, or `more` is false: there is nothing more.
-    pub void older_came(Talk@ c, bool more) { }
-}
-
-// The tokens with which people let us write to them.
-module Trust {
-    pub void keep(const byte[] jid, const byte[] src, int at, int n, long t, long sent) { }
-    pub bool add(const byte[] jid) { return false; }
 }

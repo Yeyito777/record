@@ -1,0 +1,13 @@
+// What we send.
+module Posts {
+    pub void peer(const byte[] src, int from, int n, byte[] id) { }
+    pub void again(int node, const byte[] chat, const byte[] who) { }
+    pub void acked(int node) { }
+    pub void arrived(int node) { }
+    pub void grouped(long about, int node) { }
+    pub void hosted(int node) { }
+    pub void opened() { }
+    pub void closed() { }
+    pub void step() { }
+    pub void forget() { }
+}

@@ -191,7 +191,7 @@ module Syncs {
         Field f = try of(7);
         if (f.id != 0) {
             Field words = try sub(f, 1);
-            if (words.n > 0 && words.n < 256) { fill(Linked::name, 0); copy(Linked::name, 0, AppState::text, words.at, words.n); try Linked::keep(); }
+            try Mail::named(AppState::text, words.at, words.n);
             return;
         }
         f = try of(23);

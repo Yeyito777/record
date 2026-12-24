@@ -28,8 +28,8 @@ module Shown {
             if (k > 0 && k <= 1000 && !try People::named(jid)) { copy(t, 0, nick, 0, k); m = k; }
         }
         at = try Json::put(dst, at, t, 0, m);
-        Person@ p = try People::get(jid);
-        if (p != null && try p.picture != 0) { m = try Store::get(try p.picture, t, 0, 1000); at = try Bytes::put(dst, at, ",\"avatar\":"); at = try Json::put(dst, at, t, 0, m); }
+        m = try Lists::face(jid, t);
+        if (m > 0) { at = try Bytes::put(dst, at, ",\"avatar\":"); at = try Json::put(dst, at, t, 0, m); }
         return try Bytes::put(dst, at, "}");
     }
 
@@ -99,10 +99,8 @@ module Shown {
             if (wide.value > 0 && tall.value > 0) { try put(",\"width\":"); try number(wide.value); try put(",\"height\":"); try number(tall.value); }
             if (s.id != 0) { try put(",\"duration_secs\":"); try number(s.value); }
             if ((flags.value & Written::LOOPS) != 0) { try put(",\"flags\":32"); }
-            try put(",\"proxy_url\":\"\"");
-            try put(",\"x\":\"");
         }
-        try put("\",\"url\":\"whatsapp:file/"); try number(chat); try put("/"); try number(id); try put("\"}]");
+        try put(sticker ? "\",\"url\":\"whatsapp:file/" : ",\"url\":\"whatsapp:file/"); try number(chat); try put("/"); try number(id); try put("\"}]");
     }
 
     void reactions(const byte[] b, Letter l) {
@@ -124,7 +122,7 @@ module Shown {
             try put(any ? "," : ",\"reactions\":["); any = true;
             try put("{\"count\":"); try number(all); try put(me ? ",\"me\":true,\"emoji\":{\"id\":null,\"name\":" : ",\"me\":false,\"emoji\":{\"id\":null,\"name\":"); try quoted(b, e.at, e.n); try put("}}");
         }
-        if (any) { try put("]"); }
+        try put(any ? "]" : ",\"reactions\":[]");
     }
 
     void writer(const byte[] b, Letter l, const byte[] chat) {
@@ -192,9 +190,11 @@ module Shown {
         if (!alive(try c.channel)) { return; }
         n = 0; try put("[\"MESSAGE_DELETE\",{\"id\":\""); try number(id); try put("\",\"channel_id\":\""); try number(try c.id); try put("\"}]"); try tell();
     }
-    pub void writes(Talk@ c, const byte[] jid) {
-        if (!alive(try c.channel)) { return; }
-        byte none[1];
+    // Somebody is writing there, or not any more.
+    pub void writes(Talk@ c, const byte[] jid, bool on) {
+        Channel@ ch = try c.channel; byte none[1];
+        if (!alive(ch)) { return; }
+        if (!on) { long id = try id_of(jid); for (Typing@ t in Typing) { if (try t.channel == ch && try t.user.id == id) { try free t; Model::changed++; } } return; }
         n = 0; try put("[\"TYPING_START\",{\"channel_id\":\""); try number(try c.id); try put("\",\"user_id\":\""); try number(try id_of(jid));
         try put("\",\"member\":{\"user\":"); n = try person(text, n, jid, none, 0); try put("}}]"); try tell();
     }

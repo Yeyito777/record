@@ -1,0 +1,310 @@
+// Which devices somebody has, and the sessions with them, for what we send.
+//
+//     try Devices::begin();
+//     bool all = try Devices::add(jid);                    every device of a person goes to Devices::list. False: we do not know them,
+//     try Devices::look_up();                              and must ask for those; then the same once more
+//     if (try Devices::waiting()) { ... }                  the answer is not here yet, or not worked through
+//     try Devices::need(device); try Devices::fetch(false);         asks for keys to begin a session with
+//
+// What is known of somebody's devices is asked for again after five minutes, as by baileys, or when WhatsApp says that it
+// has changed.
+struct Roster { long of; int since; int n; int ids[32]; bool hosted[32]; Roster@ next; }        // of: the hash of the jid
+struct Renewed { long of; int at; }
+
+module Devices {
+    const int FRESH = 300000;
+    Roster@ rows[1024]; int cleaned;
+    pub int list[*];                                // texts of Store: the devices of all who were added
+    int unknown[*]; int needed[*];
+    int lists_asked; int keys_asked;                // answers that are still to come
+    Bundle got[*]; int got_for[*]; int begun;       // sessions to begin: a few each tick
+    Renewed renewed[*]; Renewed noticed[*];
+    byte text[8192];
+
+    // ---- names ----
+
+    int keep(const byte[] jid) { return try Store::put(jid, 0, try Bytes::length(jid)); }
+    pub void name(int kept, byte[] dst) { fill(dst, 0); try Store::get(kept, dst, 0, len(dst) - 1); }
+    long hash(const byte[] jid) { return try Homes::hash(jid, 0, try Bytes::length(jid)); }
+    // Empties one of the lists of texts.
+    void clear_list() { for (int i = 0; i < len(list); i++) { try Store::drop(try list[i]); } try resize(list, 0); }
+    void clear_unknown() { for (int i = 0; i < len(unknown); i++) { try Store::drop(try unknown[i]); } try resize(unknown, 0); }
+    void clear_needed() { for (int i = 0; i < len(needed); i++) { try Store::drop(try needed[i]); } try resize(needed, 0); }
+    void clear_got() { for (int i = 0; i < len(got); i++) { try Store::drop(try got_for[i]); } try resize(got, 0); try resize(got_for, 0); begun = 0; }
+    // The jid of a device of the person `jid`.
+    void device(const byte[] jid, int id, bool hosted, byte[] dst) {
+        int n = try Bytes::length(jid); int k = 0; fill(dst, 0);
+        while (k < n && try jid[k] != '@') { try dst[k] = try jid[k]; k++; }
+        int at = k;
+        if (id > 0) { try dst[at] = ':'; at = try Bytes::put_number(dst, at + 1, id); }
+        if (hosted) { try Bytes::put(dst, at, try Bytes::has(jid, n, "@lid") ? "@hosted.lid" : "@hosted"); } else { copy(dst, at, jid, k, n - k); }
+    }
+    // Its other name, if that is the LID.
+    void by_lid(byte[] jid) { byte lid[128]; if (!try Bytes::has(jid, try Bytes::length(jid), "lid") && try Signal::lid_of(jid, lid) > 0) { copy(jid, lid); } }
+    int number(const byte[] jid) {
+        int n = try Bytes::length(jid); int k = 0; int v = 0;
+        while (k < n && try jid[k] != ':' && try jid[k] != '@') { k++; }
+        if (k == n || try jid[k] == '@') { return 0; }
+        for (k++; k < n && try jid[k] >= '0' && try jid[k] <= '9' && v < 100000; k++) { v = v * 10 + try jid[k] - '0'; }
+        return v;
+    }
+
+    // ---- what devices there are ----
+
+    Roster@ find(long h) { Roster@ r = try rows[(int)h & 1023]; while (r != null && try r.of != h) { r = try r.next; } return r; }
+    Roster@ known(const byte[] jid) { Roster@ r = try find(try hash(jid)); return r != null && try r.n > 0 && time_ms() - try r.since < FRESH ? r : null; }
+    Roster@ make(const byte[] jid) {
+        long h = try hash(jid); Roster@ r = try find(h);
+        if (r == null) { r = try new Roster; try r.of = h; try r.next = try rows[(int)h & 1023]; try rows[(int)h & 1023] = r; }
+        try r.n = 0; try r.since = time_ms();
+        return r;
+    }
+    void put(Roster@ r, int id, bool hosted) { int n = try r.n; if (n < 32) { try r.ids[n] = id; try r.hosted[n] = hosted; try r.n = n + 1; } }
+    pub void drop(const byte[] jid) { Roster@ r = try find(try hash(jid)); if (r != null) { try r.n = 0; } }
+
+    pub void begin() { try clear_list(); try clear_unknown(); try clear_needed(); }
+    pub bool add(const byte[] jid) {
+        Roster@ r = try known(jid);
+        if (r == null) { try push(unknown, try keep(jid)); return false; }
+        for (int i = 0; i < try r.n; i++) {
+            byte one[128]; try device(jid, try r.ids[i], try r.hosted[i], one);
+            if (!try this_one(one)) { try push(list, try keep(one)); }
+        }
+        return true;
+    }
+    bool this_one(const byte[] jid) { int n = try Bytes::length(jid); return try Bytes::is(jid, 0, n, Linked::jid) || try Bytes::is(jid, 0, n, Linked::lid); }
+
+    pub void look_up() {
+        try Out::open("iq"); try Out::attr("to", "@s.whatsapp.net"); try Out::attr("type", "get"); try Out::attr("xmlns", "usync"); try Cable::ask(ASKED_DEVICES, 0L);
+            try Out::open("usync"); try Out::attr("context", "message"); try Out::attr("mode", "query"); try Cable::mark("sid"); try Out::attr("last", "true"); try Out::attr("index", "0");
+                try Out::open("query"); try Out::open("devices"); try Out::attr("version", "2"); try Out::close(); try Out::empty("lid"); try Out::close();
+                try Out::open("list");
+                for (int i = 0; i < len(unknown); i++) { byte jid[128]; try name(try unknown[i], jid); try Out::open("user"); try Out::attr("jid", jid); try Out::many(); try Out::close(); }
+                try Out::close();
+            try Out::close();
+        try Out::close();
+        try clear_unknown();
+        lists_asked++;
+    }
+    pub void listed(int node) {
+        if (lists_asked > 0) { lists_asked--; }
+        for (int u = try Nodes::first(try Nodes::child(try Nodes::child(node, "usync"), "list")); u != 0; u = try Nodes::next(u)) {
+            byte jid[128]; byte lid[128]; Part p = try Nodes::attr(u, "jid"); Part l = try Nodes::attr(try Nodes::child(u, "lid"), "val");
+            if (p.n == 0 || p.n > 127) { continue; }
+            try Nodes::copy_of(p, jid);
+            if (l.n > 0 && l.n < 128 && !try Bytes::has(jid, p.n, "lid")) { try Nodes::copy_of(l, lid); try Known::paired(lid, jid); }
+            Roster@ r = try make(jid);
+            for (int d = try Nodes::first(try Nodes::child(try Nodes::child(u, "devices"), "device-list")); d != 0; d = try Nodes::next(d)) {
+                long id = try Nodes::number(d, "id"); long key = try Nodes::number(d, "key-index");
+                if (try Nodes::is(d, "device") && id >= 0 && id < 100000 && (id == 0 || key > 0)) { try put(r, (int)id, try Nodes::says(d, "is_hosted", "true")); }
+            }
+        }
+    }
+
+    // <notification type="devices">: some have been added or removed.
+    pub void told(int node) {
+        int what = try Nodes::first(node); byte jid[128]; byte person[128];
+        bool gone = try Nodes::is(what, "remove"); bool more = try Nodes::is(what, "add");
+        for (int d = try Nodes::first(what); d != 0; d = try Nodes::next(d)) {
+            Part p = try Nodes::attr(d, "jid");
+            if (!try Nodes::is(d, "device") || p.n == 0 || p.n > 127) { continue; }
+            try Nodes::copy_of(p, jid); try Acks::plain(jid, person);
+            if (gone) { try Sessions::drop(jid); }
+            Roster@ r = try known(person);
+            if (r == null) { continue; }
+            if (!gone && !more) { try r.n = 0; continue; }
+            int id = try number(jid); int k = 0;
+            for (int i = 0; i < try r.n; i++) { if (try r.ids[i] != id) { try r.ids[k] = try r.ids[i]; try r.hosted[k] = try r.hosted[i]; k++; } }
+            try r.n = k;
+            if (more) { try put(r, id, try Bytes::has(jid, p.n, "@hosted")); }
+        }
+    }
+
+    // ---- sessions ----
+
+    pub void need(const byte[] jid) { try push(needed, try keep(jid)); }
+    pub int needs() { return len(needed); }
+    // `anew`: also where there is a session.
+    pub void fetch(bool anew) {
+        if (len(needed) == 0) { return; }
+        try Out::open("iq"); try Out::attr("xmlns", "encrypt"); try Out::attr("type", "get"); try Out::attr("to", "@s.whatsapp.net"); try Cable::ask(ASKED_KEYS, 0L);
+            try Out::open("key");
+            for (int i = 0; i < len(needed); i++) {
+                byte jid[128]; try name(try needed[i], jid); try by_lid(jid);
+                try Out::open("user"); try Out::attr("jid", jid); if (anew) { try Out::attr("reason", "identity"); } try Out::close();
+            }
+            try Out::close();
+        try Out::close();
+        try clear_needed();
+        keys_asked++;
+    }
+    int big(Part p) { int v = 0; for (int i = 0; i < p.n && i < 4; i++) { v = v << 8 | try Nodes::b[p.at + i]; } return v; }
+    bool key(int node, const byte[] tag, byte[] dst, int n) { Part p = try Nodes::content(try Nodes::child(node, tag)); if (p.n != n) { return false; } copy(dst, 0, Nodes::b, p.at, n); return true; }
+    // The keys of a device, as they stand in <user> and in a retry receipt.
+    pub Bundle them;
+    pub bool bundle(int node, int number_of_theirs) {
+        int s = try Nodes::child(node, "skey"); int one = try Nodes::child(node, "key");
+        them.registration = number_of_theirs;
+        if (!try key(node, "identity", them.identity, 32) || !try key(s, "value", them.signed_key, 32) || !try key(s, "signature", them.signature, 64)) { return false; }
+        them.signed_id = try big(try Nodes::content(try Nodes::child(s, "id")));
+        them.prekey = 0;
+        if (one != 0 && try key(one, "value", them.key, 32)) { them.prekey = try big(try Nodes::content(try Nodes::child(one, "id"))); }
+        return true;
+    }
+    pub int registration(int node) { return try big(try Nodes::content(try Nodes::child(node, "registration"))); }
+
+    pub void given(int node) {
+        if (keys_asked > 0) { keys_asked--; }
+        for (int u = try Nodes::first(try Nodes::child(node, "list")); u != 0; u = try Nodes::next(u)) {
+            byte jid[128]; Part p = try Nodes::attr(u, "jid");
+            if (p.n == 0 || p.n > 127 || try Nodes::child(u, "error") != 0 || !try bundle(u, try registration(u))) { continue; }
+            try Nodes::copy_of(p, jid);
+            try push(got, them); try push(got_for, try keep(jid));
+        }
+    }
+    pub bool waiting() { return lists_asked > 0 || keys_asked > 0 || begun < len(got); }
+
+    pub void step() {
+        long until = time_us() + 1000;
+        while (begun < len(got)) {
+            byte jid[128]; try name(try got_for[begun], jid); Bundle b = try got[begun]; begun++;
+            Sessions::begin(jid, b) catch (e) { if (e == OutOfBudget) { fail e; } Cable::odd = e; Cable::odd_ones++; }
+            if (time_us() >= until) { break; }
+        }
+        if (begun > 0 && begun == len(got)) { try clear_got(); }
+        if (time_ms() - cleaned > 60000) {
+            cleaned = time_ms();
+            for (int i = 0; i < 1024; i++) {
+                Roster@ r = try rows[i]; Roster@ before = null;
+                while (r != null) {
+                    Roster@ after = try r.next;
+                    if (cleaned - try r.since > 2 * FRESH) { if (before == null) { try rows[i] = after; } else { try before.next = after; } try free r; } else { before = r; }
+                    r = after;
+                }
+            }
+        }
+    }
+
+    // Whether the session with it is to be begun anew after it went wrong twice: if there is none, or this was not done within the hour. It is gone then.
+    pub bool renew(const byte[] jid) {
+        long h = try hash(jid); int now = time_ms(); int at = -1;
+        for (int i = 0; i < len(renewed); i++) { if (try renewed[i].of == h) { at = i; } }
+        if (try Sessions::has(jid) && at >= 0 && now - try renewed[at].at <= 3600000) { return false; }
+        if (at < 0) { Renewed r; r.of = h; at = len(renewed); if (at == 256) { at = now & 255; try renewed[at] = r; } else { try push(renewed, r); } }
+        try renewed[at].at = now;
+        try Sessions::drop(jid);
+        return true;
+    }
+
+    // <notification type="encrypt"> from a person: they have a new phone, or WhatsApp anew.
+    pub void moved(int node) {
+        byte from[128]; Part p = try Nodes::attr(node, "from");
+        if (try Nodes::child(node, "identity") == 0 || p.n == 0 || p.n > 127) { return; }
+        try Nodes::copy_of(p, from);
+        if (try number(from) != 0 || try Known::us(from)) { return; }
+        long h = try hash(from); int now = time_ms();
+        for (int i = len(noticed) - 1; i >= 0; i--) { if (now - try noticed[i].at > 5000) { for (int k = i + 1; k < len(noticed); k++) { try noticed[k - 1] = try noticed[k]; } try resize(noticed, len(noticed) - 1); } else if (try noticed[i].of == h) { return; } }
+        Renewed r; r.of = h; r.at = now; try push(noticed, r);
+        if (!try Sessions::has(from) || try Nodes::attr(node, "offline").n > 0) { return; }
+        try Trust::moved(from);
+        try again(from);
+    }
+    // Asks for the keys of one device at once.
+    pub void again(const byte[] jid) {
+        byte one[128]; copy(one, jid); try by_lid(one);
+        try Out::open("iq"); try Out::attr("xmlns", "encrypt"); try Out::attr("type", "get"); try Out::attr("to", "@s.whatsapp.net"); try Cable::ask(ASKED_KEYS, 0L);
+            try Out::open("key"); try Out::open("user"); try Out::attr("jid", one); try Out::attr("reason", "identity"); try Out::close(); try Out::close();
+        try Out::close();
+        keys_asked++;
+    }
+
+    pub void closed() { lists_asked = 0; keys_asked = 0; try clear_unknown(); try clear_needed(); }
+    pub void forget() {
+        try closed(); try clear_list(); try clear_got(); try resize(renewed, 0); try resize(noticed, 0);
+        for (int i = 0; i < 1024; i++) { Roster@ r = try rows[i]; while (r != null) { Roster@ after = try r.next; try free r; r = after; } try rows[i] = null; }
+    }
+}
+
+// The tokens by which people allow us to write to them and see their picture, and we them ("tctoken"). Each is good for
+// some weeks. One of ours is given to whoever we write to, once a week.
+module Trust {
+    const long WEEK = 604800L;
+    byte record[1000]; byte title[160]; byte own[128]; long t; long sent; int n;        // of the one loaded last: its token is record[16 .. n)
+    int asked[*];                                   // for whom one is on its way: texts of Store, or 0
+
+    void load(const byte[] jid) {
+        byte bare[128]; byte lid[128]; try Acks::plain(jid, bare);
+        copy(own, bare);
+        if (!try Bytes::has(bare, try Bytes::length(bare), "lid") && try Signal::lid_of(bare, lid) > 0) { copy(own, lid); }
+        fill(title, 0); try Bytes::put(title, try Bytes::put(title, 0, "trust."), own);
+        n = try Keep::read(title, record); t = 0; sent = 0;
+        if (n < 16) { n = 16; fill(record, 0); }
+        t = try eight(0); sent = try eight(8);
+    }
+    long eight(int at) { return try get_int(record, at) & 0xffffffffL | (long)(try get_int(record, at + 4)) << 32; }
+    void store() {
+        try put_int(record, 0, (int)t); try put_int(record, 4, (int)(t >> 32)); try put_int(record, 8, (int)sent); try put_int(record, 12, (int)(sent >> 32));
+        try Keep::write(title, record, n);
+    }
+    bool regular(const byte[] jid) {
+        int k = 0; while (k < 127 && try jid[k] != 0 && try jid[k] != '@') { k++; }
+        bool robot = k == 11 && (try Bytes::same(jid, 0, "1313555", 0, 7) || try Bytes::same(jid, 0, "131655500", 0, 9));
+        return try Mail::person(jid) && !robot && !(k == 1 && jid[0] == '0');
+    }
+    bool good() { return n > 16 && t >= (utc_ms() / 1000 / WEEK - 3) * WEEK; }
+
+    // One of theirs, of second `at`; `said`: when we gave them ours, 0 if that is not known.
+    pub void keep(const byte[] jid, const byte[] src, int from, int many, long at, long said) {
+        try load(jid);
+        if (!try regular(own) || many > 900) { return; }
+        bool news = many > 0 && at > 0 && at >= t;
+        if (news) { copy(record, 16, src, from, many); n = 16 + many; t = at; }
+        if (said > sent) { sent = said; news = true; }
+        if (news) { try store(); }
+    }
+    // Writes theirs as <tctoken>, if there is a good one.
+    pub bool add(const byte[] jid) { return try put(jid, true); }
+    pub bool put(const byte[] jid, bool dated) {
+        try load(jid);
+        if (!try good()) { return false; }
+        try Out::open("tctoken"); if (dated) { try Out::attr_number("t", t); } try Out::bytes(record, 16, n - 16); try Out::close();
+        return true;
+    }
+
+    // After a message to them: they get ours if they have not had one this week.
+    pub void wrote(const byte[] jid) { try load(jid); if (sent == 0 || utc_ms() / 1000 / WEEK > sent / WEEK) { try issue(jid, utc_ms() / 1000); } }
+    pub void moved(const byte[] jid) { try load(jid); if (sent > 0 && sent >= (utc_ms() / 1000 / WEEK - 3) * WEEK) { try issue(jid, sent); } }
+    pub void issue(const byte[] jid, long when) {
+        byte have[128]; byte to[128];
+        try load(jid);
+        if (!try regular(own)) { return; }
+        for (int i = 0; i < len(asked); i++) { try Devices::name(try asked[i], have); if (try Bytes::same(have, 0, own, 0, 128)) { return; } }
+        copy(to, own);
+        if (!Lists::issue_to_lid) { byte phone[128]; if (try Signal::phone_of(own, phone) > 0) { copy(to, phone); } }
+        int k = try Store::put(own, 0, try Bytes::length(own)); try push(asked, k);
+        try Out::open("iq"); try Out::attr("to", "@s.whatsapp.net"); try Out::attr("type", "set"); try Out::attr("xmlns", "privacy"); try Cable::ask(ASKED_TRUST, (long)k << 40 | when);
+            try Out::open("tokens"); try Out::open("token"); try Out::attr("jid", to); try Out::attr_number("t", when); try Out::attr("type", "trusted_contact"); try Out::close(); try Out::close();
+        try Out::close();
+    }
+    pub void issued(long about, int node) {
+        int k = (int)(about >> 40); byte jid[128]; try Devices::name(k, jid); int left = 0;
+        for (int i = 0; i < len(asked); i++) { if (try asked[i] != k) { try asked[left] = try asked[i]; left++; } }
+        if (left == len(asked)) { return; }
+        try resize(asked, left); try Store::drop(k);
+        if (node == 0 || try Nodes::child(node, "error") != 0) { return; }
+        try tokens(node, jid);
+        try load(jid); sent = about & 0xffffffffffL; try store();
+    }
+    void tokens(int node, const byte[] jid) {
+        for (int c = try Nodes::first(try Nodes::child(node, "tokens")); c != 0; c = try Nodes::next(c)) {
+            Part p = try Nodes::content(c); long at = try Nodes::number(c, "t");
+            if (try Nodes::is(c, "token") && try Nodes::says(c, "type", "trusted_contact") && p.n > 0) { try keep(jid, Nodes::b, p.at, p.n, at, 0L); }
+        }
+    }
+    // <notification type="privacy_token">: they have given us theirs.
+    pub void told(int node) {
+        byte from[128]; Part lid = try Nodes::attr(node, "sender_lid"); Part p = lid.n > 0 && lid.n < 128 ? lid : try Nodes::attr(node, "from");
+        if (p.n == 0 || p.n > 127) { return; }
+        try Nodes::copy_of(p, from); try tokens(node, from);
+    }
+}

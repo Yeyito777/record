@@ -20,7 +20,8 @@ enum CableState { CABLE_OFF,
 
 enum Asked { ASKED_COUNT, ASKED_UPLOAD, ASKED_ACTIVE, ASKED_DIGEST, ASKED_PING,
     ASKED_OTHER,                                // the answers to what follows go to Hears
-    ASKED_PROPS, ASKED_BLOCKED, ASKED_PRIVACY, ASKED_GROUPS, ASKED_PICTURE, ASKED_SYNC, ASKED_PATCH }
+    ASKED_PROPS, ASKED_BLOCKED, ASKED_PRIVACY, ASKED_GROUPS, ASKED_PICTURE, ASKED_SYNC, ASKED_PATCH,
+    ASKED_DEVICES, ASKED_KEYS, ASKED_MEMBERS, ASKED_TRUST, ASKED_HOSTS }
 
 registry Hears {
     bool heard(int node);                       // true: nobody else needs to see it
@@ -326,9 +327,11 @@ module Cable {
         try id(what, about);
     }
     // Only the attribute, for what gets no answer.
-    pub void id(Asked what, long about) {
+    pub void id(Asked what, long about) { try mark("id"); }
+    // The next number, as whatever attribute.
+    pub void mark(const byte[] name) {
         byte words[32]; copy(words, prefix);
-        try Out::attr_of("id", words, 0, try Bytes::put_number(words, try Bytes::length(prefix), epoch));
+        try Out::attr_of(name, words, 0, try Bytes::put_number(words, try Bytes::length(prefix), epoch));
         epoch++;
     }
 
@@ -425,7 +428,7 @@ module Cable {
     void batch() { try Out::open("ib"); try Out::open("offline_batch"); try Out::attr("count", "100"); try Out::close(); try Out::close(); }
 
     void clock(int node) { long t = try Nodes::number(node, "t"); if (t > 0) { ahead = t * 1000 - utc_ms(); } }
-    void unified() {
+    pub void unified() {
         long week = 604800000L;
         try Out::open("ib"); try Out::open("unified_session"); try Out::attr_number("id", (utc_ms() + ahead + 259200000L) % week); try Out::close(); try Out::close();
     }

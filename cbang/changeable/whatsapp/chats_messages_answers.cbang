@@ -1,0 +1,212 @@
+// What WhatsApp is told of the messages it has given us, and what is done about those that cannot be decrypted. All in the
+// words of baileys.
+//
+//     try Acks::ack(node, "message", 500);              we have it; an error if something is wrong with it, or 0
+//     try Acks::received(node, chat, who, mine, peer, online);      it was decrypted
+//     try Acks::history(wa, chat);
+module Acks {
+    pub void ack(int node, const byte[] class, int fault) {
+        try Out::open("ack"); try Out::attr_from("id", node, "id"); try Out::attr_from("to", node, "from"); try Out::attr("class", class);
+        if (fault != 0) { try Out::attr_number("error", fault); }
+        try Out::attr_from("participant", node, "participant"); try Out::attr_from("recipient", node, "recipient"); try Out::attr_from("type", node, "type");
+        if (try Bytes::is(class, 0, try Bytes::length(class), "message")) { try Out::attr("from", Linked::jid); }
+        try Out::close();
+    }
+
+    pub void received(int node, const byte[] chat, const byte[] who, bool mine, bool peer, bool online) {
+        try Out::open("receipt"); try Out::attr_from("id", node, "id");
+        if (mine && !peer && try Mail::person(chat)) {
+            try Out::attr("recipient", chat);
+            byte jid[128]; copy(jid, chat);
+            if (try is_lid(jid) || try has_lid(node, "participant_lid") || try has_lid(node, "sender_lid") || try has_lid(node, "peer_recipient_lid")) { try Out::attr("to", who); }
+        }
+        else { try Out::attr("to", chat); try Out::attr_from("participant", node, "participant"); }
+        if (peer || mine || !online) { try Out::attr("type", peer ? "peer_msg" : mine ? "sender" : "inactive"); }
+        try Out::close();
+    }
+    bool is_lid(const byte[] jid) { return try Bytes::has(jid, try Bytes::length(jid), "@lid"); }
+    bool has_lid(int node, const byte[] what) { Part p = try Nodes::attr(node, what); byte jid[128]; if (p.n == 0 || p.n > 127) { return false; } try Nodes::copy_of(p, jid); return try is_lid(jid); }
+
+    pub void history(const byte[] wa, const byte[] chat) {
+        byte jid[128]; try plain(chat, jid);
+        try Out::open("receipt"); try Out::attr("id", wa); try Out::attr("to", jid); try Out::attr("type", "hist_sync"); try Out::close();
+    }
+    // Without the device, but else by the name it has.
+    pub void plain(const byte[] jid, byte[] dst) {
+        int n = try Bytes::length(jid); int at = 0; int k = 0;
+        fill(dst, 0);
+        while (at < n && try jid[at] != '@' && try jid[at] != ':' && try jid[at] != '_') { try dst[k] = try jid[at]; k++; at++; }
+        while (at < n && try jid[at] != '@') { at++; }
+        while (at < n) { try dst[k] = try jid[at]; k++; at++; }
+    }
+}
+
+// Messages that could not be decrypted. The one who sent it is asked to do so again, up to five times, and our phone is
+// asked for it: after the first two times if it has not come after a while, or at once if it came without anything in it.
+struct Miss { int wa; int chat; int who; bool mine; int tries; int until; int ask_at; bool asked; }      // texts of Store, by the names it came with. until: when it is forgotten
+
+module Missed {
+    const int MOST = 5; const int REMEMBERED = 900000;
+    Miss list[*]; int looked;
+
+    int find(const byte[] wa) {
+        byte have[128];
+        for (int i = 0; i < len(list); i++) { fill(have, 0); try Store::get(try list[i].wa, have, 0, 127); if (try Bytes::same(have, 0, wa, 0, 128)) { return i; } }
+        return -1;
+    }
+    int put(const byte[] jid) { return try Store::put(jid, 0, try Bytes::length(jid)); }
+    int entry(const byte[] chat, const byte[] who, const byte[] wa, bool mine) {
+        int i = try find(wa);
+        if (i < 0) { Miss m; m.wa = try put(wa); m.chat = try put(chat); m.who = try put(who); m.mine = mine; i = len(list); try push(list, m); }
+        try list[i].until = time_ms() + REMEMBERED;
+        return i;
+    }
+    void drop(int i) {
+        Miss m = try list[i];
+        try Store::drop(m.wa); try Store::drop(m.chat); try Store::drop(m.who);
+        for (int k = i + 1; k < len(list); k++) { try list[k - 1] = try list[k]; }
+        try resize(list, len(list) - 1);
+    }
+    pub void came(const byte[] wa) { int i = try find(wa); if (i >= 0) { try drop(i); } }
+
+    // Our phone is asked for it in so many ms, unless it comes before.
+    pub void ask(const byte[] chat, const byte[] who, const byte[] wa, bool mine, int after) {
+        int i = try entry(chat, who, wa, mine);
+        if (!try list[i].asked) { try list[i].asked = true; try list[i].ask_at = time_ms() + after; }
+    }
+
+    pub void retry(int node, const byte[] chat, const byte[] who, const byte[] wa, bool mine, bool keys) {
+        int i = try entry(chat, who, wa, mine);
+        if (try list[i].tries >= MOST) { try drop(i); return; }
+        try list[i].tries += 1;
+        int tries = try list[i].tries;
+        byte from[128]; try Nodes::copy_of(try Nodes::attr(node, "from"), from);
+        if (tries > 1) { keys = true; if (try Mail::person(from)) { try Devices::renew(from); } }
+        if (tries <= 2) { try ask(chat, who, wa, mine, 5000); }
+        try Out::open("receipt"); try Out::attr("id", wa); try Out::attr("type", "retry"); try Out::attr_from("to", node, "from"); try Out::attr_from("recipient", node, "recipient"); try Out::attr_from("participant", node, "participant");
+            try Out::open("retry"); try Out::attr_number("count", tries); try Out::attr("id", wa); try Out::attr_from("t", node, "t"); try Out::attr("v", "1"); try Out::attr("error", "0"); try Out::close();
+            try Out::open("registration"); try number(Signal::registration, 4); try Out::close();
+            if (keys) { try our_keys(); }
+        try Out::close();
+    }
+    void number(int v, int many) { byte b[4]; for (int i = 0; i < many; i++) { try b[i] = (byte)(v >> 8 * (many - 1 - i)); } try Out::bytes(b, 0, many); }
+    void part(const byte[] tag, const byte[] src, int n) { try Out::open(tag); try Out::bytes(src, 0, n); try Out::close(); }
+    void our_keys() {
+        byte b[64]; byte five[] = { 5 }; int id = try Signal::one_prekey(); byte account[2000];
+        try Out::open("keys");
+            try part("type", five, 1); try part("identity", Signal::identity, 32);
+            try Signal::prekey_public(id, b, 0);
+            try Out::open("key"); try Out::open("id"); try number(id, 3); try Out::close(); try part("value", b, 32); try Out::close();
+            try Out::open("skey"); try Out::open("id"); try number(Signal::signed_id, 3); try Out::close(); try part("value", Signal::signed_public, 32); try part("signature", Signal::signed_signature, 64); try Out::close();
+            int n = try Keep::read("wire.account", account);
+            try part("device-identity", account, n);
+        try Out::close();
+    }
+
+    pub void step() {
+        int now = time_ms();
+        if (len(list) == 0 || now - looked < 200) { return; }
+        looked = now;
+        for (int i = len(list) - 1; i >= 0; i--) {
+            Miss m = try list[i];
+            if (now - m.until >= 0) { try drop(i); continue; }
+            if (m.ask_at == 0 || now - m.ask_at < 0) { continue; }
+            if (m.asked && now - m.ask_at >= 8000) { try list[i].ask_at = 0; try list[i].asked = false; continue; }     // no answer: the phone may be off. It can be asked again
+            if (!m.asked || now - m.ask_at >= 4000) { continue; }
+            try phone(m); try list[i].ask_at = now - 4000;
+        }
+    }
+    void phone(Miss m) {
+        byte t[128]; int from = Proto::n; byte id[32];
+        try Proto::number(2, 16);
+        int a = try Proto::open(16); try Proto::number(1, 4);
+            int b = try Proto::open(5); int k = try Proto::open(1);
+                try Proto::bytes(1, t, 0, try Store::get(m.chat, t, 0, 128)); try Proto::flag(2, m.mine); try Proto::bytes(3, t, 0, try Store::get(m.wa, t, 0, 128));
+                if (try Mail::group(m.chat)) { try Proto::bytes(4, t, 0, try Store::get(m.who, t, 0, 128)); }
+            try Proto::close(k); try Proto::close(b);
+        try Proto::close(a);
+        int n = Proto::n - from; Proto::n = from;
+        try Mail::peer(Proto::b, from, n, id);
+    }
+    // The phone's answer, a PeerDataOperationRequestResponseMessage.
+    pub void sent_again(const byte[] src, Field all) {
+        for (Field r = try Proto::first(src, all); r.id != 0; r = try Proto::next(src, r)) {
+            if (r.id != 3) { continue; }
+            Field web = try Proto::field(src, try Proto::field(src, r, 4), 1);
+            if (web.n > 0) { one(src, web) catch (e) { if (e == OutOfBudget) { fail e; } Cable::odd = e; Cable::odd_ones++; } }
+        }
+    }
+    void one(const byte[] src, Field web) {
+        Field id = try Proto::field(src, try Proto::field(src, web, 1), 3); byte wa[128]; byte chat[128]; byte who[128];
+        if (id.n == 0 || id.n > 127) { return; }
+        copy(wa, 0, src, id.at, id.n);
+        int i = try find(wa);
+        if (i >= 0) { try Store::get(try list[i].chat, chat, 0, 127); try Store::get(try list[i].who, who, 0, 127); try drop(i); }
+        try Mail::again(src, web, chat, who);
+    }
+    // What is still to be asked was meant for this connection.
+    pub void closed() { for (int i = 0; i < len(list); i++) { try list[i].ask_at = 0; try list[i].asked = false; } }
+    pub void forget() { while (len(list) > 0) { try drop(len(list) - 1); } }
+}
+
+// Which messages we have read: WhatsApp is told of those that count as unread, up to 100 of a chat, as by the current client.
+struct Read { Talk@ talk; int many; }
+module Seen {
+    Read owed[*];                                   // read while there was no connection
+    byte own[262144]; byte ids[100][128]; byte whos[100][128]; bool said[100];
+
+    pub void read(Talk@ c) {
+        int many = try c.unread; if (many < 0) { many = 1; }
+        try Lists::seen(c);
+        if (many == 0) { return; }
+        for (int i = 0; i < len(owed); i++) { if (try owed[i].talk == c) { try owed[i].many += many; many = 0; } }
+        if (many > 0) { Read r; r.talk = c; r.many = many; try push(owed, r); }
+        if (try Cable::joined()) { try opened(); }
+    }
+    pub void opened() {
+        for (int i = 0; i < len(owed); i++) { Read r = try owed[i]; if (alive(r.talk)) { try tell(r.talk, r.many > 100 ? 100 : r.many); } }
+        try resize(owed, 0);
+    }
+    // Another of our devices has said so.
+    pub void told(Talk@ c) { for (int i = 0; i < len(owed); i++) { if (try owed[i].talk == c) { try owed[i].many = 0; } } }
+    pub void forget() { try resize(owed, 0); }
+
+    void tell(Talk@ c, int many) {
+        int n = 0; bool lid = false; bool group = try c.group; byte chat[128]; byte jid[128];
+        try Chats::jid(c, chat);
+        Found f = try Pages::last(c);
+        for (int i = 0; f.page != null && n < many && i < 400; i++) {
+            int k = try Pages::body(f, own); Letter l = try Written::open(own, k);
+            if (!l.mine && !l.gone && l.wa.n < 128) {
+                try fill(ids[n], 0); try copy(ids[n], 0, own, l.wa.at, l.wa.n);
+                fill(jid, 0); copy(jid, 0, own, l.from.at, l.from.n);
+                bool by_lid = try Proto::field(own, try Proto::whole(0, k), 17).id != 0;
+                if (n == 0) { lid = by_lid; }
+                if (group) { try called(jid, by_lid); try copy(whos[n], jid); }
+                try said[n] = false; n++;
+            }
+            f = try Pages::before(f);
+        }
+        if (!group) { try called(chat, lid); }
+        for (int i = n - 1; i >= 0; i--) {
+            if (try said[i]) { continue; }
+            int more = 0;
+            try Out::open("receipt"); try Out::attr("id", ids[i]); try Out::attr_number("t", utc_ms() / 1000); try Out::attr("to", chat);
+            if (group) { try Out::attr("participant", whos[i]); }
+            try Out::attr("type", Lists::receipts_all ? "read" : "read-self");
+            for (int k = i - 1; k >= 0; k--) {
+                if (try said[k] || group && !try Bytes::same(whos[k], 0, whos[i], 0, 128)) { continue; }
+                if (more == 0) { try Out::open("list"); }
+                more++; try said[k] = true;
+                try Out::open("item"); try Out::attr("id", ids[k]); try Out::close();
+            }
+            if (more > 0) { try Out::close(); }
+            try Out::close();
+        }
+    }
+    // By the name the message came with.
+    pub void called(byte[] jid, bool by_lid) {
+        byte lid[128];
+        if (by_lid && try Signal::lid_of(jid, lid) > 0) { copy(jid, lid); }
+    }
+}

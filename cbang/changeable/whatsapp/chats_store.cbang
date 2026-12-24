@@ -27,6 +27,8 @@ struct Talk {
 struct Person { long id; int jid; int name; int push; int verified; int picture; Person@ next; }
 
 module Known {
+    pub long me_id;                                 // ours as the screen has it, 0 if it is not known
+
     // The one name of a chat or a person: without the device, and the phone number if there is one. The rest of dst is zero.
     pub int name(const byte[] src, int at, int n, byte[] dst) {
         fill(dst, 0);

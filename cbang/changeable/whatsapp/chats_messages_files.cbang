@@ -1,0 +1,5 @@
+module Attached {
+    pub void told(int node) { }
+    pub void step() { }
+    pub void forget() { }
+}

@@ -2,7 +2,8 @@
 //   1 WhatsApp's id   2 it is ours   3 who wrote it, their one name (Known)   4 seconds   5 what they call themselves
 //   6 LetterKind   7 its text   8 its file: 1 type 2 name 3 size 4 width 5 height 6 seconds 7 flags 8 key 9 path 10 url
 //   9 what it answers: 1 its id 2 whose 3 the beginning of its text   10 a reaction: 1 whose 2 ours 3 emoji, empty for one taken back
-//   11 seconds of its last edit   12 LetterState   13 somebody it mentions   14 it was deleted   16 seconds until it disappears
+//   11 seconds of its last edit   12 LetterState   13 somebody it mentions   14 it was deleted
+//   17 it came by the LID of the chat, or in a group of who wrote it: they are answered by the name they used
 //
 //     Letter l = try Written::open(b, n);          // its fields are places in b
 //     try Written::without(b, n, 10);              // all but these goes to the end of Proto::b, where others can follow
@@ -60,7 +61,7 @@ module Written {
     pub void without(const byte[] b, int n, int id) { try copied(b, n, id, id, id); }
     // Not its content either: kind, text, file and whom it mentions.
     pub void envelope(const byte[] b, int n) { try copied(b, n, 6, 8, 13); }
-    void copied(const byte[] b, int n, int low, int high, int one) {
+    pub void copied(const byte[] b, int n, int low, int high, int one) {
         int from = 0;
         for (Field f = try Proto::first(b, try Proto::whole(0, n)); f.id != 0; f = try Proto::next(b, f)) {
             int end = f.at + f.n;
