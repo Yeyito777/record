@@ -17,7 +17,8 @@ let missed = false;
 let line: (FakeGatewaySocket & { ws: any }) | null = null;
 
 let firm = false;               // the next change of a mute is refused
-let invites = 0;
+let invites = 0, asked = 0;
+const late = `/external/late-${Date.now()}`;       // dc keeps what it has had
 const unjoined: string[] = world.guilds.flatMap((guild: any) => guild.threads.filter((each: any) => !each.member).map((each: any) => each.id));
 
 const dm = world.directMessages[3];
@@ -107,8 +108,12 @@ const tricks: Record<string, () => Response | void> = {
     ]) { server.dispatch("MESSAGE_CREATE", each); dm.last_message_id = each.id; }
   },
   album: () => {                               // two pictures of one post
-    const embeds = ["one", "two"].map((name) => ({ type: "rich", url: "https://example.com/post", image: { url: `https://example.com/${name}.png`, width: 640, height: 480 } }));
+    const embeds = ["b%C3%A4r%20one", "%FFtwo"].map((name, i) => ({ type: "rich", url: "https://example.com/post", image: { url: `https://example.com/${name}.png`, proxy_url: `https://images-ext-1.discordapp.net/external/demo-${i}/a`, width: 640, height: 480 } }));
     server.dispatch("MESSAGE_CREATE", { ...message(dm, "two at once"), embeds });
+  },
+  lost: () => {                                // pictures that are not there; one of them comes later
+    const attachments = [{ id: "78", filename: "lost.png", size: 2048, url: "https://cdn.discordapp.com/gone/lost.png", content_type: "image/png", width: 640, height: 480 }];
+    server.dispatch("MESSAGE_CREATE", { ...message(dm, "nothing to see"), attachments, embeds: [{ type: "rich", image: { url: "https://example.com/late.png", proxy_url: `https://images-ext-1.discordapp.net${late}`, width: 640, height: 480 } }] });
   },
   leave: () => { server.dispatch("GUILD_DELETE", { id: world.guilds[1].id }); },
 };
@@ -141,6 +146,7 @@ const web = Bun.serve({
     if (request.headers.get("upgrade")) return bun.upgrade(request, { data: { voice: /^demo-/.test(host) ? calls.socket(host) : undefined } }) ? undefined : new Response("", { status: 400 });
     const [, called, how] = /\/channels\/(\d+)\/call\/(ring|stop-ringing)$/.exec(path) ?? [];
     if (called) { const { recipients } = JSON.parse(await request.text()); if (how === "ring") calls.ring(called, recipients); else { calls.stopped = recipients; calls.update(called, []); } return new Response(null, { status: 204 }); }
+    if (path === late) return asked++ < 2 ? new Response("", { status: 404 }) : server.fetch(`https://${host}/external/demo-2/a`);          // first for the small one, then for the whole
     if (path === "/api/v9/gateway") return json({ url: "wss://gateway.discord.gg" });
     if (request.headers.get("host") === "discord.com" && request.headers.get("authorization") !== DEMO_TOKEN) return json({ message: "401: Unauthorized" }, 401);
     if (request.headers.get("host") === "discord.com" && request.headers.get("x-discord-timezone") !== Intl.DateTimeFormat().resolvedOptions().timeZone) return json({ message: "The wrong time zone" }, 400);

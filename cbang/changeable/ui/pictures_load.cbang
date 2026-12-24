@@ -188,10 +188,10 @@ module PictureLoads {
             busy--;
             return;
         }
-        if (!(try Pictures::starts(url, 0, n, "https://"))) { try gave_up(p, true); busy--; return; }
+        if (!(try Pictures::starts(url, 0, n, "https://"))) { try gave_up(p, true, "only https can be loaded"); busy--; return; }
         int slash = 8;
         while (slash < n && try url[slash] != '/' && try url[slash] != '?') { slash++; }
-        if (slash - 8 > 255) { try gave_up(p, true); busy--; return; }
+        if (slash - 8 > 255) { try gave_up(p, true, "a strange address"); busy--; return; }
         try Bytes::move(host, 0, url, 8, slash - 8);
         try path[0] = '/';
         if (slash < n) { int skip = try url[slash] == '/' ? 1 : 0; try Bytes::move(path, 1, url, slash + skip, n - slash - skip); }
@@ -271,7 +271,11 @@ module PictureLoads {
         if (why != NoError || !(try h.again)) { try hang_up(i); }
         try leave(i);
         if (status == 200) { try kept(p, n); }
-        else { try gave_up(p, status == 404 || status == 410 || status == 403 || status == 415); }
+        else if (status > 0) {
+            byte said[64];
+            try Bytes::put_number(said, try Bytes::put(said, 0, "Download failed: HTTP "), status);
+            try gave_up(p, status == 404 || status == 410 || status == 403 || status == 415, said);
+        } else { try gave_up(p, false, why == TooBig ? "it is too large" : why == TimedOut ? "no answer" : "the connection failed"); }
     }
 
     // Something has come for the picture, as the first n bytes of PictureFiles::whole.
@@ -280,7 +284,7 @@ module PictureLoads {
             int most = try p.most_w > 0 ? try p.most_w + 2 : 4096;
             if (try p.w <= most && try p.h <= 8192) { try made(p, n); return; }
         }
-        if (!(try PictureChanges::ask(p, n))) { try gave_up(p, true); }
+        if (!(try PictureChanges::ask(p, n))) { try gave_up(p, true, "there is nothing in it"); }
     }
 
     // Reads the size of a PNG.
@@ -294,21 +298,23 @@ module PictureLoads {
 
     // It is there as it is to be kept.
     pub void made(Picture@ p, int n) {
-        if (!(try p.film) && !(try png(p, n))) { try gave_up(p, true); return; }
+        if (!(try p.film) && !(try png(p, n))) { try gave_up(p, true, "Image could not be converted to a terminal-compatible PNG."); return; }
         try PictureFiles::write(p, n);
-        try p.state = PICTURE_READY; try p.tries = 0;
+        try p.state = PICTURE_READY; try p.tries = 0; try Store::drop(try p.why); try p.why = 0;
         done++;
         if (try Pictures::wanted(p)) { try App::redraw(); }
     }
 
     // It could not be had. What a server made smaller for us may still be there as it is.
-    pub void gave_up(Picture@ p, bool for_good) {
+    pub void gave_up(Picture@ p, bool for_good, const byte[] why) {
         if (try p.resized != 0) { try Store::drop(try p.resized); try p.resized = 0; try p.tries = 1; return; }
         failed++;
-        if (for_good) { try p.tries = -1; try p.state = PICTURE_FAILED; try App::redraw(); return; }
-        try p.tries += 1;
-        int wait = 1000 << (try p.tries > 10 ? 10 : try p.tries);
+        try p.tries = for_good ? -1 : try p.tries + 1;
+        int wait = 1000 << (for_good ? 0 : try p.tries > 10 ? 10 : try p.tries);
         try p.not_before = time_ms() + (wait > 1800000 ? 1800000 : wait);
-        if (try p.tries > 2) { try p.state = PICTURE_FAILED; try App::redraw(); }
+        if (!for_good && try p.tries <= 2) { return; }
+        try p.state = PICTURE_FAILED;
+        try Store::drop(try p.why); try p.why = try Store::put(why, 0, try Bytes::length(why));
+        try App::redraw();
     }
 }

@@ -6,7 +6,7 @@ module PictureChanges {
     const int MOST = 2;
     Change under_way[MOST]; Picture@ waiting[*];
     byte script[4096]; int n; byte args[4096]; byte where[1024]; int nwhere;
-    pub int done;
+    pub int done; byte why[242];
 
     // The full path of a file of the picture's in data/pictures, in `args` from `at` on. Returns where it ends.
     int path(int at, Picture@ p, const byte[] ending) {
@@ -45,7 +45,7 @@ module PictureChanges {
     void start(int i, Picture@ p) {
         int w = try p.most_w > 0 ? try p.most_w : 2048; int h = try p.most_h > 0 ? try p.most_h : 2048;
         fill(script, 0); n = 0;
-        try put("i=$1 f=; ");
+        try put("export AV_LOG_FORCE_NOCOLOR=1; i=$1 f=; ");
         if (try p.strip) {                          // ffmpeg reads no WebP that moves, but ImageMagick does
             try put("m='magick -limit memory 512MiB -limit map 1GiB'; ");
             if (try p.film) {
@@ -85,10 +85,11 @@ module PictureChanges {
             Change c = try under_way[i];
             if (alive(c.r)) {
                 if (!(try Run::over(c.r))) { continue; }
+                done++;
+                try heard(c.r);
                 bool well = try c.r.status == 0;
                 try free c.r;
-                done++;
-                if (alive(c.p)) { finish(c.p, well) catch (e) { try PictureLoads::gave_up(c.p, true); if (e == OutOfBudget) { fail e; } } }
+                if (alive(c.p)) { finish(c.p, well) catch (e) { try PictureLoads::gave_up(c.p, true, "Image conversion failed."); if (e == OutOfBudget) { fail e; } } }
             }
             if (len(waiting) == 0) { continue; }
             Picture@ p = try waiting[0];
@@ -96,6 +97,24 @@ module PictureChanges {
             try resize(waiting, len(waiting) - 1);
             if (alive(p)) { try start(i, p); }
         }
+    }
+
+    // What to say of one that went wrong: what the program printed, in one line.
+    void heard(Running@ r) {
+        fill(why, 0); int at = 0; bool space = false;
+        for (int i = 0; i < try r.n && at < len(why) - 2; i++) {
+            int c = try r.said[i];
+            if (c <= ' ' || c == 127) { space = at > 0; continue; }
+            if (space) { try why[at] = ' '; at++; space = false; }
+            try why[at] = (byte)c; at++;
+        }
+        while (at > 0 && at >= len(why) - 2 && try why[at - 1] >= 128) { at--; try why[at] = 0; }       // no half of a letter
+        if (at > 0) { return; }
+        int status = try r.status;
+        if (status < 0) { copy(why, "Image conversion took too long."); return; }
+        if (status == 0) { copy(why, "Image conversion produced no PNG data."); return; }
+        at = try Bytes::put_number(why, try Bytes::put(why, 0, "Image conversion failed (ffmpeg exit "), status);
+        try Bytes::put(why, at, ").");
     }
 
     void finish(Picture@ p, bool well) {
@@ -107,6 +126,6 @@ module PictureChanges {
         int size = 0;
         if (well) { size = file_read(file, PictureFiles::whole) catch 0; }
         try remove(p, ".new");
-        if (size == 0) { try PictureLoads::gave_up(p, true); } else { try PictureLoads::made(p, size); }
+        if (size == 0) { try PictureLoads::gave_up(p, true, why); } else { try PictureLoads::made(p, size); }
     }
 }

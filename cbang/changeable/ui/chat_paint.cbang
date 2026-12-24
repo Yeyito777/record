@@ -77,11 +77,12 @@ module ChatPaint {
         if (m.h == 0 && Lay::hidden) { return; }
         Picture@ p = try wanted(m);
         if (!alive(p)) { return; }
-        if (m.h == 0 && try p.state == PICTURE_READY) { try Lay::laids[try Chat::lay(i)].version = 0; try App::redraw(); return; }      // now its size is known
+        if (try Pictures::lost(p) != m.gone || (m.h == 0 && try p.state == PICTURE_READY)) { try Lay::laids[try Chat::lay(i)].version = 0; try App::redraw(); return; }      // it could not be had, or its size is now known
+        if (m.gone) { return; }
         int left = pane.col + 1 + m.col;
         Pen back; back.tag = tag; back.bg = bg;
         for (int y = 0; y < m.h; y++) { if (row + y >= pane.row && row + y < pane.row + h) { try Screen::repeat(row + y, left, ' ', m.w, back); } }
-        if (!(try p.there) && row >= pane.row && m.say > 0) { try waiting(p, m, row, left, tag); }
+        if (!(try p.there) && row >= pane.row && m.say > 0) { try waiting(m, row, left, tag); }
         if (m.h == 0) { return; }
         if (m.moves != 0) { try Pictures::moving(p, url, 0, try Store::get(m.moves, url, 0, len(url))); }
         try Pictures::place(p, row, left, m.h, m.w, selected);
@@ -89,9 +90,11 @@ module ChatPaint {
 
     pub Picture@ wanted(Mark m) {
         int n = try Store::get(m.url, url, 0, len(url));
-        Rect r; r.h = m.h; r.w = m.w;
-        return m.h > 0 ? try Pictures::fitting(url, 0, n, m.wide, m.tall, r) : try Pictures::of(url, 0, n);
+        return try Pictures::fitting(url, 0, n, m.wide, m.tall, m.box);
     }
+    // The same without having it loaded.
+    pub Picture@ picture_of(Mark m) { return try Pictures::sized(url, 0, try Store::get(m.url, url, 0, len(url)), m.wide, m.tall, m.box); }
+    pub bool lost(Mark m) { return try Pictures::lost(try picture_of(m)); }
     // The pictures of a message that is so many rows out of view.
     pub void far(int i, int rows) {
         Laid l = try Lay::laids[try Chat::lay(i)];
@@ -99,20 +102,13 @@ module ChatPaint {
     }
 
     // What stands there until it can be seen.
-    void waiting(Picture@ p, Mark m, int row, int col, int tag) {
-        int room = m.say;
-        bool failed = try p.state == PICTURE_FAILED;
-        if (failed && m.id == 0 && m.open != 0) {           // a film can be opened without its picture
-            Pen q = try Theme::ink(Theme::muted); q.tag = tag;
-            try Screen::say(row, col, m.moves != 0 ? "▶ GIF" : "▶ video", q);
-            return;
-        }
-        Pen pen = try Theme::ink(failed ? Theme::wrong : Theme::muted); pen.tag = tag;
-        int n = try Bytes::put(name, 0, failed ? "✗ Could not display " : "Loading ");
-        if (m.id != 0) { n = try Store::get(m.name, name, n, len(name) - 8); }
-        else { n = try Bytes::put(name, n, m.open == 0 ? "image" : m.moves != 0 ? "GIF" : "video"); }
-        if (!failed) { n = try Bytes::put(name, n, "…"); try App::spinner(row, col, pen); col += 2; room -= 2; }
-        try Screen::short_text(row, col, name, 0, n, room, pen);
+    void waiting(Mark m, int row, int col, int tag) {
+        Pen pen = try Theme::ink(Theme::muted); pen.tag = tag;
+        int n = try Bytes::put(name, 0, "Loading ");
+        n = m.id != 0 ? try Lay::file_name(name, n, m) : try Bytes::put(name, n, m.open == 0 ? "image" : m.moves != 0 ? "GIF" : "video");
+        n = try Bytes::put(name, n, "…");
+        try App::spinner(row, col, pen);
+        try Screen::short_text(row, col + 2, name, 0, n, m.say - 2, pen);
     }
 
     // The terminal's own cursor.

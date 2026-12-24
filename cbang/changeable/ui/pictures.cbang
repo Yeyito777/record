@@ -26,6 +26,7 @@ struct Picture {
     int frame;                      // the last one that asked for it
     int far;                        // rows it is away from what can be seen
     bool loading; int tries; int not_before;
+    int why;                        // why it could not be had, a text, until it is; or 0
     bool film;                      // not a picture but a silent H.264 stream, for pictures_play.cbang
     bool photo; bool apng; bool strip;      // of what came, before it was made into what we want. strip: a WebP that moves
     Picture@ moves; int rows; int seen_in;       // the film of it, and in how many rows it could be seen in the frame seen_in
@@ -57,7 +58,7 @@ module Pictures {
     void tidy() {
         int left = 0;
         for (Picture@ p in Picture) {
-            if (App::frames - try p.frame > 600 && !(try p.there) && !(try p.loading)) { try Store::drop(try p.url); try Store::drop(try p.resized); try free p; }
+            if (App::frames - try p.frame > 600 && !(try p.there) && !(try p.loading)) { try Store::drop(try p.url); try Store::drop(try p.resized); try Store::drop(try p.why); try free p; }
             else { left++; }
         }
         int size = 1024;
@@ -73,6 +74,7 @@ module Pictures {
         return n;
     }
 
+    // That picture, or a new one. Nobody gets it until it is asked for.
     Picture@ get(const byte[] url, int at, int n, int most_w, int most_h, bool film) {
         long key = try mix(0x4bf29ce484222325L, url, at, try named(url, at, n));
         key = (((key ^ most_w) * 0x100000001b3L ^ most_h) * 0x100000001b3L ^ (film ? 1 : 0)) * 0x100000001b3L;
@@ -154,15 +156,31 @@ module Pictures {
 
     // The picture made to fill the cells of r. wide and tall are its own pixels.
     pub Picture@ fitting(const byte[] url, int at, int n, int wide, int tall, Rect r) {
+        Picture@ p = try sized(url, at, n, wide, tall, r);
+        if (!alive(p)) { return null; }
+        try ask(p);
+        int w = try p.most_w; int h = try p.most_h;
+        if (w > 0 && try p.state == PICTURE_LOADING && try p.resized == 0 && try p.tries == 0) { try p.resized = try resizer(url, at, n, w, h); }
+        return p;
+    }
+
+    // The same without asking for it.
+    pub Picture@ sized(const byte[] url, int at, int n, int wide, int tall, Rect r) {
         if (n <= 0) { return null; }
         int w = r.w * try cell_w(); int h = r.h * try cell_h();
-        if (wide <= 0 || tall <= 0 || w <= 0 || h <= 0) { return try of(url, at, n); }
+        if (wide <= 0 || tall <= 0 || w <= 0 || h <= 0) { return try get(url, at, n, 0, 0, false); }
         float scale = try least(1.0, try least((float)w / (float)wide, (float)h / (float)tall));
         w = try within((int)floor((float)wide * scale + 0.5), 1, wide); h = try within((int)floor((float)tall * scale + 0.5), 1, tall);
-        Picture@ p = try get(url, at, n, w, h, false);
-        try ask(p);
-        if (try p.state == PICTURE_LOADING && try p.resized == 0 && try p.tries == 0) { try p.resized = try resizer(url, at, n, w, h); }
-        return p;
+        return try get(url, at, n, w, h, false);
+    }
+
+    // Whether it could not be had, as p.why says. It may still be tried again.
+    pub bool lost(Picture@ p) { return alive(p) && try p.why != 0 && try p.state != PICTURE_READY; }
+    // Somebody wants it tried again now.
+    pub void retry(Picture@ p) {
+        if (!(try lost(p))) { return; }
+        try Store::drop(try p.why); try p.why = 0; try p.tries = 0; try p.not_before = time_ms(); try p.state = PICTURE_LOADING;
+        try App::redraw();
     }
 
     // Discord's own servers give pictures in any size, as PNG, which the terminal reads by itself. Returns that address, or 0.

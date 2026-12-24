@@ -163,7 +163,7 @@ module ChatKeys {
     // 0 if the row is to be taken as it is, 1 if the name was added, -1 if there is nothing to add
     int picture_name(Place s, int which, bool more) {
         Mark m = try ChatMarks::of(s, which);
-        if (m.kind != MARK_PICTURE) { return 0; }
+        if (m.kind != MARK_PICTURE || m.gone) { return 0; }
         if (m.id != 0 && m.h > 0) { try picture_in(try ChatPaint::wanted(m)); }
         if (Lay::details || m.id == 0 || s.line != m.line) { return -1; }
         if (more) { try out[nout] = '\n'; nout++; }

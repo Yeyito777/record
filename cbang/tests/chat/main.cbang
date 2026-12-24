@@ -31,7 +31,8 @@ module Test {
         else if (s < 18) { try jumps(s); }
         else if (s < 24) { try clicks(s); }
         else if (s < 27) { try album(s); }
-        else if (s == 27) { try sends(); }
+        else if (s < 29) { try lost(s); }
+        else if (s == 29) { try sends(); }
         else { try many(s); }
     }
 
@@ -197,16 +198,35 @@ module Test {
             if (try Look::first()) { try Look::trick("album"); return; }
             int at = try Look::find("two at once");
             if (at < 0) { return; }
-            try Look::click(at / 1000 + 2, at % 1000 + 70); try Look::next();
+            try Look::click(at / 1000 + 2, at % 1000 + 70); k = 0; try Look::next();
         } else if (s == 25) {
-            if (!(try Viewer::open()) || !(try Look::shows("1 / 2"))) { return; }
-            try Look::check(try Look::shows("one.png"), "a click beside a picture opens it, by its name");
+            if (!(try Viewer::open()) || !(try Look::shows(k == 0 ? "1 / 2" : "2 / 2"))) { return; }
+            if (k == 0) { try Look::check(try Look::shows("bär one.png"), "a click beside a picture opens it, by its name"); try Look::press("l", 0); k = 1; return; }
+            try Look::check(try Look::shows("image.jpg"), "a name that is not text is not shown");
             try Look::tap(Keys::ESCAPE, 0); try Look::next();
         } else {
             if (try Look::first()) { try Look::tap(Keys::ENTER, 0); return; }
             if (!(try Viewer::open())) { return; }
             try Look::check(ChatCursor::at.col == 0, "Enter does too, from the beginning of the row");
             try Look::tap(Keys::ESCAPE, 0); try Look::next();
+        }
+    }
+
+    // Pictures that cannot be had say why, and Enter has them tried again.
+    void lost(int s) {
+        if (s == 27) {
+            if (try Look::first()) { try Look::trick("lost"); return; }
+            if (!(try Look::shows("Could not display image")) || !(try Look::shows("Could not display lost.png"))) { return; }
+            try Look::check(try Look::shows("✗ Could not display lost.png: Download failed: HTTP 404") && try Look::shows("✗ Could not display image: Download failed: HTTP 404"), "why pictures cannot be seen");
+            try Look::press("Gk", 0); try Look::tap(Keys::ENTER, 0); try Look::next();
+        } else {
+            for (Picture@ p in Picture) {
+                byte url[200]; int n = try Store::get(try p.url, url, 0, len(url));
+                if (try Bytes::has(url, n, "external/late") && try p.state == PICTURE_READY && !(try Look::shows("Could not display image"))) {
+                    try Look::check(try Look::shows("Could not display lost.png"), "Enter tries one of them again"); try Look::next();
+                    return;
+                }
+            }
         }
     }
 
@@ -223,7 +243,7 @@ module Test {
     // Two thousand messages, and what a frame costs then.
     void many(int s) {
         Channel@ c = App::chat;
-        if (s == 28) {
+        if (s == 30) {
             byte text[400];
             for (int i = 0; i < 2000; i++) {
                 int at = try Bytes::put(text, 0, "{\"id\":\""); at = try Bytes::put_number(text, at, try c.newest.id + 1000000L);

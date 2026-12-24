@@ -23,11 +23,12 @@ struct Mark {
     int url; int name;              // texts
     long id; long size; bool image; // the attachment's; image: it is a picture, which can be shown among the messages
     bool hint;                      // the address is not what is shown, so it is told
-    int say;                        // the columns there are to say that it is still loading, or why it is not there
+    int say;                        // the columns there are to say that it is still loading
     int open;                       // a picture's: what it stands for, a video or its page; a text, or 0
     bool plays;                     // that is a film, to be played
     int moves;                      // the address of the animation this is a still of, or 0
-    int line; int col; int h; int w;    // where a picture goes; h 0: not until its size is known
+    int line; int col; int h; int w;    // where a picture goes; h 0: not until its size is known, or never
+    Rect box; bool gone;            // the room it was to have; gone: it could not be had, and words say so
     int most_h; int wide; int tall; // its pixels, as Discord says
 }
 
@@ -41,6 +42,7 @@ struct Laid {
 
 // Links and the like: things in a message that can be opened.
 module Marks {
+    pub void drop(Mark m) { try Store::drop(m.url); try Store::drop(m.name); try Store::drop(m.open); try Store::drop(m.moves); }
     pub int link(const byte[] url, int at, int n, bool hint) {
         Mark m;
         m.kind = MARK_LINK; m.hint = hint; m.url = try Store::put(url, at, n);
@@ -58,7 +60,7 @@ module Lay {
     pub byte raw[262144]; pub Json1 parts[20000]; JsonReader@ reader;
     byte other[131072]; Json1 other_parts[8000];        // a message another one answers
     byte words[65536];
-    int most; PartKind part; int nth;
+    int most; int nths[16];          // how many rows of each part the message has
     int theme; int cw; int ch; int named;     // what all of it was laid out with
     pub int heights;                            // goes up when a message turns out taller or less tall than before
     pub int made;                               // how many were laid out in all
@@ -67,7 +69,7 @@ module Lay {
 
     // Forgets every layout. How tall messages were is still known, by Message.tall.
     pub void drop_all() {
-        for (int i = 0; i < len(marks); i++) { Mark m = try marks[i]; try Store::drop(m.url); try Store::drop(m.name); try Store::drop(m.open); try Store::drop(m.moves); }
+        for (int i = 0; i < len(marks); i++) { try Marks::drop(try marks[i]); }
         try resize(cells, 0); try resize(lines, 0); try resize(marks, 0); try resize(laids, 1);
         version++;
     }
@@ -93,7 +95,7 @@ module Lay {
         if (i <= 0 || i >= len(laids) || try laids[i].message != m) { i = len(laids); Laid none; try push(laids, none); }
         else {                                  // its cells stay behind until everything is dropped
             Laid old = try laids[i];
-            for (int k = 0; k < old.nmarks; k++) { Mark x = try marks[old.mark + k]; try Store::drop(x.url); try Store::drop(x.name); try Store::drop(x.open); try Store::drop(x.moves); Mark none; try marks[old.mark + k] = none; }
+            for (int k = 0; k < old.nmarks; k++) { try Marks::drop(try marks[old.mark + k]); Mark none; try marks[old.mark + k] = none; }
         }
         Laid l;
         l.message = m; l.edits = try m.edits; l.state = try m.state; l.version = version; l.width = width; l.joined = joined; l.gap = gap;
@@ -116,9 +118,8 @@ module Lay {
     // ---- writing rows ----
 
     pub void open(PartKind p, bool on) {
-        if (p != part || nth < 0) { part = p; nth = 0; }
-        ChatRow l; l.at = len(cells); l.part = p; l.nth = nth; l.on = on;
-        nth++;
+        ChatRow l; l.at = len(cells); l.part = p; l.nth = try nths[(int)p]; l.on = on;
+        try nths[(int)p]++;
         try push(lines, l);
     }
     pub void close() { int i = len(lines) - 1; try lines[i].n = len(cells) - try lines[i].at; }
@@ -243,7 +244,7 @@ module Lay {
 
     Laid message(Message@ m, Laid l) {
         if (!(try parse(m))) { fail TooBig; }
-        nth = -1;
+        fill(nths, 0);
         int kind = try m.kind;
         bool local = try m.state == MESSAGE_NOTE;
         l.system = local || kind == 6 || kind == 18;
@@ -586,10 +587,40 @@ module Lay {
     // Rows of its own for a picture, `indent` columns in.
     pub void boxed(Mark m, int indent, int most_w, int most_h) {
         int room = most - indent < most_w ? most - indent : most_w;
-        Rect r = try measure(m, room, most_h);
-        m.line = len(lines) - first_line; m.col = indent; m.h = r.h; m.w = r.w; m.most_h = most_h; m.say = most;
+        m = try fit(m, room, most_h);
+        m.line = len(lines) - first_line; m.col = indent; m.say = most;
         int tag = try Marks::add(m);
-        for (int y = 0; y < (r.h > 0 ? r.h : 1); y++) { try open(PART_PICTURE, false); try lines[len(lines) - 1].mark = tag; try close(); }
+        if (m.gone) {
+            int from = len(lines); Pen p = try Theme::ink(Theme::wrong); p.tag = tag;
+            try Rich::raw(words, 0, try sorry(words, m, "image"), p);
+            try Rich::wrapped(most);
+            try rows(PART_FAILED, 0);
+            for (int y = from; y < len(lines); y++) { try lines[y].mark = tag; }
+            return;
+        }
+        for (int y = 0; y < (m.h > 0 ? m.h : 1); y++) { try open(PART_PICTURE, false); try lines[len(lines) - 1].mark = tag; try close(); }
+    }
+
+    // With the cells it takes. One that could not be had takes none.
+    pub Mark fit(Mark m, int most_w, int most_h) {
+        m.box = try measure(m, most_w, most_h); m.most_h = most_h;
+        m.gone = try ChatPaint::lost(m);
+        if (!m.gone) { m.h = m.box.h; m.w = m.box.w; }
+        return m;
+    }
+    // "✗ Could not display picture.png: Download failed: HTTP 404". `what` it is if it has no name.
+    pub int sorry(byte[] dst, Mark m, const byte[] what) {
+        int at = try Bytes::put(dst, 0, "✗ Could not display ");
+        at = m.id != 0 ? try file_name(dst, at, m) : try Bytes::put(dst, at, what);
+        at = try Bytes::put(dst, at, ": ");
+        return try Store::get(try ChatPaint::picture_of(m).why, dst, at, len(dst));
+    }
+    // The name of an attachment, or of a sticker as if it were one.
+    pub int file_name(byte[] dst, int at, Mark m) {
+        at = try Store::get(m.name, dst, at, len(dst) - 16);
+        if (m.image || m.id == 0) { return at; }
+        byte url[128];
+        return try Bytes::put(dst, at, try ends(url, try Store::get(m.url, url, 0, len(url)), ".gif") ? ".gif" : ".png");
     }
 
     // The cells it takes: from the size Discord says it has, or what it turned out to be; none if that is not known.

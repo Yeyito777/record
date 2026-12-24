@@ -70,11 +70,13 @@ module Embed {
         int from = try Lay::parts[a].at; int n = try Model::span(Lay::parts, Lay::raw, a) - from; int other = try Lay::parts[b].at;
         return n == try Model::span(Lay::parts, Lay::raw, b) - other && try Bytes::same(Lay::raw, from, Lay::raw, other, n);
     }
-    bool path_ends(int n, const byte[] what) {              // of the address in text[0..n)
+    int bare(int n) {                                       // where the address in text[0..n) ends without its ?... and #...
         int end = 0;
         while (end < n && try text[end] != '?' && try text[end] != '#') { end++; }
-        return end >= len(what) && try Bytes::is(text, end - len(what), len(what), what);
+        return end;
     }
+    bool ends(int n, const byte[] what) { return n >= len(what) && try Bytes::is(text, n - len(what), len(what), what); }
+    bool path_ends(int n, const byte[] what) { return try ends(try bare(n), what); }
     pub bool gif(int e) {
         if (try is(e, "type", "gifv")) { return true; }
         return try is(e, "type", "image") && try path_ends(try words(e, "url", true), ".gif");
@@ -186,19 +188,37 @@ module Embed {
 
     // What a picture is called where it is shown large: the last of its address, if that is a file.
     int file_name(int e, const byte[] or_else) {
-        int n = try words(e, "url", true);
-        if (!(try path_ends(n, ".png") || try path_ends(n, ".jpg") || try path_ends(n, ".jpeg") || try path_ends(n, ".gif") || try path_ends(n, ".webp") || try path_ends(n, ".avif") || try path_ends(n, ".bmp"))) { return try Store::put(or_else, 0, len(or_else)); }
-        int end = 0;
-        while (end < n && try text[end] != '?' && try text[end] != '#') { end++; }
+        int n = decoded(try words(e, "url", true)) catch 0;
+        if (try ends(n, ".png") || try ends(n, ".jpg") || try ends(n, ".jpeg") || try ends(n, ".gif") || try ends(n, ".webp") || try ends(n, ".avif") || try ends(n, ".bmp")) { return try Store::put(text, 0, n); }
+        return try Store::put(or_else, 0, len(or_else));
+    }
+
+    // Turns the address in text[0..n) into the last name in it, with its %20 undone, and returns how long that is. Fails if it is not text.
+    int decoded(int n) {
+        int end = try bare(n);
+        while (end > 0 && try text[end - 1] == '/') { end--; }
         int from = end;
         while (from > 0 && try text[from - 1] != '/') { from--; }
-        return try Store::put(text, from, end - from);
+        int to = 0;
+        while (from < end) {
+            int c = try text[from]; from++;
+            if (c == '%') { c = try Json::hex(text, from, 2); from += 2; }
+            try text[to] = (byte)c; to++;
+        }
+        n = 0;
+        for (int i = 0; i < to;) {
+            int c = try Width::read(text, i, to); int size = c >> 24; c = c & 0xffffff;
+            if (c == 0xfffd && size == 1) { return 0; }
+            if (c >= 32 && (c < 127 || c >= 160)) { try Bytes::move(text, n, text, i, size); n += size; }
+            i += size;
+        }
+        return n;
     }
 
     // "🖼 image · host · 3:21": in place of a picture that is not shown.
-    void instead(const byte[] what, int e, int tag) {
+    void instead(const byte[] what, int e, int tag, bool of_film) {
         byte line[1024]; byte url[2048];
-        int at = try Bytes::put(line, 0, what);
+        int at = try Bytes::put(line, try Bytes::put(line, 0, of_film ? "▶ " : "🖼 "), what);
         int n = try Json::text(Lay::parts, Lay::raw, try get(v, try there(v, "url") ? "url" : "title"), url, 0, len(url));
         if (!(try there(v, "url"))) { n = try Json::text(Lay::parts, Lay::raw, try get(e, "url"), url, 0, len(url)); }
         int before = at;
@@ -224,12 +244,15 @@ module Embed {
 
     // Rows for a picture, or what stands in its place.
     void picture(Mark m, const byte[] what, int e, int most_w, int most_h) {
-        Rect r;
-        if (!Lay::hidden) { r = try Lay::measure(m, room < most_w ? room : most_w, most_h); }
-        m.line = len(Lay::lines) - Lay::first_line; m.col = indent; m.h = r.h; m.w = r.w; m.most_h = most_h; m.say = room;
+        if (!Lay::hidden) { m = try Lay::fit(m, room < most_w ? room : most_w, most_h); }
+        m.line = len(Lay::lines) - Lay::first_line; m.col = indent; m.say = room;
         int tag = try Marks::add(m);
-        if (r.h == 0) { try instead(what, e, tag); try Lay::lines[len(Lay::lines) - 1].mark = tag; return; }
-        for (int y = 0; y < r.h; y++) { try open(false); try Lay::lines[len(Lay::lines) - 1].mark = tag; try Lay::close(); }
+        if (m.gone && m.open == 0) {
+            byte line[1024]; Pen p = try Theme::ink(Theme::wrong); p.tag = tag;
+            try open(false); try Lay::short(line, 0, try Lay::sorry(line, m, what), room, p); try Lay::close();
+        } else if (m.h == 0) { try instead(what, e, tag, m.open != 0); }
+        if (m.h == 0) { try Lay::lines[len(Lay::lines) - 1].mark = tag; return; }
+        for (int y = 0; y < m.h; y++) { try open(false); try Lay::lines[len(Lay::lines) - 1].mark = tag; try Lay::close(); }
     }
 
     // Two pictures beside each other.
@@ -239,15 +262,21 @@ module Embed {
         for (int i = 0; i < 2; i++) {
             int e = i == 0 ? a : b;
             if (e == 0) { continue; }
-            Mark m = try media(e, "image.jpg", false);
-            Rect r = try Lay::measure(m, wide, 5);
-            m.line = at; m.col = col; m.say = r.w; m.h = r.h; m.w = r.w; m.most_h = 5;
+            Mark m = try Lay::fit(try media(e, "image.jpg", false), wide, 5);
+            if (m.gone) { try Marks::drop(m); continue; }
+            m.line = at; m.col = col; m.say = m.w;
             int t = try Marks::add(m);
             if (tag == 0) { tag = t; }
-            col += r.w + 1;
-            if (r.h > tall) { tall = r.h; }
+            col += m.w + 1;
+            if (m.h > tall) { tall = m.h; }
         }
         for (int y = 0; y < tall; y++) { try open(false); try Lay::lines[len(Lay::lines) - 1].mark = tag; try Lay::close(); }
+        for (int i = 0; i < 2; i++) {                       // one that could not be had stands below
+            int e = i == 0 ? a : b;
+            if (e == 0) { continue; }
+            Mark m = try Lay::fit(try media(e, "image.jpg", false), wide, 5);
+            if (m.gone) { try picture(m, "image", e, wide, 5); } else { try Marks::drop(m); }
+        }
     }
 
     // ---- one embed ----
@@ -278,7 +307,9 @@ module Embed {
         int w = room; Mark small; Rect r; bool beside = false;
         if (thumb != 0 && !Lay::hidden) {
             small = try media(thumb, "thumbnail.jpg", false);
-            r = try Lay::measure(small, 16, 5);
+            small = try Lay::fit(small, 16, 5);
+            r = small.box;
+            if (small.gone && said) { try Marks::drop(small); thumb = 0; r.w = 0; }        // it is left out
             beside = r.w > 0 && room - r.w - 2 >= 28;
             if (beside) { w = room - r.w - 2; }
         }
@@ -317,7 +348,7 @@ module Embed {
             try open(false); try Lay::short(text, 0, n, w, p); try Lay::close();
         }
         if (beside) {
-            small.line = first - Lay::first_line; small.col = indent + w + 2; small.h = r.h; small.w = r.w; small.most_h = 5;
+            small.line = first - Lay::first_line; small.col = indent + w + 2; 
             int tag = try Marks::add(small);
             while (rows < r.h) { try open(false); try Lay::lines[len(Lay::lines) - 1].mark = tag; try Lay::close(); rows++; }
         }
@@ -330,10 +361,10 @@ module Embed {
             for (int k = 0; k < nmore; k++) {
                 Mark m = try media(try more[k], "image.jpg", false);
                 if (try gif(v) || (try is(v, "type", "image") && try Lay::animated(try more[k]))) { m.moves = try Store::put(text, 0, try words(try more[k], try there(try more[k], "proxy_url") ? "proxy_url" : "url", true)); }
-                try picture(m, "🖼 image", try more[k], 60, 10);
+                try picture(m, "image", try more[k], 60, 10);
             }
         }
-        if (thumb != 0 && !beside && !Lay::hidden && r.w > 0) { try picture(small, "🖼 thumbnail", thumb, 32, 10); }
+        if (thumb != 0 && !beside && !Lay::hidden && r.w > 0) { try picture(small, "thumbnail", thumb, 32, 10); }
         if (film_too) { try film_rows(poster, still, video); }
         if (nfoot > 0) { try open(false); try Lay::short(foot, 0, nfoot, room, try Theme::ink(Theme::muted)); try Lay::close(); }
     }
@@ -359,9 +390,8 @@ module Embed {
             Mark m = try media(poster, "poster.jpg", still);
             m.open = try Store::put(url, 0, n); m.plays = plays;
             if (gifv && video != 0) { n = try Json::text(Lay::parts, Lay::raw, try get(video, try there(video, "proxy_url") ? "proxy_url" : "url"), url, 0, len(url)); m.moves = try Store::put(url, 0, n); }
-            int before = len(Lay::lines);
-            try picture(m, gifv ? "▶ GIF" : "▶ video", poster, 60, 10);
-            if (gifv || (len(Lay::lines) == before + 1 && Lay::hidden)) { return; }
+            try picture(m, gifv ? "GIF" : "video", poster, 60, 10);
+            if (gifv || Lay::hidden || try Lay::marks[len(Lay::marks) - 1].gone) { return; }
             try open(false); try Lay::say("▶ Play", p);
             n = try length(line, 0);
         } else {
