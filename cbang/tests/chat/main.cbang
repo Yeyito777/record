@@ -34,13 +34,16 @@ module Test {
         else if (s < 29) { try lost(s); }
         else if (s < 35) { try markup(s); }
         else if (s == 35) { try sends(); }
+        else if (s < 40) { try kinds(s); }
+        else if (s < 43) { try names(s); }
+        else if (s < 46) { try days(s); }
         else { try many(s); }
     }
 
     void shapes() {
         try Look::check(try Look::shows("[Forwarded]: seen elsewhere"), "one passed on from elsewhere");
-        try Look::check(try Look::shows("🧵 Started a thread: a thread about it"), "a thread");
-        try Look::check(try Look::shows("📌 Pinned a message to this channel."), "a pin");
+        try Look::check(try Look::shows(" started a thread: a thread about it · "), "a thread");
+        try Look::check(try Look::shows(" pinned a message · "), "a pin");
         try Look::check(try Look::shows("✓ ☎ Call ended · 1:05 · 2 participants"), "a call");
         try Look::check(try Look::shows("↪ Deleted message"), "an answer to one that is gone");
         try Look::check(try Look::shows("(empty message)"), "an empty one");
@@ -318,6 +321,126 @@ module Test {
         }
     }
 
+    // ---- what is no text ----
+
+    // What stands for a message with this JSON after the name of who wrote it, or in a row about it.
+    void told(const byte[] json, const byte[] want) {
+        byte text[2000]; int n = 0;
+        try Bytes::move(Lay::raw, 0, json, 0, len(json));
+        if (!(try Lay::read(len(json)))) { try Look::check(false, json); return; }
+        try Markup::begin(null, 0); Markup::quiet = true;
+        Pen p = try Theme::ink(Theme::text); int kind = try Json::number(Lay::parts, Lay::raw, try Lay::get(1, "type"));
+        if (try Kinds::deed(kind)) { try Kinds::did(Lay::parts, Lay::raw, 1, kind, p); }
+        else if (!(try Kinds::in_short(Lay::parts, Lay::raw, 1, p, false))) { try Kinds::nothing(Lay::parts, Lay::raw, 1, kind, p); }
+        Markup::quiet = false;
+        try Rich::one_row(200);
+        Strip r = try Rich::rows[0];
+        for (int i = 0; i < r.n; i++) { n = try Screen::spell(try Rich::cells[r.at + i].ch, text, n); }
+        try Rich::clear();
+        bool right = try Bytes::is(text, 0, n, want);
+        if (!right) { print("  got", text, "for", json); }
+        try Look::check(right, want);
+    }
+    void tellings() {
+        try told("{\"type\":1,\"author\":{\"id\":\"1\"},\"mentions\":[{\"id\":\"2\",\"username\":\"bo\",\"global_name\":null}]}", "added bo to the group");
+        try told("{\"type\":2,\"author\":{\"id\":\"1\"},\"mentions\":[{\"id\":\"1\",\"username\":\"al\"}]}", "left the group");
+        try told("{\"type\":4,\"content\":\"Kiln Club\"}", "changed the name to Kiln Club");
+        try told("{\"type\":5}", "changed the icon");
+        try told("{\"type\":7,\"content\":\"\"}", "joined the server");
+        try told("{\"type\":8,\"content\":\"\"}", "boosted the server");
+        try told("{\"type\":11,\"content\":\"\"}", "boosted the server to level 3");
+        try told("{\"type\":12,\"content\":\"Kiln #news\"}", "added Kiln #news to this channel");
+        try told("{\"type\":14}", "This server was removed from Server Discovery");
+        try told("{\"type\":24,\"embeds\":[{\"type\":\"auto_moderation_message\",\"description\":\"buy now\"}]}", "had a message blocked by AutoMod: buy now");
+        try told("{\"type\":25,\"role_subscription_data\":{\"tier_name\":\"Gold\"}}", "subscribed: Gold");
+        try told("{\"type\":31,\"content\":\"glazes\"}", "changed the stage topic to glazes");
+        try told("{\"type\":36,\"content\":\"2026-01-01T00:00:00+00:00\"}", "turned security actions on");
+        try told("{\"type\":44,\"purchase_notification\":{\"type\":0,\"guild_product_purchase\":{\"product_name\":\"Mug\"}}}", "bought something: Mug");
+        try told("{\"type\":46,\"embeds\":[{\"fields\":[{\"name\":\"poll_question_text\",\"value\":\"Tea?\"},{\"name\":\"total_votes\",\"value\":\"0\"}]}]}", "asked: Tea? · nobody voted");
+        try told("{\"type\":46,\"embeds\":[{\"fields\":[{\"name\":\"poll_question_text\",\"value\":\"Tea?\"},{\"name\":\"total_votes\",\"value\":\"2\"},{\"name\":\"victor_answer_votes\",\"value\":\"1\"}]}]}", "asked: Tea? · no single winner, 2 votes");
+        try told("{\"type\":3}", "☎ Call");
+        try told("{\"type\":21}", "🧵 Started this thread.");
+        try told("{\"type\":0,\"content\":\"\"}", "(empty message)");
+        try told("{\"type\":0,\"embeds\":[{\"type\":\"safety_policy_notice\"}]}", "(dc cannot show this)");
+        try told("{\"type\":0,\"activity\":{\"type\":3}}", "Invitation to listen along");
+        try told("{\"type\":0,\"flags\":32768,\"components\":[{\"type\":1,\"components\":[{\"type\":2,\"label\":\"Go\"}]}]}", "[Go]");
+    }
+    void kinds(int s) {
+        if (s == 36) {
+            if (try Look::first()) { try tellings(); try Look::trick("happens"); return; }
+            if (!(try Look::shows("welcome!"))) { return; }
+            try Look::check(try Look::shows(" joined the server · ") && try Look::shows(" boosted the server 3 times · ") && try Look::shows(" boosted the server to level 1 · "), "who joined, and boosted");
+            try Look::check(try Look::shows("╰─ 👋 3"), "with reactions");
+            try Look::check(try Look::shows(" asked: Where shall we go? · Lisbon won with 3 of 4 votes · "), "how a poll went");
+            try Look::check(try Look::shows("(system message)") && try Look::shows("thinking…"), "one of a kind that is not known, and one an app still thinks about");
+            try Look::check(try Look::shows(" · joined the server"), "an answer to somebody who joined");
+            int at = try Look::find("joined the server · ");
+            try Look::check(try Screen::look(at / 1000, at % 1000).fg == Theme::muted && (try Screen::look(at / 1000, at % 1000 - 2).attr & Screen::BOLD) != 0, "the name stands out");
+            try Look::next();
+        } else if (s == 37) {
+            if (try Look::first()) { try Look::trick("parts"); return; }
+            if (!(try Look::shows("finally"))) { return; }
+            try Look::check(try Look::shows("↪ ") && try Look::shows(" · 📊 Where shall we go?") && try Look::shows(" · 🎤 Voice message • 1:12") && try Look::shows(" · Invitation to join: Chess"), "answers to a poll, a voice message and an invitation");
+            try Look::check(try Look::shows(" · Order 52 ships today, see the list 🖼 pictures · 📎 bill.pdf") || try Look::shows(" · Order 52 ships today, see the list · 🖼 pictures · 📎 bill.pdf"), "and to a message of parts");
+            try Look::check(try Look::shows("▎ [Track] [✖ Cancel]") && try Look::shows("▎ [Reason ▾]") && try Look::shows("▎ 📎 bill.pdf • 2.0 KB"), "its buttons and file");
+            int at = try Look::find("▎  SPOILER"); if (at < 0) { return; }
+            try Look::check(!(try Look::shows("kettle")), "a covered part");
+            try Look::click(at / 1000, at % 1000 + 4); try Look::next();
+        } else if (s == 38) {
+            if (!(try Look::shows("▎ it is a kettle"))) { return; }
+            try Look::check(true, "a click opens it");
+            if (App::focus != FOCUS_HISTORY) { try Look::press("n", Keys::CTRL); } try Look::press("u", Keys::CTRL); try Look::next();
+        } else {
+            if (!(try Look::shows("4 votes · ends in 5 hours"))) { if (Chat::up == 0) { try Look::press("u", Keys::CTRL); } return; }
+            try Look::check(try Look::shows("✓ 🌞 Lisbon · 3 votes") && try Look::shows("• Oslo · 1 vote"), "a poll, its answers and votes");
+            try Look::press("G", 0); try Look::next();
+        }
+    }
+
+    // Channels Discord did not tell us about: asked for once, as each time it is asked it says another name here.
+    void names(int s) {
+        if (s == 40) {
+            if (try Look::first()) { try Look::trick("names"); return; }
+            if (!(try Look::shows("and #unknown, or"))) { return; }
+            try Look::check(try Look::shows("see #kiln notes 1 and #unknown, or #kiln notes 1"), "channels from elsewhere by their names");
+            k = time_ms(); try Look::next();
+        } else if (s == 41) {
+            if (time_ms() - k < 300) { return; }
+            try Look::check(try Look::shows("see #kiln notes 1 and #unknown, or #kiln notes 1"), "which are asked for once");
+            int at = try Look::find("#kiln notes"); try Look::click(at / 1000, at % 1000 + 3); try Look::next();
+        } else {
+            if (try App::chat.id != try Look::known("elsewhere")) { return; }
+            try Look::check(true, "a click goes there");
+            try open("quiet"); try Look::next();
+        }
+    }
+
+    // Messages of other days have the day in their head.
+    void days(int s) {
+        Channel@ c = App::chat;
+        if (s == 43) {
+            if (!(try c.held) || try c.nmessages < 5) { return; }
+            int heads = 0; int alone = 0; byte want[64];
+            for (int i = 0; i < len(Chat::flow); i++) {
+                Message@ m = try Chat::flow[i]; int y = try row_of(m);
+                if (y < 0 || !(try Lay::parse(m))) { return; }
+                int n = try Json::text(Lay::parts, Lay::raw, try Lay::get(1, "content"), want, 0, 60);
+                if (try Bytes::is(want, 0, n, "joined")) { if (try Lay::laids[try m.laid].joined) { alone++; } continue; }
+                int nrow = try Screen::row_text(y, 0, Screen::cols, row); fill(was, 0); try was[0] = ' '; try Bytes::move(was, 1, want, 0, n);
+                bool there = false;
+                for (int x = 0; x + n + 1 <= nrow; x++) { if (try Bytes::same(row, x, was, 0, n + 1)) { there = true; } }
+                if (there) { heads++; } else { print("  no", want, "in the head"); }
+            }
+            try Look::same(heads, 4, "the day before the time, with the year if it is another");
+            try Look::same(alone, 1, "a new day begins with who wrote it, also minutes later");
+            k = Lay::version; Lay::today -= 1; try Look::next();
+        } else if (s == 44) {
+            if (Lay::version == k || Lay::today != try Lay::day(utc_ms())) { return; }
+            try Look::check(true, "midnight is noticed while nothing else happens");
+            try open("direct"); try Look::next();
+        } else { if (try App::chat.held && try Look::shows("#kiln notes")) { try Look::next(); } }
+    }
+
     // The cursor stays on the row of a message while it goes from being sent to sent.
     void sends() {
         if (try Look::first()) { try Look::press("iours", 0); try Look::tap(Keys::ENTER, 0); try Look::press("n", Keys::CTRL); try Look::press("G", 0); k = 0; return; }
@@ -331,7 +454,7 @@ module Test {
     // Two thousand messages, and what a frame costs then.
     void many(int s) {
         Channel@ c = App::chat;
-        if (s == 36) {
+        if (s == 46) {
             byte text[400];
             for (int i = 0; i < 2000; i++) {
                 int at = try Bytes::put(text, 0, "{\"id\":\""); at = try Bytes::put_number(text, at, try c.newest.id + 1000000L);

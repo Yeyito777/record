@@ -1,0 +1,145 @@
+// What messages tell that is not what somebody wrote: what happened in a channel, polls,
+// invitations to play, and a word for those with nothing else to show.
+module Kinds {
+    byte words[20000];
+
+    int get(const Json1[] list, const byte[] src, int v, const byte[] name) { return try Json::get(list, src, v, name); }
+    int number(const Json1[] list, const byte[] src, int v, const byte[] name) { return try Json::number(list, src, try get(list, src, v, name)); }
+    // Writes a text of the message as it is.
+    void tell(const Json1[] list, const byte[] src, int v, Pen p) { try Rich::raw(words, 0, try Json::text(list, src, v, words, 0, len(words)), p); }
+    void called(const Json1[] list, const byte[] src, int user, Pen p) {
+        int name = try get(list, src, user, "global_name");
+        try tell(list, src, try Json::there(list, name) ? name : try get(list, src, user, "username"), p);
+    }
+
+    // ---- what happened ----
+
+    // Whether it only tells what somebody did, in a line of its own. A call (3), and a thread's first message (21), are laid out as others are.
+    pub bool deed(int kind) {
+        return (kind >= 1 && kind <= 18 && kind != 3 && kind != 13) || kind == 22 || (kind >= 24 && kind <= 32) || (kind >= 36 && kind <= 39) || kind == 44 || kind == 46;
+    }
+    // Whether nobody did it.
+    pub bool nameless(int kind) { return (kind >= 14 && kind <= 17) || kind == 22 || kind == 26; }
+
+    // Writes it, as it goes on after the name.
+    pub void did(const Json1[] list, const byte[] src, int v, int kind, Pen p) {
+        int said = try get(list, src, v, "content"); int more = try Json::there(list, said) && try list[said].n > 0 ? said : 0;
+        if (kind == 1 || kind == 2) {
+            int who = try Json::first(list, try get(list, src, v, "mentions"));
+            bool self = who == 0 || try Json::id(list, src, try get(list, src, who, "id")) == try Json::id(list, src, try get(list, src, try get(list, src, v, "author"), "id"));
+            if (self) { try Rich::say(kind == 1 ? "joined" : "left", p); }
+            else { try Rich::say(kind == 1 ? "added " : "removed ", p); try called(list, src, who, p); try Rich::say(kind == 1 ? " to" : " from", p); }
+            try Rich::say(alive(Markup::guild) ? " the thread" : " the group", p);
+            return;
+        }
+        if (kind == 8) {
+            try Rich::say("boosted the server", p);
+            if (more != 0 && try Json::number(list, src, more) > 1) { try Rich::say(" ", p); try tell(list, src, more, p); try Rich::say(" times", p); }
+            return;
+        }
+        if (kind == 12) { try Rich::say("added ", p); try tell(list, src, more, p); try Rich::say(" to this channel", p); return; }
+        if (kind == 46) { try over(list, src, v, p); return; }
+        try Rich::say(kind == 4 ? (more != 0 ? "changed the name to " : "removed the name") : kind == 5 ? "changed the icon" : kind == 6 ? "pinned a message" : kind == 7 ? "joined the server"
+            : kind == 9 ? "boosted the server to level 1" : kind == 10 ? "boosted the server to level 2" : kind == 11 ? "boosted the server to level 3"
+            : kind == 14 ? "This server was removed from Server Discovery" : kind == 15 ? "This server is in Server Discovery again"
+            : kind == 16 ? "This server has not met the requirements of Server Discovery for a week" : kind == 17 ? "This server has not met the requirements of Server Discovery for three weeks"
+            : kind == 18 ? (more != 0 ? "started a thread: " : "started a thread") : kind == 22 ? "A reminder to invite people to this server"
+            : kind == 24 ? "had a message blocked by AutoMod" : kind == 25 ? "subscribed" : kind == 26 ? "This needs a premium subscription"
+            : kind == 27 ? (more != 0 ? "started the stage: " : "started the stage") : kind == 28 ? (more != 0 ? "ended the stage: " : "ended the stage") : kind == 29 ? "is now a speaker"
+            : kind == 30 ? "asked to speak" : kind == 31 ? "changed the stage topic to " : kind == 32 ? "subscribed to an app" : kind == 36 ? "turned security actions on" : kind == 37 ? "turned security actions off"
+            : kind == 38 ? "reported a raid" : kind == 39 ? "reported a false alarm" : "bought something", p);
+        if (more != 0 && (kind == 4 || kind == 18 || kind == 27 || kind == 28 || kind == 31)) { try tell(list, src, more, p); }
+        int what = kind == 24 ? try get(list, src, try Json::first(list, try get(list, src, v, "embeds")), "description")
+            : kind == 25 ? try get(list, src, try get(list, src, v, "role_subscription_data"), "tier_name") : kind == 32 ? try get(list, src, try get(list, src, v, "application"), "name")
+            : kind == 44 ? try get(list, src, try get(list, src, try get(list, src, v, "purchase_notification"), "guild_product_purchase"), "product_name") : 0;
+        if (try Json::there(list, what)) { try Rich::say(": ", p); try tell(list, src, what, p); }
+    }
+
+    // A poll that is over. An embed's fields have how it went.
+    int field(const Json1[] list, const byte[] src, int e, const byte[] name) {
+        for (int f = try Json::first(list, try get(list, src, e, "fields")); f != 0; f = try Json::next(list, f)) { if (try Json::is(list, src, try get(list, src, f, "name"), name)) { return try get(list, src, f, "value"); } }
+        return 0;
+    }
+    void over(const Json1[] list, const byte[] src, int v, Pen p) {
+        int e = try Json::first(list, try get(list, src, v, "embeds"));
+        int best = try field(list, src, e, "victor_answer_text"); int votes = try Json::number(list, src, try field(list, src, e, "total_votes"));
+        if (best == 0) { best = try field(list, src, e, "victor_answer_emoji_name"); }
+        try Rich::say("asked: ", p); try tell(list, src, try field(list, src, e, "poll_question_text"), p); try Rich::say(" · ", p);
+        if (votes == 0) { try Rich::say("nobody voted", p); return; }
+        if (best == 0) { try Rich::say("no single winner, ", p); }
+        else { try tell(list, src, best, p); try Rich::say(" won with ", p); try tell(list, src, try field(list, src, e, "victor_answer_votes"), p); try Rich::say(" of ", p); }
+        try counted(votes, p);
+    }
+    void counted(long n, Pen p) { try Rich::raw(words, 0, try Bytes::put_number(words, 0, n), p); try Rich::say(n == 1 ? " vote" : " votes", p); }
+
+    // ---- what else a message has ----
+
+    // Its poll, with the votes so far: rows of Rich, for a message in Lay::parts.
+    pub bool poll(int v, Pen p) {
+        int poll = try Lay::get(v, "poll");
+        if (!(try Json::there(Lay::parts, poll))) { return false; }
+        Pen quiet = try Theme::ink(Theme::muted);
+        int results = try Lay::get(poll, "results"); bool known = try Json::there(Lay::parts, results); long all = 0;
+        try tell(Lay::parts, Lay::raw, try Lay::get(try Lay::get(poll, "question"), "text"), try Theme::with(p, Screen::BOLD));
+        for (int a = try Json::first(Lay::parts, try Lay::get(poll, "answers")); a != 0; a = try Json::next(Lay::parts, a)) {
+            long n = 0; bool ours = false; long which = try Lay::id(a, "answer_id");
+            for (int c = try Json::first(Lay::parts, try Lay::get(results, "answer_counts")); c != 0; c = try Json::next(Lay::parts, c)) { if (try Lay::id(c, "id") == which) { n = try Lay::id(c, "count"); ours = try Json::yes(Lay::parts, try Lay::get(c, "me_voted")); } }
+            all += n;
+            int about = try Lay::get(a, "poll_media");
+            try Rich::say("\n", p); try Rich::say(ours ? "✓ " : "• ", ours ? try Theme::ink(Theme::success) : quiet);
+            try emoji(try Lay::get(about, "emoji"), p);
+            try tell(Lay::parts, Lay::raw, try Lay::get(about, "text"), p);
+            if (known) { try Rich::say(" · ", quiet); try counted(n, quiet); }
+        }
+        long left = try Lay::moment(try Lay::get(poll, "expiry")); bool ends = left != 0; left -= utc_ms();
+        try Rich::say("\n", p);
+        if (known) { try counted(all, quiet); }
+        if ((ends && left <= 0) || try Json::yes(Lay::parts, try Lay::get(results, "is_finalized"))) { try Rich::say(known ? " · closed" : "closed", quiet); }
+        else if (ends) { try Rich::say(known ? " · ends " : "ends ", quiet); try Rich::raw(words, 0, try Markup::ago(words, left), quiet); }
+        return true;
+    }
+    // An emoji and a blank after it, if there is one.
+    pub void emoji(int e, Pen p) {
+        long which = try Lay::id(e, "id");
+        if (which != 0) { try Rich::glyph(try Pictures::emoji(which, try Json::yes(Lay::parts, try Lay::get(e, "animated"))), p); }
+        else if (try Json::there(Lay::parts, try Lay::get(e, "name"))) { try tell(Lay::parts, Lay::raw, try Lay::get(e, "name"), p); }
+        else { return; }
+        try Rich::say(" ", p);
+    }
+
+    // An invitation to play or to listen along.
+    pub bool activity(const Json1[] list, const byte[] src, int v, Pen p) {
+        int a = try get(list, src, v, "activity");
+        if (!(try Json::there(list, a))) { return false; }
+        int kind = try number(list, src, a, "type"); int app = try get(list, src, try get(list, src, v, "application"), "name");
+        try Rich::say(kind == 2 ? "Invitation to watch" : kind == 3 ? "Invitation to listen along" : kind == 5 ? "Request to join" : "Invitation to join", p);
+        if (try Json::there(list, app)) { try Rich::say(": ", p); try tell(list, src, app, p); }
+        return true;
+    }
+
+    // Whether an attachment is something somebody said, which has no name but "voice-message.ogg".
+    pub bool voice(const Json1[] list, const byte[] src, int v) { return (try number(list, src, v, "flags") & (1 << 13)) != 0; }
+    // "Voice message • 0:12"
+    pub int length(const Json1[] list, const byte[] src, int a, byte[] dst, int at) {
+        long s = (long)floor(try Json::real(list, src, try get(list, src, a, "duration_secs")) + 0.5d);
+        at = try Bytes::put(dst, at, " • "); at = try Bytes::put_number(dst, at, s / 60);
+        return try Bytes::put_number(dst, try Bytes::put(dst, at, s % 60 < 10 ? ":0" : ":"), s % 60);
+    }
+
+    // ---- in short ----
+
+    // A poll, an invitation or what an app put together, for a row about the message. `some`: something of it stands there already.
+    pub bool in_short(const Json1[] list, const byte[] src, int v, Pen p, bool some) {
+        int poll = try get(list, src, v, "poll");
+        if (try Json::there(list, poll)) { try Rich::say(some ? " · 📊 " : "📊 ", p); try tell(list, src, try get(list, src, try get(list, src, poll, "question"), "text"), p); some = true; }
+        if (try Json::there(list, try get(list, src, v, "activity"))) { if (some) { try Rich::say(" · ", p); } some = try activity(list, src, v, p); }
+        return try Parts::in_short(list, src, try get(list, src, v, "components"), p, some);
+    }
+
+    // For a message with nothing dc can show.
+    pub void nothing(const Json1[] list, const byte[] src, int v, int kind, Pen p) {
+        bool other = try Json::first(list, try get(list, src, v, "embeds")) != 0 || try Json::first(list, try get(list, src, v, "components")) != 0;
+        try Rich::say((try number(list, src, v, "flags") & 128) != 0 ? "thinking…" : kind == 3 ? "☎ Call" : kind == 21 ? "🧵 Started this thread." : try Json::there(list, try get(list, src, v, "shared_client_theme")) ? "(a theme for Discord)"
+            : other ? "(dc cannot show this)" : kind != 0 && kind != 19 && kind != 20 && kind != 23 ? "(system message)" : "(empty message)", p);
+    }
+}

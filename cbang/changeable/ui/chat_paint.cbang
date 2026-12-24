@@ -62,6 +62,7 @@ module ChatPaint {
         for (int k = 0; k < l.nmarks; k++) {
             Mark x = try Lay::marks[l.mark + k];
             if (x.kind == MARK_PICTURE) { try picture(i, x, top + x.line, pane, h, tags + k + 1, visual && try among(id, x.line, x.line + x.h - 1), bg); }
+            else if (x.kind == MARK_CHANNEL) { try Elsewhere::seen(x.id); }
             else if (x.kind == MARK_SPIN) { int row = top + x.line; if (row >= pane.row && row < pane.row + h) { Pen p = try Theme::ink(Theme::text); p.tag = back; try App::spinner(row, pane.col + 1, p); } }
         }
     }

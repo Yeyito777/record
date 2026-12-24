@@ -422,10 +422,17 @@ module Chat {
 }
 
 module ChatWork : Works(50) {
+    int looked;                                 // time_ms() when we last saw what day it is
     void begin() {
         Lay::details = try Config::yes("images.details", false);
         Lay::hidden = try Config::is("images.mode", "hide");
     }
-    void step() { }
+    // Yesterday's messages say so from midnight on.
+    void step() {
+        if (Lay::today != 0 && time_ms() - looked < 1000) { return; }
+        looked = time_ms();
+        long day = try Lay::day(utc_ms());
+        if (day != Lay::today) { Lay::today = day; Lay::version++; try App::redraw(); }
+    }
     int due() { return -1; }
 }

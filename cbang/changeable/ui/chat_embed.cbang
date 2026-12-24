@@ -3,8 +3,9 @@ module Embed {
     const int WIDEST = 80; const int DESCRIPTION = 6; const int VALUE = 4; const int TITLE = 2;     // columns, and rows shown of each
     Pen base; int each[24]; int neach; int lead[24];        // the message's, and the one each is shown with
     byte text[16384];
-    int v;                                                  // the one being laid out
-    int bar; int indent; int room;
+    pub int v;                                              // the one being laid out
+    pub PartKind into;                                      // what its rows are
+    int bar; int indent; pub int room;
 
     int get(int e, const byte[] name) { return try Json::get(Lay::parts, Lay::raw, e, name); }
     bool there(int e, const byte[] name) { return try Json::there(Lay::parts, try get(e, name)); }
@@ -89,7 +90,7 @@ module Embed {
 
     // Before the first of a message: more pictures for the same address belong to the one before them.
     pub void begin(Pen p, const int[] list, int n) {
-        base = p; neach = n; int last = 0;
+        base = p; neach = n; into = PART_EMBED; int last = 0;
         for (int i = 0; i < n; i++) {
             int e = try list[i];
             try each[i] = e; try lead[i] = i;
@@ -104,12 +105,14 @@ module Embed {
 
     // ---- rows ----
 
-    void open(bool on) {
-        try Lay::open(PART_EMBED, on);
+    // The rows that follow have a bar of this colour before them, or none if it is -1.
+    pub void frame(int color, int most) { bar = color; indent = color < 0 ? 0 : 2; room = (color < 0 || most < WIDEST ? most : WIDEST) - indent; if (room < 1) { room = 1; } }
+    pub void open(bool on) {
+        try Lay::open(into, on);
         if (indent > 0) { try Lay::say("▎ ", try Theme::ink(bar)); }
     }
     // Rich's rows from `first` on.
-    int put(int first) {
+    pub int put(int first) {
         for (int i = first; i < len(Rich::rows); i++) { try open(try Rich::rows[i].on); try Lay::strip(i); try Lay::close(); }
         int n = len(Rich::rows) - first;
         try Rich::clear();
@@ -173,7 +176,7 @@ module Embed {
     // ---- pictures ----
 
     // One of an embed's pictures: `e` holds url, proxy_url, width and height.
-    Mark media(int e, const byte[] or_else, bool still) {
+    pub Mark media(int e, const byte[] or_else, bool still) {
         Mark m; m.kind = MARK_PICTURE;
         byte url[4096];
         int from = try get(e, try there(e, "proxy_url") ? "proxy_url" : "url");
@@ -246,7 +249,7 @@ module Embed {
     }
 
     // Rows for a picture, or what stands in its place.
-    void picture(Mark m, const byte[] what, int e, int most_w, int most_h) {
+    pub void picture(Mark m, const byte[] what, int e, int most_w, int most_h) {
         if (!Lay::hidden) { m = try Lay::fit(m, room < most_w ? room : most_w, most_h); }
         m.line = len(Lay::lines) - Lay::first_line; m.col = indent; m.say = room;
         int tag = try Marks::add(m);
@@ -259,7 +262,7 @@ module Embed {
     }
 
     // Two pictures beside each other.
-    void pair(int a, int b) {
+    pub void pair(int a, int b) {
         int wide = try (((room < 60 ? room : 60) - (b != 0 ? 1 : 0)) / (b != 0 ? 2 : 1));
         int at = len(Lay::lines) - Lay::first_line; int col = indent; int tall = 0; int tag = 0;
         for (int i = 0; i < 2; i++) {
@@ -294,11 +297,9 @@ module Embed {
         if (!(try Json::there(Lay::parts, thumb))) { thumb = 0; }
         if (!(try Json::there(Lay::parts, video))) { video = 0; }
         bool media_only = try is(v, "type", "image") || try is(v, "type", "gifv") || (!said && !(try there(provider, "name")) && image + thumb + video != 0);
-        indent = media_only ? 0 : 2;
         int color = try get(v, "color");
-        bar = try Json::there(Lay::parts, color) ? try Json::number(Lay::parts, Lay::raw, color) & 0xffffff : Theme::muted;
-        room = (most < WIDEST ? most : WIDEST) - indent;
-        if (room < 1) { room = 1; }
+        try frame(try Json::there(Lay::parts, color) ? try Json::number(Lay::parts, Lay::raw, color) & 0xffffff : Theme::muted, most);
+        if (media_only) { indent = 0; room = most < WIDEST ? most : WIDEST; }
 
         int poster = 0; bool still = false;
         if (film_too) {
@@ -372,7 +373,7 @@ module Embed {
         if (nfoot > 0) { try open(false); try Lay::short(foot, 0, nfoot, room, try Theme::ink(Theme::muted)); try Lay::close(); }
     }
 
-    void film_rows(int poster, bool still, int video) {
+    pub void film_rows(int poster, bool still, int video) {
         bool gifv = try is(v, "type", "gifv");
         // what it opens: a film's file can be played here, anything else is a page
         byte url[4096]; int n = 0; bool plays = false;
@@ -409,17 +410,7 @@ module Embed {
 
     // "Today at 18:42", "Oct 24, 18:42"
     int date(byte[] dst, int at, long when) {
-        long there_ms = try Zone::local(when); long now = try Zone::local(utc_ms());
-        long day = there_ms / 86400000;
-        if (day == now / 86400000) { at = try Bytes::put(dst, at, "Today at "); return try Lay::clock_in(dst, at, when); }
-        int y = try Zone::year(day); int m = 1;
-        while (m < 12 && try Zone::days(y, m + 1, 1) <= day) { m++; }
-        byte names[] = { 'J','a','n','F','e','b','M','a','r','A','p','r','M','a','y','J','u','n','J','u','l','A','u','g','S','e','p','O','c','t','N','o','v','D','e','c' };
-        for (int i = 0; i < 3; i++) { try dst[at + i] = try names[(m - 1) * 3 + i]; }
-        at = try Bytes::put(dst, at + 3, " ");
-        at = try Bytes::put_number(dst, at, day - try Zone::days(y, m, 1) + 1);
-        if (y != try Zone::year(now / 86400000)) { at = try Bytes::put(dst, at, " "); at = try Bytes::put_number(dst, at, y); }
-        at = try Bytes::put(dst, at, ", ");
-        return try Lay::clock_in(dst, at, when);
+        int n = try Lay::day_in(dst, at, when);
+        return try Lay::clock_in(dst, try Bytes::put(dst, n, n == at ? "Today at " : ", "), when);
     }
 }

@@ -44,7 +44,7 @@ module ChatMarks {
         }
         if (n > 0 && m.kind == MARK_FILE) { try file(m.url, m.name, m); return true; }
         if (n > 0 && m.kind == MARK_LINK) { try link(m.url, click); return true; }
-        if (n > 0 && m.kind == MARK_CHANNEL) { Channel@ c = try Model::channel(m.id); if (alive(c)) { try go(c); } return true; }
+        if (n > 0 && m.kind == MARK_CHANNEL) { Channel@ c = try Model::channel(m.id); if (alive(c)) { try go(c); } else { try Threads::find(m.id); } return true; }
         return false;
     }
 

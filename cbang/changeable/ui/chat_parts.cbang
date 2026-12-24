@@ -1,0 +1,109 @@
+// Messages that apps put together of parts, Discord's "components": texts, pictures, files, buttons, and boxes around them.
+//
+//     try Parts::draw(try Lay::get(v, "components"), most, id);       // as rows of the message in Lay::parts
+//
+// Buttons and lists are only shown; a button that is a link can be opened.
+module Parts {
+    const int ROW = 1; const int BUTTON = 2; const int SECTION = 9; const int TEXT = 10; const int THUMBNAIL = 11; const int GALLERY = 12; const int FILE = 13; const int LINE = 14; const int BOX = 17;
+    long message; int covers; int wide;         // the one being laid out, how many of its parts were spoilers so far, and the columns there are
+    byte words[20000];
+
+    int get(int v, const byte[] name) { return try Lay::get(v, name); }
+    bool there(int v, const byte[] name) { return try Json::there(Lay::parts, try get(v, name)); }
+    bool yes(int v, const byte[] name) { return try Json::yes(Lay::parts, try get(v, name)); }
+
+    pub void draw(int list, int most, long id) {
+        message = id; covers = 0; wide = most;
+        Embed::into = PART_BODY;
+        try Embed::frame(-1, most);
+        try each(list);
+    }
+    depth(8) void each(int list) { for (int c = try Json::first(Lay::parts, list); c != 0; c = try Json::next(Lay::parts, c)) { try one(c); } }
+    depth(8) void one(int c) {
+        int t = try Json::number(Lay::parts, Lay::raw, try get(c, "type"));
+        if (t == BOX) {
+            try Embed::frame(try there(c, "accent_color") ? try Json::number(Lay::parts, Lay::raw, try get(c, "accent_color")) & 0xffffff : Theme::muted, wide);
+            Mark m; m.kind = MARK_SPOILER; m = try cover(m, c);
+            if (m.cover) {
+                Pen p = try Theme::on(Theme::text, Theme::cover); p.attr = Screen::BOLD; p.tag = try Marks::add(m);
+                try Embed::open(false); try Lay::say(" SPOILER ", p); try Lay::close();
+            } else { try each(try get(c, "components")); }
+            try Embed::frame(-1, wide);
+        }
+        else if (t == SECTION) { try each(try get(c, "components")); if (try there(c, "accessory")) { try one(try get(c, "accessory")); } }
+        else if (t == TEXT) {
+            Markup::embed = true; Markup::quoted = false;
+            try Markup::text(words, 0, try Json::text(Lay::parts, Lay::raw, try get(c, "content"), words, 0, len(words)), try Theme::ink(Theme::text));
+            Markup::embed = false; Markup::quoted = false;
+            try Rich::flow(Embed::room); try Embed::put(0);
+        }
+        else if (t == THUMBNAIL) { try picture(c, 32); }
+        else if (t == GALLERY) { try gallery(try get(c, "items")); }
+        else if (t == FILE) {
+            Mark f; f.kind = MARK_FILE; f = try cover(f, c);
+            f.url = try Lay::kept(try get(c, "file"), "url"); f.name = try Lay::kept(c, "name"); f.size = try Lay::id(c, "size");
+            try Lay::file(f); try Rich::flow(Embed::room); try Embed::put(0);
+        }
+        else if (t == LINE) { if (!(try there(c, "divider")) || try yes(c, "divider")) { try Rich::say("---", try Theme::ink(Theme::muted)); try Rich::flow(Embed::room); try Embed::put(0); } }
+        else if (t == ROW || t == BUTTON) {
+            if (t == BUTTON) { try button(c); }
+            for (int b = t == ROW ? try Json::first(Lay::parts, try get(c, "components")) : 0; b != 0; b = try Json::next(Lay::parts, b)) { try button(b); try Rich::say(" ", try Theme::ink(Theme::muted)); }
+            try Rich::wrapped(Embed::room); try Embed::put(0);
+        }
+    }
+
+    // A mark that is covered if this part is a spoiler nobody opened.
+    Mark cover(Mark m, int c) {
+        if (try yes(c, "spoiler")) { m.id = message; m.nth = 1000 + covers; covers++; m.cover = !(try Lay::uncovered(m.id, m.nth)); }      // those in the words are counted from 0
+        return m;
+    }
+
+    bool film(int media) { byte kind[64]; int n = try Json::text(Lay::parts, Lay::raw, try get(media, "content_type"), kind, 0, len(kind)); return n > 6 && try Bytes::is(kind, 0, 6, "video/"); }
+    // One of a gallery, or the picture beside a text.
+    void picture(int c, int most) {
+        int media = try get(c, "media"); bool plays = try film(media);
+        Mark m = try cover(try Embed::media(media, "image.jpg", plays), c); m.image = true;
+        Embed::v = c;
+        if (plays && !m.cover) { try Marks::drop(m); try Embed::film_rows(media, true, media); } else { try Embed::picture(m, "image", media, most, 10); }
+    }
+    void gallery(int items) {
+        int all[10]; int n = 0; bool plain = !Lay::hidden;
+        for (int i = try Json::first(Lay::parts, items); i != 0 && n < 10; i = try Json::next(Lay::parts, i)) { try all[n] = i; n++; if (try yes(i, "spoiler") || try film(try get(i, "media"))) { plain = false; } }
+        if (n > 1 && plain) { for (int i = 0; i < n; i += 2) { try Embed::pair(try get(try all[i], "media"), i + 1 < n ? try get(try all[i + 1], "media") : 0); } return; }
+        for (int i = 0; i < n; i++) { try picture(try all[i], 60); }
+    }
+
+    // [Label], or what a list to choose from says while nothing is chosen
+    void button(int c) {
+        Pen p = try Theme::ink(Theme::muted);
+        bool list = try Json::number(Lay::parts, Lay::raw, try get(c, "type")) != BUTTON;
+        if (try there(c, "url")) { p.fg = Theme::accent; p.tag = try Marks::link(words, 0, try Json::text(Lay::parts, Lay::raw, try get(c, "url"), words, 0, len(words)), true); }
+        try Rich::say("[", p);
+        try Kinds::emoji(try get(c, "emoji"), p);
+        int says = try get(c, list ? "placeholder" : "label");
+        if (try Json::there(Lay::parts, says)) { try Rich::raw(words, 0, try Json::text(Lay::parts, Lay::raw, says, words, 0, len(words)), p); } else if (list) { try Rich::say("Choose", p); }
+        try Rich::say(list ? " ▾]" : "]", p);
+    }
+
+    // The same for a row about the message; buttons only if there is nothing else.
+    pub depth(8) bool in_short(const Json1[] list, const byte[] src, int all, Pen p, bool some) {
+        for (int c = try Json::first(list, all); c != 0; c = try Json::next(list, c)) {
+            int t = try Json::number(list, src, try Json::get(list, src, c, "type"));
+            int items = try Json::get(list, src, c, "items"); int says = try Json::get(list, src, c, t == TEXT ? "content" : t == FILE ? "name" : "label");
+            if (t == BOX || t == SECTION || t == ROW) {
+                Pen q = p;
+                bool hides = t == BOX && try Json::yes(list, try Json::get(list, src, c, "spoiler"));
+                if (hides) { if (some) { try Rich::say(" ", p); } q.attr |= Rich::COVERED; q.bg = Theme::cover; }
+                if (try in_short(list, src, try Json::get(list, src, c, "components"), q, some && !hides)) { some = true; }
+            } else if ((try Json::there(list, says) && (t == TEXT || t == FILE || (t == BUTTON && !some))) || t == GALLERY) {
+                if (some) { try Rich::say(t == TEXT ? " " : " · ", p); }
+                int n = try Json::text(list, src, says, words, 0, len(words));
+                if (t == TEXT) { try Markup::text(words, 0, n, p); }
+                else if (t == GALLERY) { try Rich::say(try Json::count(list, items) == 1 ? "🖼 picture" : "🖼 pictures", p); }
+                else { try Rich::say(t == FILE ? "📎 " : "[", p); try Rich::raw(words, 0, n, p); if (t == BUTTON) { try Rich::say("]", p); } }
+                some = true;
+            }
+        }
+        return some;
+    }
+}

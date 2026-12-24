@@ -13,7 +13,7 @@ enum LineKind { LINE_PLAIN, LINE_QUOTE, LINE_REST, LINE_HEAD, LINE_SMALL, LINE_R
 
 module Markup {
     const int CODE = 0x162030;
-    Guild@ guild; long message; int nspoilers;
+    pub Guild@ guild; long message; int nspoilers;
     pub byte names[4096]; pub Called called[64]; pub int ncalled;
     pub bool quiet;                             // for a row about a message: nothing can be opened, spoilers stay covered
     pub bool bare;                              // [words](address) is no link, as in the name of a field
@@ -112,10 +112,13 @@ module Markup {
     void channel(long id, Pen p) {
         Channel@ c = try Model::channel(id); byte name[256];
         p.fg = Theme::accent;
-        if (!alive(c)) { try Rich::say("#unknown", p); return; }
-        if (!quiet && (p.attr & Rich::COVERED) == 0) { Mark m; m.kind = MARK_CHANNEL; m.id = id; p.tag = try Marks::add(m); }
+        if (message != 0) {                                 // also where it opens nothing: its name may have to be asked for
+            Mark m; m.kind = MARK_CHANNEL; m.id = id;
+            int tag = try Marks::add(m);
+            if (!quiet && (p.attr & Rich::COVERED) == 0) { p.tag = tag; }
+        }
         try Rich::say("#", p);
-        try Rich::raw(name, 0, try Model::channel_name(c, name, 0, len(name)), p);
+        try Rich::raw(name, 0, alive(c) ? try Model::channel_name(c, name, 0, len(name)) : try Elsewhere::name(id, name), p);
     }
 
     // <t:1618953630:R>
@@ -173,7 +176,7 @@ module Markup {
     }
 
     // "in 5 minutes", "2 months ago". Notes when it will be something else.
-    int ago(byte[] dst, long ms) {
+    pub int ago(byte[] dst, long ms) {
         long far = ms < 0 ? -ms : ms;
         long units[] = { 1000, 60000, 3600000, 86400000, 2629800000L, 31557600000L };
         int u = 0;                                          // half a second before a minute is a minute, and so on

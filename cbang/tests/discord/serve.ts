@@ -26,6 +26,8 @@ const dm = world.directMessages[3];
 const other = [...world.users.values()].find((user: any) => user.id === (dm.recipients?.[0]?.id));
 const third: any = [...world.users.values()].find((user: any) => user.id !== other.id && user.id !== world.self.id && !world.guilds.some((guild: any) => guild.voiceStates.some((v: any) => v.userId === user.id)));
 let counter = 0;
+const elsewhere = 1438019511155691520n;        // a thread nobody told dc about; the one after it does not exist
+let named = 0;
 const message = (channel: any, content: string) => ({
   id: snowflake(Date.now(), 7000 + counter++), channel_id: channel.id, type: 0, content, timestamp: new Date().toISOString(),
   author: { id: other.id, username: other.username, global_name: other.globalName, avatar: other.avatar },
@@ -141,6 +143,31 @@ const tricks: Record<string, () => Response | Promise<Response> | void> = {
     const picture = say("look away", { attachments: [{ id: "79", filename: "SPOILER_end.png", size: 2048, url: "https://images-ext-1.discordapp.net/external/demo-3/end", content_type: "image/png", width: 640, height: 160 }] });
     say("did you see?", { type: 19, message_reference: { type: 0, message_id: picture.id, channel_id: dm.id }, referenced_message: { ...picture, content: "**who** did it: ||the butler|| \\*gasp\\*", attachments: [] } });
   },
+  happens: () => {                             // things that happen in a server
+    const say = (type: number, content: string, more: any = {}) => { const m = { ...message(dm, content), type, ...more }; server.dispatch("MESSAGE_CREATE", m); return m; };
+    const joined = say(7, "", { reactions: [{ count: 3, me: false, emoji: { id: null, name: "👋" } }] });
+    say(8, "3"); say(9, ""); say(6, "", { message_reference: { type: 0, message_id: joined.id, channel_id: dm.id } }); say(18, "where to meet", { message_reference: { type: 0, channel_id: wide.channel.id } });
+    say(46, "", { embeds: [{ type: "poll_result", fields: [{ name: "poll_question_text", value: "Where shall we go?" }, { name: "victor_answer_text", value: "Lisbon" }, { name: "victor_answer_votes", value: "3" }, { name: "total_votes", value: "4" }] }] });
+    say(77, ""); say(20, "", { flags: 128 });
+    say(19, "welcome!", { message_reference: { type: 0, message_id: joined.id, channel_id: dm.id }, referenced_message: joined });
+  },
+  parts: () => {                               // what is no text: a poll, a voice message, an invitation, and an app's message put together of parts
+    const say = (content: string, more: any = {}) => { const m = { ...message(dm, content), ...more }; server.dispatch("MESSAGE_CREATE", m); return m; };
+    const about = (m: any, content: string) => say(content, { type: 19, message_reference: { type: 0, message_id: m.id, channel_id: dm.id }, referenced_message: m });
+    const poll = say("", { poll: { question: { text: "Where shall we go?" }, layout_type: 1, allow_multiselect: false, expiry: new Date(Date.now() + 5 * 3600_000 + 60_000).toISOString(),
+      answers: [{ answer_id: 1, poll_media: { text: "Lisbon", emoji: { id: null, name: "🌞" } } }, { answer_id: 2, poll_media: { text: "Oslo" } }], results: { is_finalized: false, answer_counts: [{ id: 1, count: 3, me_voted: true }, { id: 2, count: 1, me_voted: false }] } } });
+    const voice = say("", { flags: 8192, attachments: [{ id: "81", filename: "voice-message.ogg", size: 9000, url: "https://cdn.discordapp.com/attachments/1/81/voice-message.ogg", content_type: "audio/ogg", duration_secs: 72.4, waveform: "AA==" }] });
+    const invited = say("", { activity: { type: 1, party_id: "p1" }, application: { id: "5", name: "Chess" } });
+    const image = (n: number) => ({ url: `https://example.com/${n}.png`, proxy_url: `https://images-ext-1.discordapp.net/external/demo-${n}/a`, width: 640, height: 480, content_type: "image/png" });
+    const parts = say("", { flags: 32768, components: [{ type: 17, accent_color: 0xe04f5f, components: [
+      { type: 10, content: "## Order 52\nships **today**, see [the list](https://example.com/list)" }, { type: 14, divider: true }, { type: 12, items: [{ media: image(1) }, { media: image(2) }] },
+      { type: 13, file: { url: "https://cdn.discordapp.com/attachments/1/82/bill.pdf" }, name: "bill.pdf", size: 2048 },
+      { type: 1, components: [{ type: 2, style: 5, label: "Track", url: "https://example.com/track" }, { type: 2, style: 4, label: "Cancel", custom_id: "a", emoji: { id: null, name: "✖" } }] },
+      { type: 1, components: [{ type: 3, custom_id: "b", placeholder: "Reason", options: [] }] }] },
+      { type: 17, spoiler: true, components: [{ type: 10, content: "it is a kettle" }] }] });
+    about(poll, "Lisbon!"); about(voice, "louder"); about(invited, "in a minute"); about(parts, "finally");
+  },
+  names: () => { const m = message(dm, `see <#${elsewhere}> and <#${elsewhere + 1n}>, or <#${elsewhere}>`); server.dispatch("MESSAGE_CREATE", m); },
   leave: () => { server.dispatch("GUILD_DELETE", { id: world.guilds[1].id }); },
 };
 
@@ -220,6 +247,9 @@ const web = Bun.serve({
     if (firm && path.endsWith("/settings")) { firm = false; return json({ message: "Missing Access", code: 50001 }, 403); }
     const [, member] = /\/guilds\/\d+\/members\/(\d+)$/.exec(path) ?? [];
     if (member && request.method === "PATCH") held(member, JSON.parse(body as string));
+    const [, which] = /\/v9\/channels\/(\d+)$/.exec(path) ?? [];
+    if (request.method === "GET" && which === String(elsewhere)) return json({ id: which, type: 11, name: `kiln notes ${++named}`, guild_id: world.guilds[0].id, parent_id: world.guilds[0].channels.find((channel: any) => channel.type === 0).id });
+    if (request.method === "GET" && which === String(elsewhere + 1n)) return json({ message: "Unknown Channel", code: 10003 }, 404);
     const [, doomed] = /\/v9\/channels\/(\d+)$/.exec(path) ?? [];
     if (doomed && request.method === "DELETE") { server.dispatch("CHANNEL_DELETE", { id: doomed }); return json({ id: doomed }); }
     if (body === "" && request.headers.has("content-type")) return json({ message: "The request body contains invalid JSON.", code: 50109 }, 400);
@@ -263,6 +293,12 @@ const long = [...channels].map((channel: any) => ({ channel, n: (server as any).
 const history = (server as any).history(long.channel.id);
 const wide = channels.map((channel: any) => ({ channel, messages: (server as any).history(channel.id) ?? [] })).filter((c) => c.messages.length > 220 && c.messages.length < 700).sort((a, b) => a.messages.length - b.messages.length)[0]!;
 (server as any).pins.set(long.channel.id, [history.at(-1).id, history[0].id]);
+// messages of other days; each says how its head should give the time, or that it has none
+const quiet = world.directMessages.at(-1);
+const at = (days: number, hour: number, minute: number) => { const d = new Date(); d.setDate(d.getDate() - days); d.setHours(hour, minute, 7, 0); return d; };
+const said = (d: Date) => { const two = (n: number) => String(n).padStart(2, "0"); return `${d.toLocaleString("en-US", { month: "short" })} ${d.getDate()}${d.getFullYear() === new Date().getFullYear() ? "" : ` ${d.getFullYear()}`} ${two(d.getHours())}:${two(d.getMinutes())}`; };
+const old = (server as any).history(quiet.id);
+old.splice(0, old.length, ...([[400, 14, 50, true], [2, 23, 58, true], [1, 0, 1, true], [1, 0, 3, false], [1, 6, 36, true]] as const).map(([days, hour, minute, head]) => { const d = at(days, hour, minute); return { ...message(quiet, head ? said(d) : "joined"), id: snowflake(d.getTime(), 1), timestamp: d.toISOString() }; }));
 writeFileSync(`${dir}/truth.txt`, Object.entries({
   port: web.port,
   servers: world.guilds.length,
@@ -281,6 +317,8 @@ writeFileSync(`${dir}/truth.txt`, Object.entries({
   wide: wide.channel.id,
   middle: wide.messages[80].id,
   direct: dm.id,
+  quiet: quiet.id,
+  elsewhere,
   text: world.guilds[0].channels.find((channel: any) => channel.type === 0).id,
   someone: other.id,
   left: world.guilds[1].id,
