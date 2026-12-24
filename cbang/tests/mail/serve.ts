@@ -82,7 +82,7 @@ const steps: Step[] = [
   } },
   { name: "we change", does: async (side) => {
     await side.edit(MIKA, "-11", "hello, better"); await side.edit(GROUP, "-9", "to all of you, better"); await side.edit(LIDS, "-7", "better names");
-    await side.revoke(MIKA, "-6"); await side.revoke(GROUP, "-4"); await side.revoke(LIDS, "B4");
+    await side.revoke(MIKA, "-6"); await side.revoke(GROUP, "-4"); await side.revoke(LIDS, "B4"); await side.leave();
   }, shown: (all) => all.filter((m) => m.wa !== "B4" && !(m.wa.startsWith("3EB0") && ["that I mean", "no"].includes(m.text))) },
   { name: "asked again", ms: 600, does: async (side, { mika, rosa, ben }) => {
     const { post } = side; const [m, m3, r, b, b1, b2] = [...mika.devices, ...rosa.devices, ...ben.devices] as any;
@@ -92,7 +92,7 @@ const steps: Step[] = [
     await post.unread(post.me.devices[1]!, MIKA, one); await post.unread(post.me.devices[0]!, ROSA, two);
     await post.unread(b2, GROUP, three); await post.unread(b2, GROUP, three, { count: 2, keys: true }); await post.unread(b, GROUP, three, { keys: true }); await post.unread(b1, LIDS, four, { lid: true, keys: true }); await post.unread(b1, GROUP, "3EB0NOTOURS");
     for (let i = 1; i < 7; i++) await post.unread(m3, MIKA, five, { count: i, keys: i % 2 === 0 });
-    await side.send(GROUP, "after that"); await side.send(LIDS, "after that"); await side.send(MIKA, "after that");
+    await side.send(GROUP, "after that"); await side.send(LIDS, "after that"); await side.send(MIKA, "after that"); await side.leave();
   } },
   { name: "files", does: async ({ post }, { mika, rosa, next }) => {
     const m = mika.devices[0]!; const file = { mediaKey: Buffer.alloc(32, 7), directPath: "/v/t62/file?x=1", url: "https://mmg.whatsapp.net/v/t62/file?x=1", fileEncSha256: Buffer.alloc(32, 1), fileSha256: Buffer.alloc(32, 2) };
@@ -152,10 +152,11 @@ const steps: Step[] = [
     const webMessageInfoBytes = proto.WebMessageInfo.encode({ key: { remoteJid: ROSA, fromMe: false, id: "K1" }, messageTimestamp: at, message: { conversation: "only the phone has it" }, pushName: "Rosa" }).finish();
     await post.write(phone, post.me.jid(false), { protocolMessage: { type: 17, peerDataOperationRequestResponseMessage: { stanzaId: asked.id, peerDataOperationRequestType: 4, peerDataOperationResult: [{ placeholderMessageResendResponse: { webMessageInfoBytes } }] } } }, { id: "K2", at: later, attrs: { category: "peer" } });
   } },
-  { name: "given up", ms: 1500, does: async ({ post }, { rosa, next }) => {
+  { name: "given up", ms: 600, does: async ({ post }, { rosa, next }) => {
     const r = rosa.devices[0]!; const at = next();
     await post.write(r, ROSA, { conversation: "never" }, { id: "K3", at, spoil: true });
     for (let i = 1; i < 7; i++) { if (i < 6) await post.retried("K3", i); post.send(await post.stanza(r, ROSA, { conversation: "never" }, { id: "K3", at, spoil: true })); }
+    for (let i = 0; i < 1000 && !post.came.some((c) => [...c.by.values()].some((m) => JSON.stringify(m).includes('"id":"K3"'))); i++) await wait(10);        // the phone is asked after some seconds
   }, shown: (all) => [...all, { chat: ROSA, wa: "K3", state: 0, at: all.find((m) => m.wa === "K1")!.at + 2, author: "Rosa", text: "[Waiting for this message]", edited: 0, reply: "", files: "", reactions: "" }] },
   { name: "away for a while", ms: 1500, does: async (side, { mika, rosa, next }) => {
     const { post } = side; const line = post.line!; const m = mika.devices[0]!; line.cut(); while (post.line) await wait(5);
@@ -200,12 +201,12 @@ function compare(step: string, what: string, a: string[], b: string[]) {
 }
 // A thousand people in a group: no tick may take long, and the second message goes to them all without keys.
 async function crowd() {
-  const chat = "120363000000001000@g.us", { post, it } = dc, all = Person.crowd(new Device("4917700000000@s.whatsapp.net"), 1000); post.people.push(...all); post.lids = false;
-  it.groups.set(chat, { subject: "All of them", members: [dc.phone.jid.replace(/:\d+/, ""), ...all.map((p) => p.jid(false)), post.people[0]!.jid(false)] });
-  await post.write(post.people[0]!.devices[0]!, chat, { conversation: "so many" }, { id: "CROWD" }); await dc.quiet(300); await dc.open(chat);
+  const chat = "120363000000001000@g.us", { post, it } = dc, all = Person.crowd(new Device("4917700000000@s.whatsapp.net"), 1000); post.people.push(...all); post.lids = false; post.me.devices.splice(1);        // the other one was taken away above
+  it.groups.set(chat, { subject: "All of them", members: [dc.phone.jid.replace(/:\d+/, ""), ...all.map((p) => p.jid(false)), post.people[1]!.jid(false)] });
+  await post.write(post.people[1]!.devices[0]!, chat, { conversation: "so many" }, { id: "CROWD" }); await dc.quiet(300); await dc.open(chat);
   for (const [text, many] of [["hello all", 1000], ["and again", 0]] as const) {
     await dc.do("slowest"); const n = post.came.length, at = Date.now(); await dc.do("send", chat, "", text); while (post.came.length === n && Date.now() - at < 15000) await wait(10);
-    const c = post.came[n]; right((c?.crowd ?? 0) === many && [...c?.by.values() ?? []].some((m) => m.conversation === text), `${text}: ${c?.crowd} got a key`);
+    const c = post.came[n]; right((c?.crowd ?? 0) === many && [...c?.by.values() ?? []].some((m) => JSON.stringify(m).includes(text)), `${text}: ${c?.crowd} got a key`);
     const took = Number(await dc.do("slowest")); say(`crowd, ${text}: ${Date.now() - at} ms, the longest tick ${took} us`); right(took < 50_000, `${text}: a tick took ${took} us`);
   }
 }

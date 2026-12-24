@@ -27,6 +27,7 @@ for (const side of [dc, now]) {
   side.it.groups.set(GROUP, { subject: "Climbing", ephemeral: 86400, members: [side.phone.jid.replace(/:\d+/, ""), mika.jid(false), rosa.jid(false)] });
 }
 let paste = 0;
+const read = (id: string) => until(`${id} is read`, () => dc.post.receipts.some((r) => r.attrs.type === "read" && r.attrs.id === id));
 // The same on both sides, and what goes out for it.
 async function both(what: string, ours: () => Promise<unknown>, theirs: () => Promise<unknown>, many = 1) {
   const before = [dc, now].map((side) => [side.post.files.length, side.post.ups.length] as const);
@@ -44,8 +45,7 @@ const upload = (path: string) => async () => { right((await dc.do("upload", "", 
 async function ours() {
   const { post } = dc; for (const side of [dc, now]) { const m = mikas.get(side).devices[0]; await side.post.write(m, MIKA, { conversation: "hello" }, { id: "A1", at: T + 1 }); await side.post.write(m, GROUP, { conversation: "all" }, { id: "A2", at: T + 2 }); await side.post.write(mikas.get(side).devices[1], GROUP, { conversation: "of you" }, { id: "A3", at: T + 3 }); await side.post.write(rosas.get(side).devices[0], GROUP, { conversation: "hi" }, { id: "A4", at: T + 4 }); } at = T + 4; await Promise.all([dc.quiet(), now.quiet()]);
   // Both look at the chat, and dc asks the phone for what came before.
-  if (process.env.ONLY) { await dc.open(MIKA); await dc.quiet(300); await both("a large file", upload(big), async () => {}); return; }
-  await dc.open(MIKA); const q = now.message(MIKA, "A1"); await now.read(MIKA, 1); await now.backend.getSocket().fetchMessageHistory(50, { remoteJid: MIKA, id: q.id, fromMe: false }, (T + 1) * 1000); await Promise.all([dc.quiet(300), now.quiet(300)]);
+  await dc.open(MIKA); await read("A1"); const q = now.message(MIKA, "A1"); await now.read(MIKA, 1); await now.backend.getSocket().fetchMessageHistory(50, { remoteJid: MIKA, id: q.id, fromMe: false }, (T + 1) * 1000); await Promise.all([dc.quiet(300), now.quiet(300)]);
   await both("a picture", async () => { await pasted(png, "png"); await dc.do("send", MIKA, "", ""); }, () => now.pictures(MIKA, [image(png, "image/png")]));
   await both("a picture with a text that answers", async () => { await pasted(jpg, "jpg"); await dc.do("send", MIKA, "A1", "look at\nthis"); }, () => now.pictures(MIKA, [image(jpg, "image/jpeg")], "look at\nthis", "A1"));
   await both("a film", upload(mp4), () => now.upload(MIKA, { video: { url: mp4 }, mimetype: "video/mp4" }));
@@ -53,7 +53,7 @@ async function ours() {
   await both("music", upload(mp3), () => now.upload(MIKA, { audio: { url: mp3 }, mimetype: "audio/mpeg" }));
   const wave = Buffer.from(Array.from({ length: 128 }, (_, i) => i)); const loud = Buffer.from(Array.from({ length: 64 }, (_, i) => Math.floor(i * 2 * 100 / 126)));
   await both("a voice message", () => dc.do("voice", MIKA, ogg, "", wave.toString("base64")), () => now.upload(MIKA, { audio: { url: ogg }, ptt: true, seconds: 3, waveform: loud, mimetype: "audio/ogg; codecs=opus" }));
-  await dc.open(GROUP); await now.read(GROUP, 3); await Promise.all([dc.quiet(300), now.quiet(300)]);
+  await dc.open(GROUP); await read("A4"); await now.read(GROUP, 3); await Promise.all([dc.quiet(300), now.quiet(300)]);
   await both("three pictures in a group", async () => { for (const [p, f] of [[png, "png"], [jpg, "jpg"], [png, "png"]] as const) await pasted(p, f); await dc.do("send", GROUP, "", "three"); }, () => now.pictures(GROUP, [image(png, "image/png"), image(jpg, "image/jpeg"), image(png, "image/png")], "three"), 3);
   dc.post.down = 1; now.post.down = 1; await both("one that the first server refuses", async () => { await pasted(png, "png"); await dc.do("send", GROUP, "", "again"); }, () => now.pictures(GROUP, [image(png, "image/png")], "again"));
   right(readdirSync(`${data}/uploads`).length === 0, `what was pasted is still there: ${readdirSync(`${data}/uploads`)}`);

@@ -86,8 +86,8 @@ const wa = new WhatsApp({ key: readFileSync(`${dir}/../../data/key.pem`), cert: 
   void begin().catch((e) => wa.wrong(`the phone: ${e.stack}`));
 });
 let said = 0;
-wa.other = async (path, body) => {
-  if (path.startsWith("/v/")) return account.file(path);
+wa.other = async (path, body, head) => {
+  if (path.startsWith("/v/") || path.startsWith("/mms/")) return post.media(path, body, head);
   if (path === "/test/scan") phone.code = body.toString();
   else if (path === "/test/cut") line?.cut();
   else if (path === "/test/replace") { line?.send({ tag: "stream:error", attrs: {}, content: [{ tag: "conflict", attrs: { type: "replaced" } }] }); line?.end(); }

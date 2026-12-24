@@ -53,6 +53,7 @@ export abstract class Side {
     const all = this.post.said.slice(this.heard); this.heard = this.post.said.length;
     return all.filter((node) => !child(node, "ping") && !this.words(node).includes('"historySyncOnDemandRequest"')).map((node) => this.words(node)).filter((s, i, all) => !this.spared(s, i, all));      // pings come by the clock, and tests/lists is about what is asked of the phone
   }
+  async leave() {}
   // What this one asks without need.
   spared(_s: string, _i: number, _all: string[]) { return false; }
   abstract shows(): Promise<Shown[]>;
@@ -161,6 +162,9 @@ export class Dc extends Side {
   do(verb: string, ...args: string[]) { this.orders.push([verb, ...args].map((s) => s.replace(/\n/g, "\x01")).join("\t")); return new Promise<string>((done) => this.asked.push(done)); }
   async open(chat: string) { if (this.at !== chat) { this.at = chat; await this.do("open", chat); await wait(60); } }
   at = "";
+  async leave() { this.at = ""; await this.do("leave"); }
+  // What it shows it also gets, and tests/files is about what it does when that has gone.
+  spared(s: string) { return s.startsWith("<receipt ") && s.includes(" type=server-error>"); }
   // Another run of it: what the last one was told to do is not for this one.
   reborn() { this.orders = []; this.told = []; this.asked = []; this.at = ""; }
   async send(chat: string, text: string, reply = "") {
