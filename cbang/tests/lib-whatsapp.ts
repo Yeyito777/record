@@ -113,7 +113,7 @@ export class WhatsApp {
   port = 0; readonly server: Server; readonly rootPair: Pair = Curve.generateKeyPair(); readonly between: Pair = Curve.generateKeyPair(); readonly long: Pair = Curve.generateKeyPair();
   lines: Line[] = []; wrongs: string[] = []; versions = 0; heads: string[] = []; revision = 1044000123;
   packs = false; badChain = false;            // for the next connections
-  other: ((path: string, body: Buffer) => Promise<string> | string) | null = null;
+  other: ((path: string, body: Buffer) => Promise<string | Buffer | undefined> | string | Buffer | undefined) | null = null;      // nothing: 404
   private raws = new Map<Socket, string>();
   constructor(tls: { key: Buffer; cert: Buffer }, script: (line: Line, number: number) => Promise<void>) {
     this.server = createServer(tls);
@@ -160,6 +160,19 @@ export class PhoneOf {
     return { tag: "iq", attrs: { from: "@s.whatsapp.net", type: "set", id: "9988", t: String(Math.floor(Date.now() / 1000)) }, content: [{ tag: "pair-success", attrs: {}, content: [
       { tag: "device-identity", attrs: {}, content: proto.ADVSignedDeviceIdentityHMAC.encode({ details: signed, hmac }).finish() },
       ...(this.name ? [{ tag: "biz", attrs: { name: this.name } }] : []), { tag: "platform", attrs: { name: "android" } }, { tag: "device", attrs: { jid: this.jid, lid: this.lid } }] }] };
+  }
+  // All of the first connection, by a code that is put in `code` when it was scanned.
+  code = "";
+  async link(line: Line, ms = 0) {
+    const refs = Array.from({ length: 6 }, (_, i) => ({ tag: "ref", attrs: {}, content: Buffer.from(`2@${Buffer.from(crypto.getRandomValues(new Uint8Array(90))).toString("base64")}${i}`) }));
+    line.send({ tag: "iq", attrs: { from: "@s.whatsapp.net", type: "set", id: "123-1", xmlns: "md" }, content: [{ tag: "pair-device", attrs: {}, content: refs }] });
+    this.code = "";
+    while (!this.code && !line.closed) await new Promise((done) => setTimeout(done, 30));
+    if (line.closed) return;
+    line.send(this.scan(this.code, line));
+    this.check(await line.hear((n) => !!child(n, "pair-device-sign"), "pair-device-sign"), line);
+    await new Promise((done) => setTimeout(done, ms));
+    line.send({ tag: "stream:error", attrs: { code: "515" } }); line.end();
   }
   // What the device sends back.
   check(answer: Node, line: Line) {

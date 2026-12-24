@@ -1,0 +1,4 @@
+#!/bin/sh
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+rm -rf "$1/../../data/wa" "$1/../../data/wa-chats"
+DC_FAKE_WHATSAPP="$here/serve.ts" exec "$here/../discord/serve" "$1"

@@ -47,7 +47,7 @@ module Linked {
     pub void unroute() { nrouting = 0; try Keep::remove("wire.routing"); }
 
     // At logging out: everything, also what others have kept.
-    pub void forget() { loaded = false; fill(secret, 0); fill(adv, 0); fill(jid, 0); fill(lid, 0); fill(name, 0); nrouting = 0; try Signal::forget(); try Lists::forget(); try Keep::forget(); try Chats::forget(); }
+    pub void forget() { loaded = false; fill(secret, 0); fill(adv, 0); fill(jid, 0); fill(lid, 0); fill(name, 0); nrouting = 0; try Signal::forget(); try Lists::forget(); try Mail::forget(); try Keep::forget(); try Chats::forget(); }
 
     // ---- what we say of ourselves ----
 

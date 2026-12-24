@@ -1,0 +1,120 @@
+// The lists of WhatsApp chats against the phone and the server of serve.ts, which tells what to do here, and looks at
+// what the sidebar and the chats are then. What the phone sends comes as <x-phone>, what it is asked goes as <x-peer>.
+module Test {
+    Http@ h; byte b[4000000]; int size; int sent; byte answer[200000]; int got; int asked;
+    byte jid[128]; int n;
+    Fetch@ picture; byte pictured[600];
+
+    void ask(const byte[] path) { h = try Hosts::open("web.whatsapp.com"); size = n; sent = 0; got = 0; asked = time_ms(); try Web::start(h, "POST", path, "", n); }
+    bool told() {
+        sent += try Web::body(h, b, sent, size - sent); got += try Web::read(h, answer, got, len(answer));
+        if (try h.state != HTTP_DONE && try h.state != HTTP_FAILED) { return false; }
+        if (try h.state == HTTP_FAILED) { got = 0; }
+        try Web::close(h); h = null;
+        return true;
+    }
+
+    void add(const byte[] text) { n = try Bytes::put(b, n, text); }
+    void number(long x) { try add(" "); n = try Bytes::put_number(b, n, x); }
+    void whose(Talk@ c) { try Chats::jid(c, jid); try add(jid); }
+    void dump() {
+        n = 0;
+        try SideRows::fresh();
+        for (int i = 0; i < len(SideRows::list); i++) {
+            Row r = try SideRows::list[i];
+            if (r.kind != ROW_CHANNEL || r.place != try Homes::place(try Homes::id(HOME_WHATSAPP, 0L))) { continue; }
+            Talk@ c = try Chats::of(r.id);
+            try add("row "); if (c != null) { try whose(c); }
+            try number((try Folders::seat(r.channel)).pinned ? 1 : 0); try number(try r.channel.muted ? 1 : 0); try number(try r.channel.mentions); try add(" ");
+            byte name[300]; int k = try Model::channel_name(r.channel, name, 0, 299); try Bytes::put(name, k, "\n"); try add(name);
+        }
+        for (Talk@ c in Talk) {
+            try add("chat "); try whose(c); try number(try c.unread); try number(try c.last / 1000); try number(try c.count);
+            try number(try c.archived ? 1 : 0); try number(try c.closed ? 1 : 0); try number(try c.timer); try number(try c.muted > 0 ? 1 : try c.muted); try add("\n");
+        }
+        if (alive(App::chat)) { Talk@ c = try Chats::of(try App::chat.id); if (c != null) { try add("open "); try whose(c); try add("\n"); } }
+        try add("notice "); try add(Lists::notice); try add("\n");
+        if (pictured[0] != 0) { try add("picture "); try add(pictured); try add("\n"); }
+        try add("odd"); try number(Cable::odd_ones); try add("\n");
+        try add("wait"); try number(try Lists::busy() ? 1 : 0); try add("\n");
+    }
+
+    Channel@ channel(Talk@ c) { return c == null ? null : try Model::channel(try c.id); }
+    void act(const byte[] verb, const byte[] who, long x, long y) {
+        Talk@ c = try who[0] == 0 ? null : try Chats::get(who);
+        if (try verb[0] == 0) { return; }
+        if (try Bytes::has(verb, 20, "open")) { try App::go(try channel(c)); }
+        else if (try Bytes::has(verb, 20, "leave")) { App::chat = null; }
+        else if (try Bytes::has(verb, 20, "older")) { try Lists::older(c); }
+        else if (try Bytes::has(verb, 20, "unmute")) { try Lists::mute(c, false); }
+        else if (try Bytes::has(verb, 20, "mute")) { try Lists::mute(c, true); }
+        else if (try Bytes::has(verb, 20, "pin")) { try Folders::pin(try c.id); }
+        else if (try Bytes::has(verb, 20, "patience")) { History::patience = (int)x; History::every = (int)y; }
+        else if (try Bytes::has(verb, 20, "live")) { try Lists::came(c, x * 1000, y != 0, true); }
+        else if (try Bytes::has(verb, 20, "seen")) { try Lists::seen(c); }
+        else if (try Bytes::has(verb, 20, "picture")) { byte url[300]; int k = try Lists::face(who, url); fill(pictured, 0); if (k == 0) { copy(pictured, "none"); } else { picture = try Fetches::ask(url, 0, k); } }
+        else if (try Bytes::has(verb, 20, "restart")) {
+            App::chat = null; try Cable::stop(); try Lists::forget(); try Keep::save(); try Keep::again_from_disk(); try Chats::let_go(); try Cable::join();
+        }
+        else if (try Bytes::has(verb, 20, "logout")) { App::chat = null; try Cable::leave(); }
+        else { print("no verb", verb); }
+    }
+    // Lines of "verb jid number number".
+    void acts() {
+        int at = 0;
+        while (at < got && try answer[at] != 0) {
+            byte verb[20]; byte who[128]; long num[2]; int k = 0; fill(who, 0); fill(num, 0);
+            while (at < got && try answer[at] > ' ') { try verb[k] = try answer[at]; k++; at++; }
+            for (int part = 0; part < 3 && at < got && try answer[at] == ' '; part++) {
+                at++; k = 0;
+                while (at < got && try answer[at] > ' ') { if (part == 0) { try who[k] = try answer[at]; k++; } else { try num[part - 1] = try num[part - 1] * 10 + try answer[at] - '0'; } at++; }
+            }
+            at++;
+            try act(verb, who, num[0], num[1]);
+        }
+    }
+
+    pub void step() {
+        try Mail::step();
+        SideRows::older = try Homes::place(try Homes::id(HOME_WHATSAPP, 0L)); if (SideRows::recent != 0) { SideRows::recent = 0; try SideRows::stir(); }
+        if (SideRows::server != SideRows::older) { SideRows::server = SideRows::older; try SideRows::stir(); }
+        if (alive(picture) && try picture.state != FETCH_WAITS) {
+            pictured[0] = (byte)(try picture.state == FETCH_FAILED ? 'x' : 'o'); pictured[1] = ' '; try Store::get(try picture.what, pictured, 2, 500); try Fetches::drop(picture); picture = null;
+        }
+        if (Look::stage == 0) { App::focus = FOCUS_PROMPT; try Look::press("/login whatsapp", 0); try Look::tap(Keys::ENTER, 0); try Look::next(); return; }
+        if (Look::stage == 1) {
+            if (h == null) { if (!try Look::shows("Scan QR code")) { return; } n = try Bytes::put(b, 0, Cable::code); try ask("/test/scan"); }
+            if (try told()) { try Look::next(); }
+            return;
+        }
+        if (h == null) { if (time_ms() - asked > 60 || time_ms() < asked) { try dump(); try ask("/test/look"); } return; }
+        if (!try told()) { return; }
+        try Look::more();
+        if (try Bytes::is(answer, 0, got < 4 ? got : 4, "wait")) { return; }
+        if (try Bytes::is(answer, 0, got < 3 ? got : 3, "end")) {
+            byte says[4000]; copy(says, 0, answer, 3, got - 3 < 3999 ? got - 3 : 3999); print(says); quit(); return;
+        }
+        try acts();
+    }
+}
+
+module FromPhone : Hears(2) {
+    byte own[2000000];
+    bool heard(int node) {
+        if (!try Nodes::is(node, "x-phone")) { return false; }
+        Part p = try Nodes::content(node); byte id[20]; try Bytes::move(own, 0, Nodes::b, p.at, p.n);
+        try Lists::protocol(own, try Proto::whole(0, p.n), id);
+        return true;
+    }
+    void answered(Asked what, long about, int node) { }
+    void opened() { }
+    void closed() { }
+}
+
+void init() {
+    byte b[200]; int n = try asset_read("whatsapp.txt", b); int port = 0; int i = 5;
+    while (try b[i] != '\n') { port = port * 10 + try b[i] - '0'; i++; }
+    Hosts::whatsapp = port; try asset_read("whatsapp-root.bin", Noise::root);
+    try Look::begin("lists:", 140, 50);
+}
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

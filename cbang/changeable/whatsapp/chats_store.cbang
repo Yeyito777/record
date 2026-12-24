@@ -63,7 +63,7 @@ module Known {
         if (!try Signal::map(one, two)) { return; }
         byte now[128]; try name_of(a, now);
         if (try Bytes::same(now, 0, a, 0, 128)) { copy(a, b); }
-        Person@ from = try People::get(a);                  // a is the LID
+        Person@ from = try People::by_name(a);              // a is the LID
         if (from != null) {
             Person@ to = try People::make(now);
             if (try to.name == 0) { try to.name = try from.name; try from.name = 0; }
@@ -98,8 +98,9 @@ module People {
     }
     void title(const byte[] jid, byte[] dst) { fill(dst, 0); try Bytes::put(dst, try Bytes::put(dst, 0, "who."), jid); }
 
-    pub Person@ get(const byte[] jid) {
-        byte me[128]; int n = try Known::name_of(jid, me);
+    pub Person@ get(const byte[] jid) { byte me[128]; try Known::name_of(jid, me); return try by_name(me); }
+    pub Person@ by_name(const byte[] me) {
+        int n = try Bytes::length(me);
         long h = try Homes::hash(me, 0, n);
         Person@ p = try find(me, h);
         if (p != null) { return p; }

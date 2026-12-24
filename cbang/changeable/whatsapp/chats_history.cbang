@@ -57,7 +57,7 @@ module History {
             if (v >= top) { top = v + 1; }
         }
     }
-    pub bool idle() { return step_ == PAST_IDLE && first == top; }
+    pub bool idle() { return step_ == PAST_IDLE && first == top && len(pages) == 0; }
 
     pub void step() {
         try begin();
@@ -167,7 +167,7 @@ module History {
                 continue;
             }
             if (!try ahead()) { return; }
-            if (at.id == 0) { if (type == 6) { try came_back(); } step_ = PAST_WAIT; return; }
+            if (at.id == 0) { if (type == 6) { try came_back(); } try Keep::save(); step_ = PAST_WAIT; return; }
             Field f = at;
             if (f.id == 2 && (type == 0 || type == 3 || type == 6)) { conversation(f) catch (e) { if (e == OutOfBudget) { fail e; } jid[0] = 0; } }
             if (f.id == 7 && type == 4) {

@@ -30,6 +30,7 @@ module Shown {
         at = try Json::put(dst, at, t, 0, m);
         m = try Lists::face(jid, t);
         if (m > 0) { at = try Bytes::put(dst, at, ",\"avatar\":"); at = try Json::put(dst, at, t, 0, m); }
+        m = try Known::name_of(jid, t); at = try Bytes::put(dst, at, ",\"hue\":"); at = try Json::put(dst, at, t, 0, m);
         return try Bytes::put(dst, at, "}");
     }
 

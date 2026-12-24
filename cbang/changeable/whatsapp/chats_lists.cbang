@@ -48,15 +48,6 @@ module Lists : Hears(20) {
         return try Bytes::put_number(dst, try Bytes::put(dst, m, "."), week);
     }
     void address(const byte[] jid) { byte all[300]; int m = try face(jid, all); if (m > 0) { try add(",\"icon\":"); try text(all, m); } }
-    void someone(const byte[] jid) {
-        byte bare[128]; int m = try Known::name_of(jid, bare);
-        try add("{\"id\":\""); try number(try Homes::id(HOME_WHATSAPP, try Homes::hash(bare, 0, m))); try add("\",\"username\":");
-        Person@ p = try People::get(bare); fill(name, 0); int k = p == null ? 0 : try Store::get(try p.push, name, 0, len(name) - 1);
-        if (k == 0) { k = try People::number(bare, name); }
-        try text(name, k);
-        k = try People::called(bare, name);
-        try add(",\"global_name\":"); try text(name, k); try add("}");
-    }
     int read() {
         Json1 none; parts[0] = none; parts[1] = none;
         if (reader == null) { reader = try new JsonReader; }
@@ -81,7 +72,7 @@ module Lists : Hears(20) {
         try add(",\"last_message_id\":\""); try number(newest); try add("\"");
         try address(jid);
         if (try c.group) { int k = try People::called(jid, name); try add(",\"name\":"); try text(name, k); }
-        else { try add(",\"recipients\":["); try someone(jid); try add("]"); }
+        else { try add(",\"recipients\":["); n = try Shown::person(words, n, jid, "", 0); try add("]"); }
         try add("}");
         Channel@ ch = try Model::channel_from(null, parts, words, try read());
         try c.channel = ch;
@@ -97,7 +88,7 @@ module Lists : Hears(20) {
         if (c != null) { try changed(c); }
         byte bare[128]; int m = try Known::name_of(jid, bare);
         if (try Model::person(try Homes::id(HOME_WHATSAPP, try Homes::hash(bare, 0, m))) == null) { return; }
-        n = 0; try someone(bare); try Model::user(parts, words, try read());
+        n = try Shown::person(words, 0, bare, "", 0); try Model::user(parts, words, try read());
         Model::changed++;
     }
 
@@ -164,6 +155,9 @@ module Lists : Hears(20) {
     // The chat that is looked at, 0 for none.
     pub void watch(long id) { if (id != open) { long was = open; open = id; Talk@ c = try Chats::of(was); if (c != null && try c.archived) { try changed(c); } try History::watched(); } }
 
+    // Whether something is on its way that will change them.
+    pub bool busy() { return stale > 0 || !try History::idle() || try Syncs::busy(); }
+
     // At logging out, before the chats are forgotten.
     pub void forget() {
         for (Talk@ c in Talk) { if (alive(try c.channel)) { try Model::drop_channel(try c.channel); } try c.channel = null; }
@@ -214,7 +208,7 @@ module Lists : Hears(20) {
             }
             case ASKED_PICTURE: try landed(about, node, well);
             case ASKED_SYNC: try Syncs::answered(node, well);
-            case ASKED_PATCH: try Syncs::taken(well);
+            case ASKED_PATCH: try Syncs::taken(well && !try Nodes::says(try Nodes::child(try Nodes::child(node, "sync"), "collection"), "type", "error"));
             default: { }
         }
     }

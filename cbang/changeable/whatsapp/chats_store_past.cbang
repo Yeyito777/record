@@ -30,6 +30,7 @@ module Past {
 
     pub bool add(const byte[] src, Field web) {
         sent++; oldest_is_news = false;
+        if (try Proto::field(src, web, 2).id == 0) { return false; }        // only says that something was changed in the group
         Field m = try Content::bare(src, try Proto::field(src, web, 2)); Field at = try Proto::field(src, web, 3);
         Field key = try Proto::field(src, web, 1); Field name = try Proto::field(src, key, 3); Field ours = try Proto::field(src, key, 2);
         int after = try Content::timer(src, m);

@@ -1,0 +1,17 @@
+// What we send.
+module Posts {
+    int peers;
+    pub void peer(const byte[] src, int from, int n, byte[] id) {
+        peers++; fill(id, 0); try Bytes::put_number(id, try Bytes::put(id, 0, "PEER"), peers);
+        try Out::open("x-peer"); try Out::attr("id", id); try Out::bytes(src, from, n); try Out::close();
+    }
+    pub void again(int node, const byte[] chat, const byte[] who) { }
+    pub void acked(int node) { }
+    pub void arrived(int node) { }
+    pub void grouped(long about, int node) { }
+    pub void hosted(int node) { }
+    pub void opened() { }
+    pub void closed() { }
+    pub void step() { }
+    pub void forget() { }
+}

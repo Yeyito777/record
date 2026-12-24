@@ -1,9 +1,10 @@
 #!/bin/sh
 # Starts the fake WhatsApp of lib-whatsapp-demo.ts beside another fake server, whose certificate it uses, and returns
-# when it is there. It ends with the one that called this. Usage: whatsapp-serve DIR PID
+# when it is there. Another file than that is taken from DC_FAKE_WHATSAPP, unless that is 1. It ends with the one that called this. Usage: whatsapp-serve DIR PID
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); data="$1/../../data"
+ts="$here/lib-whatsapp-demo.ts"; [ "$DC_FAKE_WHATSAPP" = 1 ] || ts=$DC_FAKE_WHATSAPP
 rm -f "$1/whatsapp.txt" "$data/node_modules"
 ln -s "$(cd "$here" && node -p 'require.resolve("@whiskeysockets/baileys").split("/@whiskeysockets/")[0]')" "$data/node_modules"
-"${BUN:-bun}" build "$here/lib-whatsapp-demo.ts" --target node --packages external --outfile "$data/whatsapp.mjs" >/dev/null || exit 1
+"${BUN:-bun}" build "$ts" --target node --packages external --outfile "$data/whatsapp.mjs" >/dev/null || exit 1
 node "$data/whatsapp.mjs" "$1" "$2" &
 i=0; while [ ! -e "$1/whatsapp.txt" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
