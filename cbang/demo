@@ -16,7 +16,7 @@ d="${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-demo/$name"
 if [ -n "$nested" ]; then
     dwm start "$name" >/dev/null || exit 1
     rm -f "$d/changeable/assets/ready"
-    dwm -e "$name" run -- "${DC_DEMO_ST:-/usr/local/bin/st}" -g "${DC_DEMO_SIZE:-150x45}" -e env DC_DEMO_NAME="$name" "$here/demo" >/dev/null || exit 1
+    dwm -e "$name" run -- "${DC_DEMO_ST:-/usr/local/bin/st}" -g "${DC_DEMO_SIZE:-150x45}" -e env DC_DEMO_NAME="$name" ${CBANG_CC:+CBANG_CC="$CBANG_CC"} "$here/demo" >/dev/null || exit 1
     echo "$d"
     exit 0
 fi

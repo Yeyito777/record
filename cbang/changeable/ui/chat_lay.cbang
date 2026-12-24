@@ -59,6 +59,7 @@ module Lay {
     byte words[65536];
     int most; PartKind part; int nth;
     int theme; int cw; int ch; int named;     // what all of it was laid out with
+    pub int heights;                            // goes up when a message turns out taller or less tall than before
     pub int made;                               // how many were laid out in all
 
     // ---- keeping ----
@@ -106,7 +107,8 @@ module Lay {
         }
         l.nlines = len(lines) - l.line; l.nmarks = len(marks) - l.mark;
         try laids[i] = l;
-        try m.laid = i; try m.tall = l.nlines;
+        try m.laid = i;
+        if (try m.tall != l.nlines) { try m.tall = l.nlines; heights++; }
         return i;
     }
 

@@ -33,6 +33,7 @@ module Screen {
     pub const int COLS = 640; pub const int ROWS = 240;         // the most
     pub const int PLAIN = -1; pub const int SEE = -2; pub const int PALETTE = 1 << 24;
     pub const int BOLD = 1; pub const int DIM = 2; pub const int ITALIC = 4; pub const int UNDER = 8; pub const int STRIKE = 16; pub const int REVERSE = 32;
+    pub const int PICTURED = 64;                                // a picture lies on this cell: writing the cell again would cut a hole in it
     pub const int STAND_IN = 0x100000;
     pub const int REST = -1;                                    // the right half of a wide character
     pub const int BAR = 6; pub const int LINE = 4; pub const int BLOCK = 2;    // cursor shapes
@@ -265,7 +266,7 @@ module Screen {
             }
             if (c.ch == ' ') {                                  // a long stretch of nothing is erased, not written
                 int n = 1;
-                while (x + n < cols && try alike(try want[y][x + n], c)) { n++; }
+                while (x + n < cols && try alike(try want[y][x + n], c) && !((c.attr & PICTURED) != 0 && try alike(c, try have[y][x + n]))) { n++; }
                 if (n > 8) {
                     try pen(c);
                     if (x + n == cols) { try code("\e[K"); }

@@ -57,7 +57,7 @@ module PictureLayer : Layers(10) {
             if (w.bg < Screen::PLAIN) { w.bg = c.bg; try wishes[k].bg = c.bg; }     // the cells must stay as they are, so a line's highlight does not reach them
             int ch = c.ch;
             while (c.ch == ch) {
-                c.ch = ' '; c.fg = Screen::PLAIN; c.bg = w.bg; c.attr = 0;
+                c.ch = ' '; c.fg = Screen::PLAIN; c.bg = w.bg; c.attr = Screen::PICTURED;
                 try Screen::set(y, x, c);
                 x++;
                 if (x >= Screen::cols) { break; }
@@ -81,7 +81,7 @@ module PictureLayer : Layers(10) {
         Picture@ p = k < len(Emojis::all) ? try Emojis::picture(k) : null;
         bool there = alive(p) && try p.there;
         c.ch = there ? ' ' : 0x25c7;
-        if (there) { c.fg = Screen::PLAIN; c.attr = 0; }
+        if (there) { c.fg = Screen::PLAIN; c.attr = Screen::PICTURED; }
         try Screen::set(y, x, c);
         c.ch = ' '; c.fg = Screen::PLAIN;
         try Screen::set(y, x + 1, c);

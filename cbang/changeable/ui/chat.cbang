@@ -27,6 +27,7 @@ module Chat {
     bool following = true; Place held; int held_y;
     Place mark; int mark_under; int kept;            // the top row, and how many were below it; what changed of that since the last frame
     bool head; bool foot;                           // a row above or below all tells that more is being loaded
+    int after[*]; int all_rows; int summed;         // how many rows are below each message, and in all; for which Lay::heights
     pub int at; pub int bottom;                     // as last drawn: the content row at the bottom of the pane, and that row of the screen
     bool reached; long tried;                       // the user scrolled; the message before which more were asked for without that
     bool someone_types;
@@ -48,7 +49,7 @@ module Chat {
         if (built == Model::changed && built_of == c) { return; }
         built = Model::changed; built_of = c;
         try resize(flow, 0);
-        head = false; foot = false;
+        head = false; foot = false; summed = -1;
         if (!alive(c)) { return; }
         if (pins) {
             for (int i = 0; i < len(Discord::pins); i++) { Message@ m = try Model::message(try Discord::pins[i]); if (alive(m)) { try push(flow, m); } }
@@ -116,21 +117,32 @@ module Chat {
         return try spot(i, best < 0 && s.line < l.nlines ? s.line : best, s.col);
     }
 
-    // How many rows are below this one.
-    int under(int i, int line) {
-        int n = foot ? 1 : 0;
-        for (int k = len(flow) - 1; k > i; k--) { n += try tall(k); }
-        return n + try tall(i) - 1 - line;
+    void sum() {
+        if (summed == Lay::heights) { return; }
+        summed = Lay::heights;
+        try resize(after, len(flow));
+        all_rows = foot ? 1 : 0;
+        for (int i = len(flow) - 1; i >= 0; i--) { try after[i] = all_rows; all_rows += try tall(i); }
+        if (head) { all_rows++; }
     }
+    // The message that has the row with so many below it, or the nearest.
+    int holder(int below_it) {
+        try sum();
+        int a = 0; int b = len(flow) - 1;
+        while (a < b) { int k = (a + b) / 2; if (try after[k] > below_it) { a = k + 1; } else { b = k; } }
+        return a;
+    }
+    // How many rows are below this one.
+    int under(int i, int line) { try sum(); return try after[i] + try tall(i) - 1 - line; }
     pub int below(Place s) { return try under(try find(s.id), s.line); }
-    int total() { return try under(0, 0) + 1 + (head ? 1 : 0); }
 
     // Lays out what the pane shows with its bottom that far up. Whether something turned out taller or less tall than thought.
     bool lay_view(int from) {
-        bool other = false; int b = foot ? 1 : 0;
-        for (int i = len(flow) - 1; i >= 0 && b < from + h; i--) {
+        bool other = false; int first = try holder(from); int b = try after[first];
+        for (int i = first; i >= 0 && b < from + h; i--) {
             int t = try tall(i);
-            if (b + t > from) { try lay(i); if (try tall(i) != t) { other = true; } }
+            try lay(i);
+            if (try tall(i) != t) { other = true; }
             b += t;
         }
         return other;
@@ -144,7 +156,8 @@ module Chat {
         for (int t = 0; t < 20; t++) {
             if (!following) { held = try again(held); up = try below(held) - (h - 1 - held_y); }
             else { up = 0; }
-            most = try total() - h;
+            try sum();
+            most = all_rows - h;
             if (most < 0) { most = 0; }
             up = up > most ? most : up < 0 ? 0 : up;
             if (!(try lay_view(up))) { break; }
@@ -152,9 +165,8 @@ module Chat {
         if (up == 0) { following = true; }
         if (alive(mark.m) && !(was && following) && try has(mark.m)) { mark = try again(mark); kept += try below(mark) - mark_under; }
         // the top row is what stays, if nothing else is said
-        int b = foot ? 1 : 0; int top = up + h - 1; int i = len(flow) - 1;
-        while (i > 0 && b + try tall(i) <= top) { b += try tall(i); i--; }
-        int line = b + try tall(i) - 1 - top;
+        int top = up + h - 1; int i = try holder(top);
+        int line = try after[i] + try tall(i) - 1 - top;
         mark = try spot(i, line < 0 ? 0 : line, 0);
         mark_under = try below(mark);
         held = mark; held_y = up + h - 1 - mark_under;
@@ -263,12 +275,12 @@ module Chat {
         Screen::band.top = r.row; Screen::band.bottom = r.row + h; Screen::band.left = r.col; Screen::band.right = r.col + r.w; Screen::pane = Screen::band;
         if (len(flow) == 0) { try nothing(c, muted); return; }
 
-        int all_rows = try total();
+        try sum();
         bottom = r.row + (all_rows < h ? all_rows : h) - 1;
         if (foot && at == 0) { try busy_row(bottom, "Loading newer messages…", muted); }
         try ChatPaint::begin(active);
-        int b = foot ? 1 : 0;
-        for (int i = len(flow) - 1; i >= 0 && b < at + h; i--) {
+        int first = try holder(at); int b = try after[first];
+        for (int i = first; i >= 0 && b < at + h; i--) {
             int t = try tall(i);
             if (b + t > at) { try ChatPaint::message(i, bottom - (b + t - 1 - at), pane, h, back.tag); }
             b += t;
@@ -281,8 +293,8 @@ module Chat {
 
     // Two screens above and below are laid out in advance, a few messages at a time, and their pictures loaded.
     void ahead() {
-        int made = Lay::made; int b = foot ? 1 : 0;
-        for (int i = len(flow) - 1; i >= 0 && b < at + 3 * h; i--) {
+        int made = Lay::made; int first = try holder(at - 2 * h); int b = try after[first];
+        for (int i = first; i >= 0 && b < at + 3 * h; i--) {
             int t = try tall(i);
             int far = b + t <= at ? at - b - t + 1 : b >= at + h ? b - at - h + 1 : 0;
             if (far > 0 && far <= 2 * h) {

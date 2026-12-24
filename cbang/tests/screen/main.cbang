@@ -90,6 +90,7 @@ module Test {
     const int W = 40; const int H = 16;
     Cell shown[H][W]; Cell looks; int row; int col; int first; int last; bool wrap; bool visible;
 
+    bool written[H][W];                                     // since this was cleared
     void put(int ch, int w) {
         if (wrap || col + w > W) { print("WRONG wrapped at", row, col); bad++; wrap = false; col = 0; }
         for (int i = 0; i < w; i++) {
@@ -97,13 +98,13 @@ module Test {
             if (col + i + 1 < W && try shown[row][col + i + 1].ch == Screen::REST) { try shown[row][col + i + 1].ch = ' '; }
         }
         Cell c = looks; c.ch = ch;
-        try shown[row][col] = c;
+        try shown[row][col] = c; try written[row][col] = true;
         if (w == 2) { c.ch = Screen::REST; try shown[row][col + 1] = c; }
         col += w;
         if (col == W) { col = W - 1; wrap = true; }
     }
 
-    void blank(int r, int c) { Cell none = looks; none.ch = ' '; none.fg = Screen::PLAIN; none.attr = 0; try shown[r][c] = none; }
+    void blank(int r, int c) { Cell none = looks; none.ch = ' '; none.fg = Screen::PLAIN; none.attr = 0; try shown[r][c] = none; try written[r][c] = true; }
 
     void up(int n) {
         for (int y = first; y <= last; y++) {
@@ -224,10 +225,30 @@ module Test {
         try same(Screen::nout, 0, "nothing changed, nothing sent");
     }
 
+    // What changes around a picture must not touch its cells while they stay as they are.
+    void pictured() {
+        int holes = 0;
+        for (int frame = 0; frame < 200; frame++) {
+            try Screen::begin(0x00050f);
+            Pen p;
+            for (int y = 2; y < 8; y++) {
+                if (try random(2) == 0) { p.bg = 0x101030; try Screen::block(y, 0, 1, W, p); }
+                try Screen::text(y, 2, "words of any length", 0, try random(20), p);
+                try Screen::text(y, 33, "and more", 0, try random(9), p);
+                if (y > 2) { for (int x = 20; x < 32; x++) { Cell c; c.ch = ' '; c.fg = Screen::PLAIN; c.bg = 0x00050f; c.attr = x == 25 ? 0 : Screen::PICTURED; try Screen::set(y, x, c); } }
+            }
+            for (int y = 0; y < H; y++) { for (int x = 0; x < W; x++) { try written[y][x] = false; } }
+            try Screen::show(); try play_back();
+            for (int y = 3; y < 8 && frame > 0; y++) { for (int x = 20; x < 32; x++) { if (x != 25 && try written[y][x]) { holes++; } } }
+        }
+        try same(holes, 0, "a picture's cells are left alone");
+    }
+
     pub void run() {
         try widths();
         try keys();
         try grid();
+        try pictured();
         print("screen:", good, "right,", bad, "wrong");
     }
 }
