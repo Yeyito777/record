@@ -1,4 +1,5 @@
-// Voice messages: held, Space records in an empty prompt in normal mode, and let go it is sent. Any other key ends it too.
+// Voice messages: held, Space records in an empty prompt in normal mode, and let go it is sent. Any other
+// key ends it too, and Escape throws it away.
 //
 // Not every terminal tells of a key that is let go, or it happens elsewhere. A key that is held
 // comes again and again, though: after the first second, it counts as let go once it has not come for 250 ms.
@@ -57,6 +58,7 @@ module VoiceNote : Overlays(1) {
     void key(Input e) {
         if (e.kind == IN_KEY && e.key == ' ' && e.phase != KEY_UP) { again = time_ms(); return; }
         if (e.kind == IN_KEY && e.key != ' ' && e.phase == KEY_UP) { return; }      // one that was held before
+        if (e.kind == IN_KEY && e.key == Keys::ESCAPE) { try stop(); return; }
         try finish();
     }
 

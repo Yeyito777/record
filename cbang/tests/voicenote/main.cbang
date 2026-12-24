@@ -1,6 +1,6 @@
 // Voice messages: held Space, a made-up microphone, and what arrives. The fake Discord refuses a file that is not right.
 module Test {
-    byte raw[262144]; byte line[4096]; byte path[2048]; byte sound[4194304]; byte looks[400]; int began; int again; bool held; bool heard; bool armed; long last; int files; Running@ job; int samples;
+    byte raw[262144]; byte line[4096]; byte path[2048]; byte sound[4194304]; byte looks[400]; int began; int again; bool held; bool heard; bool armed; bool thrown; long last; int files; Running@ job; int samples;
 
     // Space goes down, comes again, or is let go.
     void space(int how) { byte code[32]; int n = try Bytes::put(code, 0, "\e[32;1:"); n = try Bytes::put_number(code, n, how); n = try Bytes::put(code, n, how == 3 ? "u" : ";32u"); try Keys::feed(code, n); }
@@ -86,9 +86,14 @@ module Test {
             if (held) { if (try past(250)) { try Look::check(VoiceNote::on, "a short press"); try let_go(); } return; }
             if (!(try past(800))) { return; }
             try Look::check(try quiet() && try App::chat.newest.id == last && Uploads::count == 0, "sends nothing");
-            try Look::next();
+            thrown = false; try hold(); try Look::next();
         } else if (s == 5) {
-            if (try Look::first()) { Prompt::reply_to = try App::chat.newest; try hold(); return; }
+            if (!thrown) {                              // long enough, but Escape throws it away
+                if (held) { if (try past(900)) { try Look::check(VoiceNote::on, "a long one"); held = false; try Look::tap(Keys::ESCAPE, 0); } return; }
+                if (!(try past(1500))) { return; }
+                try Look::check(try quiet() && try App::chat.newest.id == last && Uploads::count == 0 && Prompt::mode == MODE_NORMAL, "Escape throws it away");
+                try space(3); thrown = true; Prompt::reply_to = try App::chat.newest; try hold(); return;
+            }
             if (held && try past(1300)) { held = false; }                // nobody says that it was let go
             if (!(try sent())) { return; }
             int ms = len(Ears::all) / 48;
