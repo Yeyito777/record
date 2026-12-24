@@ -1,0 +1,157 @@
+// AES with keys of 16 or 32 bytes, and CBC, which hides bytes but does not show
+// whether anyone changed them: whoever uses it checks a MAC first. GCM is in
+// gcm.cbang. It looks things up in tables, so its time could tell another program
+// on this computer something about the key; nobody further away.
+//
+//     AesKey k = try Aes::key(bytes, at, 32);
+//     int size = try Aes::seal(k, iv, src, from, n, dst, at);    encrypts with padding; writes n + 1 to n + 16 bytes
+//     int size = try Aes::open(k, iv, src, from, n, dst, at);    the other way; BadPadding if the end is not one
+//
+// What comes in pieces: `iv` starts as 16 bytes and changes along; n is a multiple of 16.
+//
+//     Aes::more(k, iv, buf, from, n)      encrypts where it is
+//     Aes::less(k, iv, buf, from, n)      decrypts where it is
+
+struct AesKey { int round[60]; int back[60]; int last; }     // `last`: where the last round's key begins
+
+error BadPadding;
+
+module Aes {
+    int te[4][256];         // what a byte does to its column in a round, for each place it can stand
+    int td[4][256];         // the same for the way back
+    byte box[256]; byte unbox[256];
+    bool made;
+
+    int twice(int b) { return ((b << 1) ^ ((b >> 7) * 0x11b)) & 255; }
+
+    void make() {
+        int p = 1; int q = 1;                       // p runs through all numbers but 0, q is 1 / p
+        for (int i = 0; i < 255; i++) {
+            p = p ^ try twice(p);
+            q = q ^ (q << 1); q = q ^ (q << 2); q = q ^ (q << 4); q = q & 255;
+            if ((q & 128) != 0) { q = q ^ 9; }
+            int s = q | (q << 8);
+            try box[p] = (byte)((q ^ (s >> 7) ^ (s >> 6) ^ (s >> 5) ^ (s >> 4) ^ 0x63) & 255);
+        }
+        box[0] = 0x63;
+        for (int i = 0; i < 256; i++) {
+            int s = try box[i]; int s2 = try twice(s);
+            try unbox[s] = (byte)i;
+            int i2 = try twice(i); int i4 = try twice(i2); int i8 = try twice(i4);
+            int t = s2 | (s << 8) | (s << 16) | ((s2 ^ s) << 24);
+            int u = (i8 ^ i4 ^ i2) | ((i8 ^ i) << 8) | ((i8 ^ i4 ^ i) << 16) | ((i8 ^ i2 ^ i) << 24);
+            for (int j = 0; j < 4; j++) {
+                try te[j][i] = t; t = (t << 8) | ((t >> 24) & 255);
+                try td[j][s] = u; u = (u << 8) | ((u >> 24) & 255);
+            }
+        }
+        made = true;
+    }
+
+    pub AesKey key(const byte[] src, int at, int n) {
+        if (!made) { try make(); }
+        AesKey k;
+        int words = n / 4;
+        k.last = 4 * (words + 6);
+        for (int i = 0; i < words; i++) { try k.round[i] = try get_int(src, at + 4 * i); }
+        int step = 1;
+        for (int i = words; i < k.last + 4; i++) {
+            int w = try k.round[i - 1];
+            if (try (i % words) == 0) {
+                w = try box[(w >> 8) & 255] ^ (box[(w >> 16) & 255] << 8) ^ (box[(w >> 24) & 255] << 16) ^ (box[w & 255] << 24) ^ step;
+                step = try twice(step);
+            } else if (words == 8 && i % 8 == 4) {
+                w = try box[w & 255] | (box[(w >> 8) & 255] << 8) | (box[(w >> 16) & 255] << 16) | (box[(w >> 24) & 255] << 24);
+            }
+            try k.round[i] = w ^ k.round[i - words];
+        }
+        for (int i = 0; i < k.last + 4; i++) {
+            int w = try k.round[i];
+            bool inside = i >= 4 && i < k.last;
+            try k.back[i] = inside ? try td[0][box[w & 255]] ^ td[1][box[(w >> 8) & 255]] ^ td[2][box[(w >> 16) & 255]] ^ td[3][box[(w >> 24) & 255]] : w;
+        }
+        return k;
+    }
+
+    // One block, four numbers with the low byte first, encrypted into x.
+    pub void block(const int[] k, int last, int[] x) {
+        int a = try x[0] ^ k[0]; int b = try x[1] ^ k[1]; int c = try x[2] ^ k[2]; int d = try x[3] ^ k[3];
+        for (int r = 4; r < last; r += 4) {
+            int e = try te[0][a & 255] ^ te[1][(b >> 8) & 255] ^ te[2][(c >> 16) & 255] ^ te[3][(d >> 24) & 255] ^ k[r];
+            int f = try te[0][b & 255] ^ te[1][(c >> 8) & 255] ^ te[2][(d >> 16) & 255] ^ te[3][(a >> 24) & 255] ^ k[r + 1];
+            int g = try te[0][c & 255] ^ te[1][(d >> 8) & 255] ^ te[2][(a >> 16) & 255] ^ te[3][(b >> 24) & 255] ^ k[r + 2];
+            int h = try te[0][d & 255] ^ te[1][(a >> 8) & 255] ^ te[2][(b >> 16) & 255] ^ te[3][(c >> 24) & 255] ^ k[r + 3];
+            a = e; b = f; c = g; d = h;
+        }
+        try x[0] = box[a & 255] ^ (box[(b >> 8) & 255] << 8) ^ (box[(c >> 16) & 255] << 16) ^ (box[(d >> 24) & 255] << 24) ^ k[last];
+        try x[1] = box[b & 255] ^ (box[(c >> 8) & 255] << 8) ^ (box[(d >> 16) & 255] << 16) ^ (box[(a >> 24) & 255] << 24) ^ k[last + 1];
+        try x[2] = box[c & 255] ^ (box[(d >> 8) & 255] << 8) ^ (box[(a >> 16) & 255] << 16) ^ (box[(b >> 24) & 255] << 24) ^ k[last + 2];
+        try x[3] = box[d & 255] ^ (box[(a >> 8) & 255] << 8) ^ (box[(b >> 16) & 255] << 16) ^ (box[(c >> 24) & 255] << 24) ^ k[last + 3];
+    }
+
+    // And decrypted, with the key `back`.
+    void unblock(const int[] k, int last, int[] x) {
+        int a = try x[0] ^ k[last]; int b = try x[1] ^ k[last + 1]; int c = try x[2] ^ k[last + 2]; int d = try x[3] ^ k[last + 3];
+        for (int r = last - 4; r > 0; r -= 4) {
+            int e = try td[0][a & 255] ^ td[1][(d >> 8) & 255] ^ td[2][(c >> 16) & 255] ^ td[3][(b >> 24) & 255] ^ k[r];
+            int f = try td[0][b & 255] ^ td[1][(a >> 8) & 255] ^ td[2][(d >> 16) & 255] ^ td[3][(c >> 24) & 255] ^ k[r + 1];
+            int g = try td[0][c & 255] ^ td[1][(b >> 8) & 255] ^ td[2][(a >> 16) & 255] ^ td[3][(d >> 24) & 255] ^ k[r + 2];
+            int h = try td[0][d & 255] ^ td[1][(c >> 8) & 255] ^ td[2][(b >> 16) & 255] ^ td[3][(a >> 24) & 255] ^ k[r + 3];
+            a = e; b = f; c = g; d = h;
+        }
+        try x[0] = unbox[a & 255] ^ (unbox[(d >> 8) & 255] << 8) ^ (unbox[(c >> 16) & 255] << 16) ^ (unbox[(b >> 24) & 255] << 24) ^ k[0];
+        try x[1] = unbox[b & 255] ^ (unbox[(a >> 8) & 255] << 8) ^ (unbox[(d >> 16) & 255] << 16) ^ (unbox[(c >> 24) & 255] << 24) ^ k[1];
+        try x[2] = unbox[c & 255] ^ (unbox[(b >> 8) & 255] << 8) ^ (unbox[(a >> 16) & 255] << 16) ^ (unbox[(d >> 24) & 255] << 24) ^ k[2];
+        try x[3] = unbox[d & 255] ^ (unbox[(c >> 8) & 255] << 8) ^ (unbox[(b >> 16) & 255] << 16) ^ (unbox[(a >> 24) & 255] << 24) ^ k[3];
+    }
+
+    pub void more(AesKey k, byte[] iv, byte[] buf, int from, int n) {
+        int x[4];
+        for (int j = 0; j < 4; j++) { try x[j] = try get_int(iv, 4 * j); }
+        for (int at = from; at < from + n; at += 16) {
+            for (int j = 0; j < 4; j++) { try x[j] = x[j] ^ get_int(buf, at + 4 * j); }
+            try block(k.round, k.last, x);
+            for (int j = 0; j < 4; j++) { try put_int(buf, at + 4 * j, try x[j]); }
+        }
+        for (int j = 0; j < 4; j++) { try put_int(iv, 4 * j, try x[j]); }
+    }
+
+    pub void less(AesKey k, byte[] iv, byte[] buf, int from, int n) {
+        int x[4]; int before[4]; int now[4];
+        for (int j = 0; j < 4; j++) { try before[j] = try get_int(iv, 4 * j); }
+        for (int at = from; at < from + n; at += 16) {
+            for (int j = 0; j < 4; j++) { int w = try get_int(buf, at + 4 * j); try now[j] = w; try x[j] = w; }
+            try unblock(k.back, k.last, x);
+            for (int j = 0; j < 4; j++) { try put_int(buf, at + 4 * j, x[j] ^ before[j]); try before[j] = now[j]; }
+        }
+        for (int j = 0; j < 4; j++) { try put_int(iv, 4 * j, try before[j]); }
+    }
+
+    // src and dst may be the same array only if the stretches are the same or do not touch.
+    pub int seal(AesKey k, const byte[] iv, const byte[] src, int from, int n, byte[] dst, int at) {
+        byte chain[16];
+        copy(chain, iv);
+        int size = n + 16 - n % 16;
+        try Bytes::move(dst, at, src, from, n);
+        for (int i = n; i < size; i++) { try dst[at + i] = (byte)(size - n); }
+        try more(k, chain, dst, at, size);
+        return size;
+    }
+
+    pub int open(AesKey k, const byte[] iv, const byte[] src, int from, int n, byte[] dst, int at) {
+        byte chain[16];
+        if (n <= 0 || n % 16 != 0) { fail BadPadding; }
+        copy(chain, iv);
+        try Bytes::move(dst, at, src, from, n);
+        try less(k, chain, dst, at, n);
+        return n - try padding(dst, at + n);
+    }
+
+    // How many bytes of padding end at `end`.
+    pub int padding(const byte[] buf, int end) {
+        int many = try buf[end - 1];
+        if (many < 1 || many > 16) { fail BadPadding; }
+        for (int i = 1; i <= many; i++) { if (try buf[end - i] != many) { fail BadPadding; } }
+        return many;
+    }
+}

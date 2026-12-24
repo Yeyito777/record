@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # Random inputs with the answers of Python's hashlib and cryptography. Usage: make DIR
 # Each case: kind, then byte strings as a 4-byte length (low byte first) and the bytes.
-import hashlib, hmac, random, struct, sys
+import hashlib, hmac, os, random, struct, subprocess, sys
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 r = random.Random(3)
 out = bytearray()
 def case(kind, *parts):
@@ -33,5 +34,25 @@ case(9, bytes(range(32)), bytes.fromhex("000000090000004a0000000031415927"),
      bytes.fromhex("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc"))
 for i in range(20):         # and what it is for: python has no long nonce, so its short one is told the key
     k = r.randbytes(32); info = r.randbytes(r.choice([300, 700, 900])); case(7, k, info, HKDFExpand(hashes.SHA256(), 32, info).derive(k))
+for n in sizes:
+    k = r.randbytes(32); nonce = r.randbytes(12); m = r.randbytes(n); extra = r.randbytes(r.choice([0, 5, 13, 16, 40]))
+    case(10, k, nonce, extra, m, AESGCM(k).encrypt(nonce, m, extra))
+for n in sizes:
+    k = r.randbytes(16 if n % 7 == 0 else 32); iv = r.randbytes(16); m = r.randbytes(n)
+    pad = padding.PKCS7(128).padder(); e = Cipher(algorithms.AES(k), modes.CBC(iv)).encryptor()
+    case(11, k, iv, m, e.update(pad.update(m) + pad.finalize()) + e.finalize())
+for n in (0, 1, 111, 112, 127, 128, 129, 255, 256, 1000, 20000):
+    k = r.randbytes(r.choice([1, 32, 64, 127, 128, 129, 200])); m = r.randbytes(n)
+    case(13, k, m, hmac.new(k, m, "sha512").digest())
+for n in (33, 80, 112, 1000, 8160):
+    k = r.randbytes(32); info = r.randbytes(r.randint(0, 100)); case(7, k, info, HKDFExpand(hashes.SHA256(), n, info).derive(k))
+# signatures as WhatsApp's library in use makes them: secret, public, text, signature
+js = """const c = require('curve25519-js'), r = require('crypto').createHash; let s = Buffer.from('seed');
+const next = (n) => { const all = []; while (all.length * 32 < n) { s = r('sha256').update(s).digest(); all.push(s); } return Buffer.concat(all).subarray(0, n); };
+const b = (x) => { const l = Buffer.alloc(4); l.writeInt32LE(x.length); return Buffer.concat([l, Buffer.from(x)]); };
+for (const n of [0, 1, 33, 33, 33, 33, 64, 200, 1000, 5000]) { const k = c.generateKeyPair(next(32)), m = next(n);
+  process.stdout.write(Buffer.concat([Buffer.from([14]), b(k.private), b(k.public), b(m), b(c.sign(k.private, m))])); }"""
+root = os.path.dirname(os.path.dirname(subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip() + "/"))
+out.extend(subprocess.check_output(["node", "-e", js], cwd=root))
 out.append(0)
 open(sys.argv[1] + "/cases.bin", "wb").write(out)

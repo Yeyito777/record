@@ -1,0 +1,190 @@
+// Signatures made with an X25519 key, as Signal and WhatsApp sign (XEdDSA): the
+// key is taken to be a point of the curve Ed25519, and the rest is as there.
+//
+//     XEdDSA::sign(secret, src, from, n, sig, at)              64 bytes, other ones each time
+//     XEdDSA::verify(public, key_at, src, from, n, sig, at)    whether the owner of that key signed these bytes
+//
+// Points are (x / z, y / z), and t = x y / z. The table it takes multiples from makes
+// its time depend on the secret a little, for programs on this computer.
+
+struct EdPoint { Fe x; Fe y; Fe z; Fe t; }
+
+module XEdDSA {
+    Fe d; Fe d2; Fe root; EdPoint base; bool made;
+
+    void make() {
+        long a[] = { 0x35978a3L, 0xd37284L, 0x3156ebdL, 0x6a0a0eL, 0x1c029L, 0x179e898L, 0x3a03cbbL, 0x1ce7198L, 0x2e2b6ffL, 0x1480db3L };
+        long b[] = { 0x2b2f159L, 0x1a6e509L, 0x22add7aL, 0xd4141dL, 0x38052L, 0xf3d130L, 0x3407977L, 0x19ce331L, 0x1c56dffL, 0x901b67L };
+        long c[] = { 0x20ea0b0L, 0x186c9d2L, 0x8f189dL, 0x35697fL, 0xbd0c60L, 0x1fbd7a7L, 0x2804c9eL, 0x1e16569L, 0x4fc1dL, 0xae0c92L };
+        long x[] = { 0x325d51aL, 0x18b5823L, 0xf6592aL, 0x104a92dL, 0x1a4b31dL, 0x1d6dc5cL, 0x27118feL, 0x7fd814L, 0x13cd6e5L, 0x85a4dbL };
+        long y[] = { 0x2666658L, 0x1999999L, 0xccccccL, 0x1333333L, 0x1999999L, 0x666666L, 0x3333333L, 0xccccccL, 0x2666666L, 0x1999999L };
+        long t[] = { 0x1b7dda3L, 0x1a2ace9L, 0x25eadbbL, 0x3ba8aL, 0x83c27eL, 0xabe37dL, 0x1274732L, 0xccacddL, 0xfd78b7L, 0x19e1d7cL };
+        copy(d.v, a); copy(d2.v, b); copy(root.v, c);           // -121665 / 121666, twice that, the square root of -1
+        copy(base.x.v, x); copy(base.y.v, y); copy(base.t.v, t); base.z.v[0] = 1;
+        made = true;
+    }
+
+    EdPoint plus(EdPoint p, EdPoint q) {
+        Fe a = try X25519::mul(try X25519::sub(p.y, p.x), try X25519::sub(q.y, q.x));
+        Fe b = try X25519::mul(try X25519::add(p.y, p.x), try X25519::add(q.y, q.x));
+        Fe c = try X25519::mul(try X25519::mul(p.t, d2), q.t);
+        Fe zz = try X25519::mul(p.z, q.z);
+        zz = try X25519::add(zz, zz);
+        return try joined(try X25519::sub(b, a), try X25519::sub(zz, c), try X25519::add(zz, c), try X25519::add(b, a));
+    }
+
+    EdPoint twice(EdPoint p) {
+        Fe a = try X25519::sq(p.x); Fe b = try X25519::sq(p.y);
+        Fe c = try X25519::sq(p.z);
+        Fe h = try X25519::add(a, b); Fe g = try X25519::sub(a, b);
+        Fe e = try X25519::sub(h, try X25519::sq(try X25519::add(p.x, p.y)));
+        return try joined(e, try X25519::add(try X25519::add(c, c), g), g, h);
+    }
+
+    EdPoint joined(Fe e, Fe f, Fe g, Fe h) {
+        EdPoint r;
+        r.x = try X25519::mul(e, f); r.y = try X25519::mul(g, h);
+        r.z = try X25519::mul(f, g); r.t = try X25519::mul(e, h);
+        return r;
+    }
+
+    EdPoint few[2][16];                 // 0 to 15 times each of the two points being multiplied
+
+    // a times p, and b times q if `both`. The numbers are 32 bytes, lowest first.
+    EdPoint times(const byte[] a, EdPoint p, const byte[] b, EdPoint q, bool both) {
+        EdPoint sum;
+        sum.y.v[0] = 1; sum.z.v[0] = 1;
+        few[0][0] = sum; few[1][0] = sum;
+        for (int i = 1; i < 16; i++) {
+            try few[0][i] = try plus(try few[0][i - 1], p);
+            if (both) { try few[1][i] = try plus(try few[1][i - 1], q); }
+        }
+        for (int i = 63; i >= 0; i--) {
+            for (int j = 0; j < 4; j++) { sum = try twice(sum); }
+            sum = try plus(sum, try few[0][(a[i >> 1] >> ((i & 1) * 4)) & 15]);
+            if (both) { sum = try plus(sum, try few[1][(b[i >> 1] >> ((i & 1) * 4)) & 15]); }
+        }
+        return sum;
+    }
+
+    // A point as 32 bytes: y, and in the highest bit whether x is odd.
+    void pack(EdPoint p, byte[] dst) {
+        Fe one = try X25519::invert(p.z);
+        byte x[32];
+        try X25519::store(try X25519::mul(p.x, one), x);
+        try X25519::store(try X25519::mul(p.y, one), dst);
+        try dst[31] = (byte)(dst[31] | ((x[0] & 1) << 7));
+    }
+
+    bool zero(Fe a) {
+        byte b[32]; int any = 0;
+        try X25519::store(a, b);
+        for (int i = 0; i < 32; i++) { any |= try b[i]; }
+        return any == 0;
+    }
+
+    // The point with this y whose x is odd or not. Fails with BadSignature if there is none.
+    EdPoint point(Fe y, int odd) {
+        EdPoint p; Fe one;
+        one.v[0] = 1;
+        p.y = y; p.z = one;
+        Fe yy = try X25519::sq(y);
+        Fe u = try X25519::sub(yy, one); Fe v = try X25519::add(try X25519::mul(yy, d), one);
+        Fe v3 = try X25519::mul(try X25519::sq(v), v);
+        Fe uv7 = try X25519::mul(try X25519::mul(try X25519::sq(v3), v), u);
+        Fe power = try X25519::mul(try X25519::sq_n(try X25519::most(uv7), 2), uv7);     // uv7 to the (p - 5) / 8
+        Fe x = try X25519::mul(try X25519::mul(power, v3), u);
+        Fe check = try X25519::mul(try X25519::sq(x), v);
+        if (!(try zero(try X25519::sub(check, u)))) {
+            if (!(try zero(try X25519::add(check, u)))) { fail BadSignature; }
+            x = try X25519::mul(x, root);
+        }
+        byte b[32]; Fe none;
+        try X25519::store(x, b);
+        if ((b[0] & 1) != odd) { x = try X25519::sub(none, x); }
+        p.x = x; p.t = try X25519::mul(x, y);
+        return p;
+    }
+
+    // Any number of 64 digits of 8 bits, lowest first, modulo the 2^252 + ... points there are.
+    void reduce(long[] x, byte[] dst) {
+        long many[] = { 0xedL, 0xd3L, 0xf5L, 0x5cL, 0x1aL, 0x63L, 0x12L, 0x58L, 0xd6L, 0x9cL, 0xf7L, 0xa2L, 0xdeL, 0xf9L, 0xdeL, 0x14L,
+            0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0x10L };
+        for (int i = 63; i >= 32; i--) {
+            long c = 0; long top = try x[i];
+            for (int j = i - 32; j < i - 12; j++) {
+                try x[j] += c - 16 * top * many[j - (i - 32)];
+                c = (try x[j] + 128) >> 8;
+                try x[j] -= c << 8;
+            }
+            try x[i - 12] += c;
+            try x[i] = 0;
+        }
+        long c = 0; long top = try x[31] >> 4;
+        for (int j = 0; j < 32; j++) { try x[j] += c - top * many[j]; c = try x[j] >> 8; try x[j] = x[j] & 255; }
+        for (int j = 0; j < 32; j++) { try x[j] -= c * many[j]; }
+        for (int j = 0; j < 32; j++) {
+            if (j < 31) { try x[j + 1] += x[j] >> 8; }
+            try dst[j] = (byte)(int)x[j];
+        }
+    }
+
+    // The hash of up to two pieces of 32 bytes and a text, as a number of points.
+    void number(const byte[] first, int first_at, const byte[] second, const byte[] src, int from, int n, byte[] dst) {
+        byte digest[64]; long x[64];
+        Hash h = try Sha::add(try Sha::start(SHA512), first, first_at, 32);
+        h = try Sha::add(try Sha::add(h, second, 0, 32), src, from, n);
+        try Sha::finish(h, digest, 0);
+        for (int i = 0; i < 64; i++) { try x[i] = try digest[i]; }
+        try reduce(x, dst);
+    }
+
+    pub void sign(const byte[] secret, const byte[] src, int from, int n, byte[] sig, int at) {
+        if (!made) { try make(); }
+        byte a[32]; byte key[32]; byte once[32]; byte spot[32]; byte h[32]; byte some[64]; long x[64];
+        copy(a, secret);
+        a[0] = (byte)(a[0] & 248); a[31] = (byte)(a[31] & 127 | 64);
+        EdPoint none;
+        try pack(try times(a, base, a, none, false), key);
+
+        // the number used once: from the secret, the text and chance, so that no single one of them has to be good
+        byte label[32]; fill(label, 255); label[0] = 254;
+        byte digest[64];
+        try System::random(some, 0, 64);
+        Hash s = try Sha::add(try Sha::start(SHA512), label, 0, 32);
+        s = try Sha::add(try Sha::add(try Sha::add(s, a, 0, 32), src, from, n), some, 0, 64);
+        try Sha::finish(s, digest, 0);
+        for (int i = 0; i < 64; i++) { try x[i] = try digest[i]; }
+        try reduce(x, once);
+
+        try pack(try times(once, base, a, none, false), spot);
+        try number(spot, 0, key, src, from, n, h);
+        for (int i = 0; i < 64; i++) { try x[i] = i < 32 ? try once[i] : 0; }
+        for (int i = 0; i < 32; i++) { for (int j = 0; j < 32; j++) { try x[i + j] += (long)(h[i] * a[j]); } }
+        byte rest[32];
+        try reduce(x, rest);
+        try Bytes::move(sig, at, spot, 0, 32); try Bytes::move(sig, at + 32, rest, 0, 32);
+        try sig[at + 63] = (byte)(sig[at + 63] | (key[31] & 128));        // which of the two points with that key's u it is
+        fill(a, 0); fill(once, 0);
+    }
+
+    pub bool verify(const byte[] public, int key_at, const byte[] src, int from, int n, const byte[] sig, int at) {
+        if (!made) { try make(); }
+        byte rest[32]; byte key[32]; byte h[32]; byte spot[32];
+        try Bytes::move(rest, 0, sig, at + 32, 32);
+        int odd = rest[31] >> 7;
+        rest[31] = (byte)(rest[31] & 127);
+        if ((rest[31] & 0x60) != 0) { return false; }
+        Fe u = try X25519::load(public, key_at); Fe one; Fe none;
+        one.v[0] = 1;
+        Fe y = try X25519::mul(try X25519::sub(u, one), try X25519::invert(try X25519::add(u, one)));
+        EdPoint a;
+        a = point(y, odd) catch (e) { if (e == BadSignature) { return false; } fail e; }
+        try X25519::store(y, key);
+        key[31] = (byte)(key[31] | (odd << 7));
+        try number(sig, at, key, src, from, n, h);
+        a.x = try X25519::sub(none, a.x); a.t = try X25519::sub(none, a.t);
+        try pack(try times(rest, base, h, a, true), spot);
+        return try Bytes::same(spot, 0, sig, at, 32);
+    }
+}

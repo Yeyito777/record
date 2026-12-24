@@ -53,7 +53,7 @@ module Test {
     void gcm() {
         byte tag[16];
         try part(a);
-        GcmKey k = try Gcm::key(a, 0);
+        GcmKey k = kind == 8 ? try Gcm::key(a, 0) : try Gcm::key256(a, 0);
         try part(d);
         int nx = try part(b); int n = try part(c); int w = try part(want);
         for (int i = 0; i < n; i++) { try got[i] = try c[i]; }
@@ -72,6 +72,51 @@ module Test {
         try check(n, n);
     }
 
+    // In one go and in pieces, there and back, and padding that is none.
+    void cbc() {
+        byte iv[16]; byte iv2[16];
+        int nk = try part(a); try part(iv); int n = try part(c); int w = try part(want);
+        AesKey k = try Aes::key(a, 0, nk);
+        try check(try Aes::seal(k, iv, c, 0, n, got, 0), w);
+        for (int i = 0; i < w; i++) { try d[i] = try got[i]; }
+        copy(iv2, iv);
+        int did = 0;
+        while (did < w) { int m = w - did < 48 ? w - did : 48; try Aes::less(k, iv2, d, did, m); did += m; }
+        int back = w - try Aes::padding(d, w);
+        copy(iv2, iv);
+        for (int i = back; i < w; i++) { try d[i] = (byte)(w - n); }
+        did = 0;
+        while (did < w) { int m = w - did < 32 ? w - did : 32; try Aes::more(k, iv2, d, did, m); did += m; }
+        for (int i = 0; i < w; i++) { try got[i] = try d[i]; }
+        try check(w, w);
+        for (int i = 0; i < n; i++) { try want[i] = try c[i]; }
+        int m = try Aes::open(k, iv, d, 0, w, got, 0);
+        try check(m, n);
+    }
+
+    void mac() {
+        int k = try part(a); int n = try part(b); int w = try part(want);
+        Mac m = try Hmac::start(SHA512, a, k);
+        for (int i = 0; i < n; i += 100) { m = try Hmac::add(m, b, i, n - i < 100 ? n - i : 100); }
+        try check(try Hmac::finish(m, got, 0), w);
+    }
+
+    // A signature of curve25519-js (theirs), what it says of a changed one, and one of ours.
+    void signed() {
+        byte half[32]; byte sig[64];
+        try part(a); try part(b); int n = try part(c); try part(sig);
+        try X25519::open_half(a, half);
+        for (int i = 0; i < 32; i++) { try want[i] = try b[i]; try got[i] = try half[i]; }
+        try check(32, 32);
+        try yes(try XEdDSA::verify(b, 0, c, 0, n, sig, 0), "their signature");
+        try sig[rand() & 63] += 1;
+        try yes(!(try XEdDSA::verify(b, 0, c, 0, n, sig, 0)), "a changed one is seen");
+        try XEdDSA::sign(a, c, 0, n, sig, 0);
+        try yes(try XEdDSA::verify(b, 0, c, 0, n, sig, 0), "our signature");
+        if (n > 0) { try c[0] = (byte)(c[0] ^ 1); try yes(!(try XEdDSA::verify(b, 0, c, 0, n, sig, 0)), "a changed text is seen"); try c[0] = (byte)(c[0] ^ 1); }
+    }
+    void yes(bool ok, const byte[] what) { if (ok) { good++; } else { bad++; print("WRONG:", what); } }
+
     void one() {
         if (kind <= 4) { try sha(kind == 1 ? SHA256 : kind == 2 ? SHA384 : kind == 3 ? SHA512 : SHA1); }
         else if (kind == 5) {
@@ -79,7 +124,10 @@ module Test {
             try Hmac::of(a, k, b, 0, n, got, 0);
             try check(32, w);
         } else if (kind == 6) { try aead(); }
-        else if (kind == 8) { try gcm(); }
+        else if (kind == 8 || kind == 10) { try gcm(); }
+        else if (kind == 11) { try cbc(); }
+        else if (kind == 13) { try mac(); }
+        else if (kind == 14) { try signed(); }
         else if (kind == 9) {
             int key[8]; int nonce[4]; int k[8];
             try part(a); try part(b); try part(want);

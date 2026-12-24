@@ -2,6 +2,7 @@
 // the same 32 secret ones.
 //
 //     X25519::open_half(secret, public)          the 32 bytes to send, from 32 random ones
+//     X25519::pair(secret, public)               a new pair, 32 bytes each
 //     X25519::shared(secret, theirs, at, out)    the secret both sides now have
 //
 // Numbers modulo 2^255 - 19 are ten digits of 26 and 25 bits in turn, which
@@ -12,7 +13,7 @@ error BadKey;
 struct Fe { long v[10]; }
 
 module X25519 {
-    Fe mul(Fe a, Fe b) {
+    pub Fe mul(Fe a, Fe b) {
         long a0 = a.v[0]; long a1 = a.v[1]; long a2 = a.v[2]; long a3 = a.v[3]; long a4 = a.v[4];
         long a5 = a.v[5]; long a6 = a.v[6]; long a7 = a.v[7]; long a8 = a.v[8]; long a9 = a.v[9];
         long b0 = b.v[0]; long b1 = b.v[1]; long b2 = b.v[2]; long b3 = b.v[3]; long b4 = b.v[4];
@@ -40,7 +41,7 @@ module X25519 {
         return r;
     }
 
-    Fe sq(Fe a) {
+    pub Fe sq(Fe a) {
         long a0 = a.v[0]; long a1 = a.v[1]; long a2 = a.v[2]; long a3 = a.v[3]; long a4 = a.v[4];
         long a5 = a.v[5]; long a6 = a.v[6]; long a7 = a.v[7]; long a8 = a.v[8]; long a9 = a.v[9];
         long h0 = a0 * a0 + a1 * a9 * 76 + a2 * a8 * 38 + a3 * a7 * 76 + a4 * a6 * 38 + a5 * a5 * 38;
@@ -66,12 +67,19 @@ module X25519 {
         return r;
     }
 
-    Fe sq_n(Fe a, int n) { for (int i = 0; i < n; i++) { a = try sq(a); } return a; }
-    Fe add(Fe a, Fe b) { for (int i = 0; i < 10; i++) { try a.v[i] += b.v[i]; } return a; }
-    Fe sub(Fe a, Fe b) { for (int i = 0; i < 10; i++) { try a.v[i] -= b.v[i]; } return a; }
+    pub Fe sq_n(Fe a, int n) { for (int i = 0; i < n; i++) { a = try sq(a); } return a; }
+    pub Fe add(Fe a, Fe b) { for (int i = 0; i < 10; i++) { try a.v[i] += b.v[i]; } return a; }
+    pub Fe sub(Fe a, Fe b) { for (int i = 0; i < 10; i++) { try a.v[i] -= b.v[i]; } return a; }
 
     // a to the power 2^255 - 21, which is 1 / a.
-    Fe invert(Fe a) {
+    pub Fe invert(Fe a) {
+        Fe a2 = try sq(a);
+        Fe a11 = try mul(try mul(try sq_n(a2, 2), a), a2);
+        return try mul(try sq_n(try most(a), 5), a11);
+    }
+
+    // a to the power 2^250 - 1.
+    pub Fe most(Fe a) {
         Fe a2 = try sq(a);
         Fe a9 = try mul(try sq_n(a2, 2), a);
         Fe a11 = try mul(a9, a2);
@@ -82,13 +90,12 @@ module X25519 {
         Fe e50 = try mul(try sq_n(e40, 10), e10);
         Fe e100 = try mul(try sq_n(e50, 50), e50);
         Fe e200 = try mul(try sq_n(e100, 100), e100);
-        Fe e250 = try mul(try sq_n(e200, 50), e50);
-        return try mul(try sq_n(e250, 5), a11);
+        return try mul(try sq_n(e200, 50), e50);
     }
 
     int width(int i) { return 26 - (i & 1); }
 
-    Fe load(const byte[] src, int from) {
+    pub Fe load(const byte[] src, int from) {
         Fe r;
         int bit = 0;
         for (int i = 0; i < 10; i++) {
@@ -104,7 +111,7 @@ module X25519 {
         return r;
     }
 
-    void store(Fe a, byte[] dst) {
+    pub void store(Fe a, byte[] dst) {
         // the one answer between 0 and 2^255 - 20
         long q = (a.v[9] * 19 + (1L << 24)) >> 25;
         for (int i = 0; i < 10; i++) { q = (try a.v[i] + q) >> try width(i); }
@@ -167,5 +174,10 @@ module X25519 {
         byte nine[32];
         nine[0] = 9;
         try shared(secret, nine, 0, public);
+    }
+
+    pub void pair(byte[] secret, byte[] public) {
+        try System::random(secret, 0, 32);
+        try open_half(secret, public);
     }
 }

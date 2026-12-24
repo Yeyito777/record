@@ -1,4 +1,4 @@
-// Hashes: SHA-1, SHA-256, SHA-384 and SHA-512, and HMAC and HKDF over SHA-256.
+// Hashes: SHA-1, SHA-256, SHA-384 and SHA-512, and further down HMAC and HKDF.
 //
 //     Hash h = try Sha::start(SHA256);
 //     h = try Sha::add(h, data, from, n);       // as often as there is data
@@ -166,7 +166,7 @@ module Sha {
         return did;
     }
 
-    int block_size(HashKind kind) { return kind == SHA384 || kind == SHA512 ? 128 : 64; }
+    pub int block_size(HashKind kind) { return kind == SHA384 || kind == SHA512 ? 128 : 64; }
 
     pub Hash add(Hash s, const byte[] src, int from, int n) {
         int whole = try block_size(s.kind);
@@ -212,23 +212,38 @@ module Sha {
     }
 }
 
-// HMAC and HKDF, always over SHA-256.
+// HMAC over any of the hashes, and HKDF over SHA-256.
+//
+//     Hmac::of(key, nkey, src, from, n, dst, at)                      32 bytes, over SHA-256
+//     Mac m = try Hmac::start(SHA512, key, nkey);                     the same in pieces
+//     m = try Hmac::add(m, src, from, n); ...
+//     try Hmac::finish(m, dst, at);
+//     Hmac::hkdf(salt, nsalt, key, nkey, info, dst, n)                extract and expand; info is text
+struct Mac { Hash inner; byte outer[128]; }
+
 module Hmac {
+    pub Mac start(HashKind kind, const byte[] key, int nkey) {
+        Mac m;
+        int whole = try Sha::block_size(kind);
+        if (nkey > whole) { try Sha::of(kind, key, 0, nkey, m.outer, 0); }
+        else { for (int i = 0; i < nkey; i++) { try m.outer[i] = try key[i]; } }
+        for (int i = 0; i < whole; i++) { try m.outer[i] = (byte)(m.outer[i] ^ 0x36); }
+        m.inner = try Sha::add(try Sha::start(kind), m.outer, 0, whole);
+        for (int i = 0; i < whole; i++) { try m.outer[i] = (byte)(m.outer[i] ^ 0x36 ^ 0x5c); }
+        return m;
+    }
+
+    pub Mac add(Mac m, const byte[] src, int from, int n) { m.inner = try Sha::add(m.inner, src, from, n); return m; }
+
+    pub int finish(Mac m, byte[] dst, int at) {
+        byte sum[64];
+        int n = try Sha::finish(m.inner, sum, 0);
+        Hash s = try Sha::add(try Sha::start(m.inner.kind), m.outer, 0, try Sha::block_size(m.inner.kind));
+        return try Sha::finish(try Sha::add(s, sum, 0, n), dst, at);
+    }
+
     pub void of(const byte[] key, int nkey, const byte[] src, int from, int n, byte[] dst, int at) {
-        byte pad[64];
-        if (nkey > 64) { try Sha::of(SHA256, key, 0, nkey, pad, 0); }
-        else { for (int i = 0; i < nkey; i++) { try pad[i] = try key[i]; } }
-        for (int i = 0; i < 64; i++) { try pad[i] = (byte)(pad[i] ^ 0x36); }
-        Hash s = try Sha::start(SHA256);
-        s = try Sha::add(s, pad, 0, 64);
-        s = try Sha::add(s, src, from, n);
-        byte inner[32];
-        try Sha::finish(s, inner, 0);
-        for (int i = 0; i < 64; i++) { try pad[i] = (byte)(pad[i] ^ 0x36 ^ 0x5c); }
-        s = try Sha::start(SHA256);
-        s = try Sha::add(s, pad, 0, 64);
-        s = try Sha::add(s, inner, 0, 32);
-        try Sha::finish(s, dst, at);
+        try finish(try add(try start(SHA256, key, nkey), src, from, n), dst, at);
     }
 
     // HKDF-Extract: both inputs may be empty.
@@ -236,14 +251,24 @@ module Hmac {
         try of(salt, nsalt, key, 0, nkey, dst, 0);
     }
 
-    // HKDF-Expand, for the up to 32 bytes this program ever asks for at once.
+    // HKDF-Expand, for up to 8160 bytes.
     pub void expand(const byte[] key, const byte[] info, int ninfo, byte[] dst, int n) {
-        byte text[1024];
-        byte out[32];
-        if (n > 32) { fail TooBig; }
-        for (int i = 0; i < ninfo; i++) { try text[i] = try info[i]; }
-        try text[ninfo] = 1;
-        try of(key, 32, text, 0, ninfo + 1, out, 0);
-        for (int i = 0; i < n; i++) { try dst[i] = try out[i]; }
+        if (n > 8160) { fail TooBig; }
+        byte last[33];                              // the piece before and, behind it, the number of this one
+        Mac keyed = try start(SHA256, key, 32);
+        for (int at = 0; at < n; at += 32) {
+            last[32]++;
+            Mac m = keyed;
+            if (at > 0) { m = try add(m, last, 0, 32); }
+            m = try add(try add(m, info, 0, ninfo), last, 32, 1);
+            try finish(m, last, 0);
+            for (int i = 0; i < 32 && at + i < n; i++) { try dst[at + i] = try last[i]; }
+        }
+    }
+
+    pub void hkdf(const byte[] salt, int nsalt, const byte[] key, int nkey, const byte[] info, byte[] dst, int n) {
+        byte middle[32];
+        try extract(salt, nsalt, key, nkey, middle);
+        try expand(middle, info, try Bytes::length(info), dst, n);
     }
 }
