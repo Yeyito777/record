@@ -1,0 +1,73 @@
+// WhatsApp among the chat services of the screen (discord/services.cbang), and its window for linking an account.
+// The connection itself is Cable, in ../whatsapp.
+module WhatsApp : Services(10) {
+    Home which() { return HOME_WHATSAPP; }
+    void name(byte[] dst) { copy(dst, "WhatsApp"); }
+    void letters(byte[] dst) { copy(dst, "WA"); }
+    bool on() { return try Config::yes("providers.whatsapp", true); }
+    bool coming() { return try Cable::busy(); }
+    pub bool state(byte[] dst) {
+        switch (Cable::state) {
+            case CABLE_VERSION: copy(dst, "Connecting WhatsApp…");
+            case CABLE_JOINING: copy(dst, "Connecting WhatsApp…");
+            case CABLE_WAITING: copy(dst, "Reconnecting WhatsApp…");
+            case CABLE_LOGGED_OUT: { copy(dst, "WhatsApp logged out · /logout whatsapp, then /login whatsapp"); return true; }
+            case CABLE_REPLACED: { copy(dst, "WhatsApp session replaced · /logout whatsapp, then /login whatsapp"); return true; }
+            default: { }
+        }
+        return false;
+    }
+    long me() { return 0; }
+
+    bool begun; CableState was;
+    void step() {
+        if (!begun) {
+            if (Hosts::port < 0 || !try on()) { return; }
+            begun = true;
+            if (Hosts::port > 0 && Hosts::whatsapp == 0) {          // ./demo
+                byte key[64]; int n = try Config::text("test.whatsapp_key", key);
+                Hosts::whatsapp = try Config::number("test.whatsapp", 0); try Base64::decode(key, 0, n, Noise::root, 0);
+            }
+            try Cable::join();
+        }
+        try Cable::step();
+        if (Cable::state == was) { return; }
+        was = Cable::state; try App::redraw();
+        if (LinkWindow::shown) { return; }
+        if (was == CABLE_LOGGED_OUT) { try App::tell("WhatsApp logged this linked device out. Run /logout whatsapp, then log in again.", TONE_WARNING); }
+        if (was == CABLE_REPLACED) { try App::tell("WhatsApp was opened by another client and this session was replaced.", TONE_WARNING); }
+    }
+
+    void login(const byte[] rest, int n) {
+        if (Cable::state == CABLE_LOGGED_OUT || Cable::state == CABLE_REPLACED) { try Cable::leave(); }
+        begun = true;
+        try Cable::link();
+        try LinkWindow::open_it();
+    }
+    void logout() {
+        LinkWindow::shown = false;
+        try Cable::leave();
+        try App::tell("WhatsApp disconnected.", TONE_GOOD);
+    }
+    void refresh() { }
+    void turn(bool yes) { LinkWindow::shown = false; if (yes) { begun = false; } else { try Cable::stop(); } }
+
+    // The chats are not there yet.
+    void ask(Channel@ c, CallKind what, Message@ m) { }
+    bool may_send(Channel@ c, int n, int files, byte[] why) { copy(why, "WhatsApp is not connected."); return false; }
+    void post(Message@ m) { }
+    void dropped(Message@ m) { }
+    void edit(Message@ m, const byte[] words, int n, int before) { try Store::drop(before); }
+    void delete(Channel@ c, long id, int before) { try Store::drop(before); }
+    void react(Message@ m, const byte[] emoji, int n, bool yes) { }
+    void read(Channel@ c) { }
+    void typing(Channel@ c) { }
+    void mute(Channel@ c, bool yes) { }
+    void fetch(Fetch@ f) { try Fetches::failed(f, "WhatsApp is not connected.", false); }
+}
+
+module WhatsAppWork : Works(60) {
+    void begin() { }
+    void step() { }
+    int due() { return try Cable::due(); }
+}

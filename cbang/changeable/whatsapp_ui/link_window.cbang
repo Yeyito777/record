@@ -1,0 +1,97 @@
+// The window of /login whatsapp: the QR code to scan, and how far it is. Esc gives it up.
+module LinkWindow : Overlays(30) {
+    pub bool shown; bool fresh;                     // fresh: there was no account when it was opened
+    int made; int until;                            // the code that Qr has; when the window goes once we are connected
+
+    pub void open_it() { shown = true; fresh = Linked::jid[0] == 0; made = -1; until = 0; try App::redraw(); }
+
+    bool open() {
+        if (shown && Cable::state == CABLE_ON) {
+            if (until == 0) { until = time_ms() + 900; }
+            if (time_ms() - until >= 0) { shown = false; try App::redraw(); } else { try App::again(until - time_ms()); }
+        }
+        return shown;
+    }
+    void key(Input e) {
+        if (e.kind != IN_KEY || e.key != Keys::ESCAPE || e.phase == KEY_UP) { return; }
+        shown = false;
+        if (fresh && Cable::state != CABLE_ON) { try Cable::forget(); }        // what was begun is thrown away
+    }
+    void mouse(Input e, Hit h) { }
+
+    // ---- drawing ----
+
+    int top; int left; int wide; int row;
+    void box(Rect s, int h, int w) {
+        Pen p = try Theme::on(Theme::accent, Theme::side);
+        top = s.row + (s.h - h) / 2; left = s.col + (s.w - w) / 2; wide = w; row = top + 1;
+        try Screen::block(top, left, h, w, try Theme::on(Theme::text, Theme::side));
+        try Screen::repeat(top, left + 1, 0x2500, w - 2, p); try Screen::repeat(top + h - 1, left + 1, 0x2500, w - 2, p);
+        for (int y = top + 1; y < top + h - 1; y++) { try Screen::cell(y, left, 0x2502, 1, p); try Screen::cell(y, left + w - 1, 0x2502, 1, p); }
+        try Screen::cell(top, left, 0x256d, 1, p); try Screen::cell(top, left + w - 1, 0x256e, 1, p); try Screen::cell(top + h - 1, left, 0x2570, 1, p); try Screen::cell(top + h - 1, left + w - 1, 0x256f, 1, p);
+    }
+    // One line in the middle.
+    void line(const byte[] words, int color) {
+        int n = try Bytes::length(words); int w = try Width::of(words, 0, n); int room = wide - 4;
+        try Screen::short_text(row, left + 2 + (w < room ? (room - w) / 2 : 0), words, 0, n, room, try Theme::on(color, Theme::side));
+        row++;
+    }
+
+    void draw(Rect s, Rect chat, int prompt_row) {
+        if (Cable::code[0] != 0) { try code(s); return; }
+        byte more[128]; int color = Theme::accent; int sign = 0x25cc; byte head[64];
+        switch (Cable::state) {
+            case CABLE_ON: { copy(head, "WhatsApp connected"); color = Theme::success; sign = 0x2713; }
+            case CABLE_LOGGED_OUT: { copy(head, "Could not connect WhatsApp"); copy(more, "WhatsApp logged this linked device out."); color = Theme::wrong; sign = '!'; }
+            case CABLE_REPLACED: { copy(head, "Could not connect WhatsApp"); copy(more, "This linked-device session was replaced."); color = Theme::wrong; sign = '!'; }
+            case CABLE_VERSION: copy(head, "Starting WhatsApp");
+            default: copy(head, "Connecting to WhatsApp");
+        }
+        if (Cable::scanned && color == Theme::accent) { fill(head, 0); copy(head, "QR code scanned"); copy(more, "Linking this device to your account…"); sign = 0x25cf; }
+        if (Cable::state == CABLE_WAITING && Cable::next - time_ms() > 0) {
+            int seconds = (Cable::next - time_ms() + 999) / 1000;
+            fill(more, 0); int n = try Bytes::put_number(more, try Bytes::put(more, 0, "Retrying in "), seconds); try Bytes::put(more, n, seconds == 1 ? " second…" : " seconds…");
+            try App::again(200);
+        }
+        try box(s, s.h < 9 ? s.h : 9, s.w - 4 < 60 ? s.w - 4 : 60);
+        row++;
+        if (color == Theme::accent && sign == 0x25cc) { try App::spinner(row, left + wide / 2 - 1, try Theme::on(color, Theme::side)); }
+        else { try Screen::cell(row, left + wide / 2 - 1, sign, 1, try Theme::on(color, Theme::side)); }
+        row += 2;
+        try line(head, color);
+        try line(more, color == Theme::wrong ? Theme::wrong : Theme::text);
+    }
+
+    // Two of its dots, one above the other, are a character: as large as there is room for, never cut.
+    void code(Rect s) {
+        if (made != Cable::codes_shown) { made = Cable::codes_shown; try Qr::make(Cable::code, try Bytes::length(Cable::code)); }
+        int side = Qr::size + 8; int w = s.w - 10; int h = s.h - 8;
+        int scale = try w / side; int other = try h * 2 / side;
+        if (other < scale) { scale = other; }
+        if (scale > 0 && (side * scale + 1) / 2 > h) { scale--; }
+        if (scale < 1) {
+            byte words[64]; int n = try Bytes::put_number(words, try Bytes::put(words, 0, "It needs "), side + 10); n = try Bytes::put_number(words, try Bytes::put(words, n, " × "), (side + 1) / 2 + 8); try Bytes::put(words, n, ".");
+            byte now[64]; n = try Bytes::put_number(now, try Bytes::put(now, 0, "This is "), s.w); n = try Bytes::put_number(now, try Bytes::put(now, n, " × "), s.h); try Bytes::put(now, n, ".");
+            try box(s, s.h < 7 ? s.h : 7, s.w - 4 < 46 ? s.w - 4 : 46); row++;
+            try line("Terminal too small for the QR code", Theme::warning); try line(words, Theme::text); try line(now, Theme::muted);
+            return;
+        }
+        int dots = side * scale; int rows = (dots + 1) / 2;
+        try box(s, rows + 6, dots + 6 > 60 ? dots + 6 : 60);
+        row++;
+        try line("WhatsApp · Scan QR code", Theme::accent);
+        try line("WhatsApp → Settings → Linked devices", Theme::text);
+        Pen p; p.fg = Screen::PALETTE; p.bg = Screen::PALETTE | 15;       // black on white in every theme, or phones cannot read it
+        int from = left + (wide - dots) / 2;
+        for (int y = 0; y < rows; y++) {
+            for (int x = 0; x < dots; x++) {
+                bool a = try dark(y * 2, x, scale); bool b = try dark(y * 2 + 1, x, scale);
+                try Screen::cell(row + y, from + x, a && b ? 0x2588 : a ? 0x2580 : b ? 0x2584 : ' ', 1, p);
+            }
+        }
+    }
+    bool dark(int y, int x, int scale) {
+        y = try y / scale - 4; x = try x / scale - 4;
+        return y >= 0 && x >= 0 && y < Qr::size && x < Qr::size && try Qr::dark(y, x);
+    }
+}

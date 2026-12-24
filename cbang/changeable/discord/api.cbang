@@ -36,10 +36,12 @@ const int LINES = 4;
 error NotSaid;
 module Hosts {
     pub byte via[256]; pub int port = -1;   // 0: Discord itself. -1: not said yet, so nothing is sent; also after a swap that lost it
+    pub int whatsapp;                   // in a test: the port of the fake WhatsApp, 0 if it is the same
     pub byte token[256];                // the account's; never printed
+    int port_for(const byte[] host) { return whatsapp != 0 && try Bytes::has(host, len(host), "whatsapp.") ? whatsapp : port; }
     pub Http@ open(const byte[] host) {
         if (port < 0) { fail NotSaid; }
-        if (port != 0) { return try Web::open_via(host, via, port); }
+        if (port != 0) { return try Web::open_via(host, via, try port_for(host)); }
         return try Web::open(host);
     }
     pub Socket@ socket(const byte[] host, int at, const byte[] path, const byte[] headers) {     // at: the port, mostly 443
@@ -50,7 +52,7 @@ module Hosts {
     // With the whole request given: see Ws::open_as.
     pub Socket@ socket_as(const byte[] host, const byte[] before, const byte[] after) {
         if (port < 0) { fail NotSaid; }
-        if (port != 0) { return try Ws::open_as(host, via, port, before, after); }
+        if (port != 0) { return try Ws::open_as(host, via, try port_for(host), before, after); }
         return try Ws::open_as(host, host, 443, before, after);
     }
 }

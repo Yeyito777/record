@@ -1,0 +1,18 @@
+// The same QR codes as the package `qrcode` makes.
+module Test {
+    byte all[2000000]; byte one[3000]; int at; int good; int bad;
+    pub void begin() { try asset_read("codes.bin", all); }
+    pub void step() {
+        int n = try get_int(all, at);
+        if (n < 0) { print("qr:", good, "right,", bad, "wrong"); quit(); return; }
+        copy(one, 0, all, at + 4, n); at += 4 + n;
+        int size = try get_int(all, at); at += 4;
+        try Qr::make(one, n);
+        int wrong = 0;
+        for (int i = 0; i < size * size && Qr::size == size; i++) { if (try Qr::dark(i / size, i % size) != (try all[at + i] != 0)) { wrong++; } }
+        at += size * size;
+        if (wrong == 0 && Qr::size == size) { good++; } else { bad++; print("WRONG:", n, "bytes,", Qr::size, "for", size, "and", wrong, "dots"); }
+    }
+}
+void init() { try Test::begin(); }
+void tick() { Test::step() catch (e) { print("qr: stopped", e); quit(); } }

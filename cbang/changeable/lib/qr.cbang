@@ -1,0 +1,175 @@
+// QR codes, of bytes, with error correction M (15 % of it may be unreadable). Of the eight masks it takes the one
+// the package `qrcode` would, so that both draw the same.
+//
+//     try Qr::make(src, n);
+//     for each row and col below Qr::size: bool dark = try Qr::dark(row, col);
+module Qr {
+    const int MOST = 177;
+    pub int size;
+    byte dots[MOST * MOST]; byte fixed[MOST * MOST];            // rows of `size`; fixed: no place for data
+    byte bits[4096]; int nbits; byte words[4096]; int nwords;
+    byte logs[256]; byte powers[512];
+
+    pub bool dark(int row, int col) { return try dots[row * size + col] != 0; }
+
+    void put(int v, int n) { for (int i = n - 1; i >= 0; i--) { try bits[nbits >> 3] = (byte)(bits[nbits >> 3] | (v >> i & 1) << 7 - (nbits & 7)); nbits++; } }
+    void set(int row, int col, bool on) { int at = row * size + col; try dots[at] = on ? (byte)1 : (byte)0; try fixed[at] = 1; }
+
+    pub void make(const byte[] src, int n) {
+        int blocks_of[] = { 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49 };
+        int extra_of[] = { 10, 16, 26, 36, 48, 64, 72, 88, 110, 130, 150, 176, 198, 216, 240, 280, 308, 338, 364, 416, 442, 476, 504, 560, 588, 644, 700, 728, 784, 812, 868, 924, 980, 1036, 1064, 1120, 1204, 1260, 1316, 1372 };
+        int version = 0; int all = 0; int data = 0;
+        while (true) {
+            version++;
+            if (version > 40) { fail TooBig; }
+            all = (16 * version + 128) * version + 64;
+            if (version > 1) { int marks = version / 7 + 2; all -= (25 * marks - 10) * marks - 55; if (version > 6) { all -= 36; } }
+            all = all / 8; data = all - try extra_of[version - 1];
+            if (12 + (version < 10 ? 0 : 8) + n * 8 <= data * 8) { break; }
+        }
+        fill(bits, 0); nbits = 0;
+        try put(4, 4); try put(n, version < 10 ? 8 : 16);
+        for (int i = 0; i < n; i++) { try put(try src[i], 8); }
+        nbits = nbits + 4 + 7 & ~7;
+        if (nbits > data * 8) { nbits = data * 8; }
+        for (int i = 0; nbits < data * 8; i++) { try put((i & 1) != 0 ? 0x11 : 0xec, 8); }
+        try correct(all, data, try blocks_of[version - 1]);
+
+        size = 17 + 4 * version; fill(dots, 0); fill(fixed, 0);
+        try frame(version); try format(0);                      // its place is taken before the data comes
+        try lay();
+        int best = 0; int least = 0x7fffffff;
+        for (int mask = 0; mask < 8; mask++) {
+            try format(mask); try turn(mask);
+            int bad = try penalty();
+            try turn(mask);
+            if (bad < least) { least = bad; best = mask; }
+        }
+        try format(best); try turn(best);
+    }
+
+    // The data is cut into blocks; each gets its own words of correction, and all are dealt out in turn.
+    void correct(int all, int data, int blocks) {
+        int v = 1;
+        for (int i = 0; i < 255; i++) { try powers[i] = (byte)v; try powers[i + 255] = (byte)v; try logs[v] = (byte)i; v = v << 1; if (v > 255) { v = v ^ 0x11d; } }
+        int short_one = try data / blocks; int longer = try all % blocks; int many = (try all / blocks) - short_one;
+        byte by[128]; by[0] = 1;                                // the polynomial with the first `many` powers of 2 as its zeros, highest first
+        for (int k = 0; k < many; k++) { for (int i = k + 1; i > 0; i--) { try by[i] = (byte)(by[i] ^ try times(try by[i - 1], k)); } }
+        nwords = all; int from = 0;
+        for (int b = 0; b < blocks; b++) {
+            int n = b < blocks - longer ? short_one : short_one + 1;
+            byte rest[128];
+            for (int i = 0; i < n; i++) {
+                int word = try bits[from + i]; int lead = word ^ rest[0];
+                try words[i < short_one ? i * blocks + b : short_one * blocks + b - (blocks - longer)] = (byte)word;
+                for (int k = 0; k + 1 < many; k++) { try rest[k] = rest[k + 1]; }
+                try rest[many - 1] = 0;
+                if (lead != 0) { int at = try logs[lead]; for (int k = 0; k < many; k++) { try rest[k] = (byte)(rest[k] ^ try times(try by[k + 1], at)); } }
+            }
+            for (int k = 0; k < many; k++) { try words[data + k * blocks + b] = try rest[k]; }
+            from += n;
+        }
+    }
+    int times(int a, int power) { return a == 0 ? 0 : try powers[try logs[a] + power]; }
+
+    // What is the same in all codes of this size.
+    void frame(int version) {
+        for (int k = 0; k < 3; k++) {
+            int top = k == 2 ? size - 7 : 0; int left = k == 1 ? size - 7 : 0;
+            for (int y = -1; y < 8; y++) {
+                for (int x = -1; x < 8; x++) {
+                    if (top + y < 0 || left + x < 0 || top + y >= size || left + x >= size) { continue; }
+                    int away = abs(y - 3) > abs(x - 3) ? abs(y - 3) : abs(x - 3);
+                    try set(top + y, left + x, away != 2 && away != 4);
+                }
+            }
+        }
+        for (int i = 8; i < size - 8; i++) { try set(i, 6, (i & 1) == 0); try set(6, i, (i & 1) == 0); }
+        if (version > 1) {
+            int marks = version / 7 + 2; int apart = size == 145 ? 26 : (try (size - 13 + 2 * marks - 3) / (2 * marks - 2)) * 2;
+            for (int i = 0; i < marks; i++) {
+                for (int j = 0; j < marks; j++) {
+                    if (i == 0 && j == 0 || i == 0 && j == marks - 1 || i == marks - 1 && j == 0) { continue; }
+                    int row = i == 0 ? 6 : size - 7 - (marks - 1 - i) * apart; int col = j == 0 ? 6 : size - 7 - (marks - 1 - j) * apart;
+                    for (int y = -2; y < 3; y++) { for (int x = -2; x < 3; x++) { try set(row + y, col + x, abs(y) == 2 || abs(x) == 2 || y == 0 && x == 0); } }
+                }
+            }
+        }
+        if (version > 6) {
+            int v = version << 12 | try left_over(version << 12, 0x1f25, 13);
+            for (int i = 0; i < 18; i++) { bool on = (v >> i & 1) != 0; try set(i / 3, i % 3 + size - 11, on); try set(i % 3 + size - 11, i / 3, on); }
+        }
+    }
+    int left_over(int v, int by, int n) { for (int i = 31; i >= n - 1; i--) { if ((v >> i & 1) != 0) { v = v ^ by << i - n + 1; } } return v; }
+    void format(int mask) {
+        int v = (mask << 10 | try left_over(mask << 10, 0x537, 11)) ^ 0x5412;
+        for (int i = 0; i < 15; i++) {
+            bool on = (v >> i & 1) != 0;
+            try set(i < 6 ? i : i < 8 ? i + 1 : size - 15 + i, 8, on);
+            try set(8, i < 8 ? size - i - 1 : i < 9 ? 7 : 14 - i, on);
+        }
+        try set(size - 8, 8, true);
+    }
+
+    // The words go up and down in columns of two, from the right.
+    void lay() {
+        int at = 0; bool up = true;
+        for (int right = size - 1; right > 0; right -= 2) {
+            if (right == 6) { right--; }
+            for (int i = 0; i < size; i++) {
+                int row = up ? size - 1 - i : i;
+                for (int col = right; col > right - 2; col--) {
+                    if (try fixed[row * size + col] != 0) { continue; }
+                    if (at < nwords * 8) { try dots[row * size + col] = (byte)(words[at >> 3] >> 7 - (at & 7) & 1); }
+                    at++;
+                }
+            }
+            up = !up;
+        }
+    }
+
+    void turn(int mask) {
+        for (int i = 0; i < size; i++) {
+            for (int j = 0; j < size; j++) {
+                int at = i * size + j; bool on = false;
+                if (try fixed[at] != 0) { continue; }
+                switch (mask) {
+                    case 0: on = (i + j & 1) == 0;
+                    case 1: on = (i & 1) == 0;
+                    case 2: on = j % 3 == 0;
+                    case 3: on = (i + j) % 3 == 0;
+                    case 4: on = (i / 2 + j / 3 & 1) == 0;
+                    case 5: on = i * j % 2 + i * j % 3 == 0;
+                    case 6: on = (i * j % 2 + i * j % 3 & 1) == 0;
+                    default: on = (i * j % 3 + (i + j) % 2 & 1) == 0;
+                }
+                if (on) { try dots[at] = (byte)(dots[at] ^ 1); }
+            }
+        }
+    }
+
+    // How hard it is to read: long lines of one colour, squares, what looks like a corner, and much more of one colour.
+    int penalty() {
+        int bad = 0; int many = 0;
+        for (int across = 0; across < 2; across++) {
+            for (int i = 0; i < size; i++) {
+                int run = 0; int was = 2; int last = 0;
+                for (int j = 0; j < size; j++) {
+                    int d = try dots[across == 0 ? i * size + j : j * size + i];
+                    if (d == was) { run++; } else { if (run >= 5) { bad += run - 2; } was = d; run = 1; }
+                    last = (last << 1 | d) & 0x7ff;
+                    if (j >= 10 && (last == 0x5d0 || last == 0x5d)) { bad += 40; }
+                    if (across == 0) { many += d; }
+                }
+                if (run >= 5) { bad += run - 2; }
+            }
+        }
+        for (int at = 0; at < size * (size - 1); at++) {
+            if ((try at % size) == size - 1) { continue; }
+            int d = try dots[at];
+            if (try dots[at + 1] == d && try dots[at + size] == d && try dots[at + size + 1] == d) { bad += 3; }
+        }
+        int fifths = try (many * 20 + size * size - 1) / (size * size);     // of 5 % each
+        return bad + 10 * abs(fifths - 10);
+    }
+}

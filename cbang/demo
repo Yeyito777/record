@@ -7,6 +7,7 @@
 #                              dwm -e NAME screenshot -o FILE    dwm -e NAME key j    printf hi | dwm -e NAME type
 #                              tools/build tools/cbang apply DIR puts changed code into the running one (DIR is printed)
 #                              curl -sk -X POST -H "authorization: $(cat DIR/changeable/assets/token.txt)" https://127.0.0.1:PORT/api/v9/test/incoming
+#                              curl -sk -X POST --data-binary "$CODE" https://127.0.0.1:WAPORT/test/scan     a phone scans WhatsApp's QR code
 #   DC_DEMO_SIZE=160x45    st's size in columns and rows
 #
 # Its directory is ~/.cache/dc-cbang-demo/NAME: the code there is this checkout's, by links.
@@ -26,16 +27,16 @@ fi
 [ -z "$DC_DEMO_NAME" ] || d="${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-demo/$DC_DEMO_NAME"
 a="$d/changeable/assets"
 mkdir -p "$a" "$d/data" "$d/config"
-for each in main.cbang lib discord whatsapp ui; do ln -sfn "$here/changeable/$each" "$d/changeable/$each"; done
+for each in main.cbang lib discord whatsapp whatsapp_ui ui; do ln -sfn "$here/changeable/$each" "$d/changeable/$each"; done
 for each in "$here"/changeable/assets/*; do case "$each" in */roots.bin) ;; *) ln -sfn "$each" "$a/" ;; esac; done
 rm -f "$a/ready" "$a/truth.txt"
-"$here/tests/discord/serve" "$a" >"$d/serve.txt" 2>&1 &
+DC_FAKE_WHATSAPP=1 "$here/tests/discord/serve" "$a" >"$d/serve.txt" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null' EXIT INT TERM HUP
 i=0; while [ ! -e "$a/ready" ] && kill -0 $server 2>/dev/null && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
-port=$(sed -n 's/^port //p' "$a/truth.txt")
+port=$(sed -n 's/^port //p' "$a/truth.txt"); wa=$(sed -n 's/^port //p' "$a/whatsapp.txt"); wakey=$(sed -n 's/^key //p' "$a/whatsapp.txt")
 cat > "$d/config/config.json" <<C
-{ "token": "$(cat "$a/token.txt")", "test": { "host": "127.0.0.1", "port": $port },
+{ "token": "$(cat "$a/token.txt")", "test": { "host": "127.0.0.1", "port": $port, "whatsapp": $wa, "whatsapp_key": "$wakey" },
   "openers": { "url": { "command": "true", "args": ["{target}"] },
                "rules": [ { "extensions": ["gif", "png", "jpg", "jpeg", "webp", "svg", "pdf", "html", "mp3", "wav", "flac", "ogg", "opus", "m4a", "mp4", "mov", "webm", "mkv", "md", "py", "txt"],
                             "command": "true", "args": ["{path}"] } ] } }

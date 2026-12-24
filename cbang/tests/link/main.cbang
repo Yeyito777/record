@@ -1,0 +1,49 @@
+// Linking WhatsApp on the screen, and what is said when the connection goes: against the fakes of Discord and WhatsApp.
+module Test {
+    Http@ h; byte b[4096];
+    void ask(const byte[] path, const byte[] body) {
+        if (alive(h)) { try Web::close(h); }
+        h = try Hosts::open("web.whatsapp.com"); int n = try Bytes::length(body); size = n; sent = 0;
+        try Bytes::move(b, 0, body, 0, n);
+        try Web::start(h, "POST", path, "", n);
+    }
+    int size; int sent;
+    void told() {
+        if (!alive(h)) { return; }
+        sent += try Web::body(h, b, sent, size - sent);
+        byte answer[2000]; int n = try Web::read(h, answer, 0, 2000);
+        if (n > 0) { try Look::check(false, answer); }
+    }
+    void command(const byte[] what) { App::focus = FOCUS_PROMPT; try Look::press(what, 0); try Look::tap(Keys::ENTER, 0); try Look::next(); }
+
+    pub void step() {
+        try told();
+        switch (Look::stage) {
+            case 0: { try Look::check(Cable::state == CABLE_OFF, "nothing is connected before"); try command("/login whatsapp"); }
+            case 1: { if (!try Look::shows("Scan QR code")) { return; } try Look::check(try Look::shows("Linked devices") && try Look::shows("▄▄"), "a code"); Screen::cols = 80; Screen::rows = 30; try App::redraw(); try Look::next(); }
+            case 2: { if (!try Look::shows("Terminal too small")) { return; } try Look::check(try Look::shows("This is 80 × 30."), "too small"); Screen::cols = 160; Screen::rows = 60; try App::redraw(); try Look::next(); }
+            case 3: { if (!try Look::shows("Scan QR code")) { return; } try ask("/test/scan", Cable::code); try Look::next(); }
+            case 4: { if (!try Look::shows("QR code scanned")) { return; } try Look::check(true, "scanned"); try Look::next(); }
+            case 5: { if (!try Look::shows("WhatsApp connected")) { return; } try Look::check(Cable::state == CABLE_ON, "linked"); try Look::next(); }
+            case 6: { if (LinkWindow::shown || try Look::shows("WhatsApp connected")) { return; } try Look::check(true, "the window goes"); try ask("/test/cut", ""); try Look::next(); }
+            case 7: { if (Cable::state != CABLE_WAITING) { return; } byte says[100]; try Look::check(!try WhatsApp::state(says) && try Bytes::has(says, 100, "Reconnecting WhatsApp…"), "coming back"); try Look::next(); }
+            case 8: { if (Cable::state != CABLE_ON) { return; } try Look::check(!LinkWindow::shown, "without the window"); try ask("/test/replace", ""); try Look::next(); }
+            case 9: { if (!try Look::shows("WhatsApp was opened by another client")) { return; } try Look::check(true, "replaced"); try command("/login whatsapp"); }
+            case 10: { if (!try Look::shows("Scan QR code")) { return; } try Look::check(Linked::jid[0] == 0, "from the beginning"); try Look::tap(Keys::ESCAPE, 0); try Look::next(); }
+            case 11: { if (try Look::shows("Scan QR code")) { return; } try Look::check(Cable::state == CABLE_OFF, "given up"); try command("/login whatsapp"); }
+            case 12: { if (!try Look::shows("Scan QR code")) { return; } try ask("/test/scan", Cable::code); try Look::next(); }
+            case 13: { if (LinkWindow::shown) { return; } try Look::check(Cable::state == CABLE_ON, "linked again"); try command("/whatsapp off"); }
+            case 14: { if (Cable::state != CABLE_OFF) { return; } try Look::check(Linked::jid[0] != 0, "off, and still linked"); try command("/whatsapp on"); }
+            case 15: { if (Cable::state != CABLE_ON) { return; } try Look::check(true, "on"); try command("/logout whatsapp"); }
+            case 16: { if (Cable::state != CABLE_OFF || !try Look::shows("WhatsApp disconnected.")) { return; } try Look::check(Linked::jid[0] == 0 && try Keep::size("wire.keys") < 0, "logged out"); try Look::done(); }
+            default: { }
+        }
+    }
+}
+void init() {
+    byte b[200]; int n = try asset_read("whatsapp.txt", b); int port = 0; int i = 5;
+    while (try b[i] != '\n') { port = port * 10 + try b[i] - '0'; i++; }
+    Hosts::whatsapp = port; try asset_read("whatsapp-root.bin", Noise::root);
+    try Look::begin("link:", 160, 60);
+}
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

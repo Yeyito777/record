@@ -1,5 +1,7 @@
 #!/bin/sh
 # The fake Discord of ../../../src/demo, over TLS on this computer. Usage: serve DIR
+# With DC_FAKE_WHATSAPP=1 a fake WhatsApp stands beside it, at a port of its own.
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
-python3 "$here/../cert.py" "$1" discord.com gateway.discord.gg cdn.discordapp.com media.discordapp.net images-ext-1.discordapp.net images-ext-2.discordapp.net "*.discord.media" || exit 1
+python3 "$here/../cert.py" "$1" discord.com gateway.discord.gg cdn.discordapp.com media.discordapp.net images-ext-1.discordapp.net images-ext-2.discordapp.net "*.discord.media" web.whatsapp.com "*.whatsapp.net" || exit 1
+[ -z "$DC_FAKE_WHATSAPP" ] || "$here/../whatsapp-serve" "$1" $$ >&2 || exit 1
 exec "${BUN:-bun}" "$here/serve.ts" "$1"

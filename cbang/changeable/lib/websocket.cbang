@@ -117,7 +117,7 @@ module Ws {
         if (try w.state == WS_OPEN) {
             byte why[2];
             try Bytes::put16(why, 0, code);
-            put(w, 8, why, 0, 2) catch { }
+            put(w, 8, why, 0, code == 0 ? 0 : 2) catch { }          // 0: no reason given
         }
         if (alive(try w.h)) { try Web::close(try w.h); }
         try free w;

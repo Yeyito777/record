@@ -42,11 +42,11 @@ module Cable {
     Socket@ w; int since; bool shaking; bool through;       // through: the handshake is over
     byte came[16777216]; int at; int n;                     // from the network: [at, n) is not looked at yet
     Inflater@ z; byte packed[65536]; bool inside; bool deflated;
-    byte hand[3000]; int nhand;                             // the handshake's own messages
+    byte hand[3000]; int nhand; bool answered_hello;        // the handshake's own messages
     int out_at; int out_end; int frame_end;                 // in Out::b: where what goes out now is, and its end with all
     int heard_at; int ping_at;
     byte prefix[16]; int epoch; Question questions[*];
-    int refs[16]; int nrefs; byte ref[4096]; int turn; pub int code_at;
+    int refs[16]; int nrefs; byte ref[4096]; int turn; pub int code_at; pub int codes_shown;
     long ahead;                                             // of the server's clock over ours, in ms
     int want; int tries; int upload_at; int upload_until; bool uploading; bool opening;
     bool draining; int drain_at; int batches; int in_batch; int empty_ones;
@@ -62,13 +62,14 @@ module Cable {
         if (Linked::jid[0] != 0) { try link(); }
     }
     pub void link() {
+        if (leaving != 0) { try left(); }
         if (state != CABLE_OFF && state != CABLE_LOGGED_OUT && state != CABLE_REPLACED) { return; }
         try Linked::load(); try Signal::ready();
         attempt = 0; versioned = false; scanned = false;
         try version();
     }
     // Without logging out.
-    pub void stop() { try cut(1000); try hang_up(); state = CABLE_OFF; }
+    pub void stop() { try cut(0); try hang_up(); state = CABLE_OFF; }
 
     // Logs this device out and forgets the account.
     pub void leave() {
@@ -83,6 +84,8 @@ module Cable {
         }
         try left();
     }
+    // The same without a word to WhatsApp: an account that is not linked yet, or not any more.
+    pub void forget() { try left(); }
     int leaving;
     void left() { leaving = 0; try stop(); try Linked::forget(); }
 
@@ -91,7 +94,7 @@ module Cable {
     void cut(int with) {
         bool was = state == CABLE_ON;
         if (alive(w)) { try Ws::close(w, with); }
-        w = null; at = 0; n = 0; inside = false; shaking = false; through = false; code[0] = 0; nrefs = 0; opening = false; uploading = false; want = 0; upload_at = 0; draining = false; caught_up = false;
+        w = null; at = 0; n = 0; inside = false; shaking = false; answered_hello = false; through = false; code[0] = 0; nrefs = 0; opening = false; uploading = false; want = 0; upload_at = 0; draining = false; caught_up = false;
         nhand = 0; out_at = 0; out_end = 0; frame_end = 0;
         try Out::forget();
         state = CABLE_OFF;
@@ -104,7 +107,7 @@ module Cable {
     void over(int with, Error e) {
         ended = with; why = e;
         bool leave_now = leaving != 0;
-        try cut(1000);
+        try cut(0);
         if (leave_now) { try left(); return; }
         if (with == 401) { state = CABLE_LOGGED_OUT; return; }
         if (with == 440) { state = CABLE_REPLACED; return; }
@@ -159,7 +162,7 @@ module Cable {
     // ---- joining ----
 
     void connect() {
-        try cut(1000);
+        try cut(0);
         state = CABLE_JOINING; since = time_ms();
         byte four[4]; try System::random(four, 0, 4); fill(prefix, 0);
         int k = try Bytes::put_number(prefix, 0, four[0] << 8 | four[1]); try prefix[k] = '.'; k = try Bytes::put_number(prefix, k + 1, four[2] << 8 | four[3]); try prefix[k] = '-';
@@ -192,21 +195,20 @@ module Cable {
     }
 
     void shake() {
-        if (Noise_heard) {
+        if (answered_hello) {
             if (!try Noise::step(Linked::secret, Linked::public)) { return; }
             byte said[2000]; byte m[2200];
             try hand_over(m, try Noise::finish(said, try Linked::payload(said), m));
-            shaking = false; through = true; Noise_heard = false;
+            shaking = false; through = true; answered_hello = false;
             heard_at = time_ms(); ping_at = heard_at + every;
             return;
         }
         if (try whole()) {
             int many = try Bytes::get24(came, at);
             try Noise::heard(came, at + 3, many);
-            at += 3 + many; Noise_heard = true;
+            at += 3 + many; answered_hello = true;
         }
     }
-    bool Noise_heard;
 
     // ---- each tick ----
 
@@ -227,6 +229,7 @@ module Cable {
 
     void going() {
         int now = time_ms();
+        if (leaving != 0 && now - leaving > 0) { try left(); return; }
         try Out::tidy();
         try receive();
         SocketState s = try w.state;
@@ -298,7 +301,6 @@ module Cable {
                 if (leaving != 0 && try Tlsc::unsent(try w.h.t) == 0) { ended = 401; try left(); }
                 return;
             }
-            if (leaving != 0 && time_ms() - leaving > 0) { try left(); return; }
             int many = try get_int(Out::b, out_at) + 16;
             Ws::begin_bytes(w, many + 3) catch (e) { if (e == Busy) { return; } fail e; }
             try Noise::seal(Out::b, out_at + 7, many - 16);
@@ -307,8 +309,12 @@ module Cable {
         }
     }
 
-    // Whether something has come that `step` could look at right away.
-    pub bool more() { return through && try whole(); }
+    // In how many ms `step` has something to do that nothing from the network will wake us for; -1 if nothing soon.
+    pub int due() {
+        if (state == CABLE_WAITING) { int left_now = next - time_ms(); return left_now > 0 ? left_now : 0; }
+        if (answered_hello || through && try whole() || want > 0 && !uploading && time_ms() - upload_at >= 0) { return 0; }
+        return out_at < Out::n || !try Keep::saved() ? 4 : -1;
+    }
 
     // ---- questions ----
 
@@ -441,7 +447,7 @@ module Cable {
         copy(one, 0, ref, from, many);
         try Linked::code(one, many, code);
         code_at = time_ms() + (turn == 0 ? 60000 : 20000);
-        turn++;
+        turn++; codes_shown++;
     }
 
     void times(int now) {
