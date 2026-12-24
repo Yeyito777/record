@@ -5,11 +5,11 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 - `./dc`: runs it on the real account; `./dc --look` too, but changes nothing on Discord. `./demo`: runs it on a fake Discord, nothing real in it; `./demo --nested NAME` in st on a nested screen.
 - `./test [NAME...]`: the tests, all at once. `./test internet` asks real sites and is left out unless named.
 - `changeable/lib/`: what Discord's protocols and the terminal need and C! does not have. Each file starts with how to use it.
-  Network: `inflate hash aead x25519 signature certificate tls http websocket json`. Calls: `aes gcm wire hpke mls`, and `quiet` against noise. WhatsApp: `aes gcm xeddsa`. Terminal: `width screen keys`. Local time: `zone`.
+  Network: `inflate hash aead x25519 signature certificate tls http websocket json`. Calls: `aes gcm wire hpke mls`, and `quiet` against noise. Voice messages: `ogg`. WhatsApp: `aes gcm xeddsa`. Terminal: `width screen keys`. Local time: `zone`.
 - `changeable/discord/`: Discord without a screen. `model` is what we know, `discord` what can be asked for.
   Calls: `phone` is the call we are in, `rtc` the lines to voice servers, `dave` the encryption between callers, `sound` what is heard and said, `tunes` the sounds of a call. Streams: `stream` is the one we watch, `frames` puts its pictures together.
   Our own stream: `show` asks for it, `capture` has what ffmpeg and PipeWire give (`assets/show.sh`), `film` sends it. The tests and the demo show a made-up picture; `tests/show.py` streams a real screen, a nested one with a sound server of its own.
-  `tests/two` has two copies of dc in one call, with nobody simulated but a guest: `tests/two/serve.ts` says what happens, `tests/lib-room.ts` passes on what they say. `ears` is the microphone and the speakers, which that test replaces by tones.
+  `tests/two` has two copies of dc in one call, with nobody simulated but a guest: `tests/two/serve.ts` says what happens, `tests/lib-room.ts` passes on what they say. `ears` is the microphone and the speakers, which that test replaces by tones, and `tests/voicenote` by a made-up microphone. `./test` and `./demo` set SDL's dummy drivers besides.
   Other chat services: `services` is where WhatsApp and Instagram plug in, and says how. Their chats and messages are kept and shown like Discord's; `tests/services` has a made-up one.
 - `changeable/whatsapp/`: WhatsApp without a screen. `cable` is the connection: linking, joining, coming back. It is made of `nodes` (what is said, `assets/whatsapp-tokens.txt` by `tools/tokens`), `noise` (its encryption) and `linked` (which device we are); `keep` has on disk what must not be lost, `proto` reads and writes protobufs, `signal*` encrypts between devices: `signal` has our keys and who is who, `signal_sessions` is with one device, `signal_groups` in groups, `signal_sync` between the account's own devices (app state), `signal_media` for files.
   `tests/lib-whatsapp.ts` is a fake WhatsApp made of baileys' own code; `tests/wire` tells it the same story with the current client and compares what both said. No test and no demo speaks to the real one. In `tests/signal` everybody else is baileys and libsignal; `SIGNAL_PARTS`, `SIGNAL_SEED` and `SIGNAL_ROUNDS` say which part, which chances and how long.
@@ -23,7 +23,7 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 |---|---|---|
 | Messages | `chat*`, `rich*` | `timeline embeds embedlayout markdown/ messageparts history* linkhint typing`, polls, stickers, threads, pins |
 | Sides | `side*`, `members*`, `actions*` | `sidebar memberlist notifications serveractions channels startingstate`, voice members, folders, pins, mutes |
-| Prompt | `prompt*`, `editor*`, `commands*`, `complete*`, `shortcuts` | `editor* autocomplete commands servercommands actions prompt* reactionprompt quickreactions emojis keybinds` |
+| Prompt | `prompt*`, `editor*`, `commands*`, `complete*`, `shortcuts`, `voicenote` | `editor* autocomplete commands servercommands actions prompt* reactionprompt quickreactions emojis keybinds voice-message*` |
 | Calls | `calls` | `voice/`, `watchstream/`: the call and the stream in the status line, who is there, volumes, commands |
 | Pictures | `pictures*`, `viewer*`, `open*`, `uploads*` | `terminalimage inlineimage* customemoji sidebaricons gifplayer video* imagemodal imageclipboard terminalclipboard openable discordmedia` |
 
