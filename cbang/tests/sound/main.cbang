@@ -1,0 +1,127 @@
+// What is heard of a voice that comes over good and bad lines. Time is made up here, so it is over at once.
+// The voice is a tone, in which every gap, click and delay can be measured.
+struct Sent { int at; int seq; int stamp; int n; byte data[400]; int ssrc; }
+
+module Test {
+    int good; int bad; int seed = 7; int encoders[4]; int phase[4]; float frame[960]; byte opus[1276]; float out[960];
+    int random(int n) { seed = seed * 1103515245 + 12345; return try (((seed >> 16) & 0x7fff) % n); }
+    void check(bool ok, const byte[] what) { if (ok) { good++; } else { bad++; print("WRONG:", what); } }
+
+    // The line's properties, and what came of it.
+    int delay; int uneven; int loses; int stall; bool still; int skew; bool restarts; int speakers;
+    int heard; int gaps; float jump; int first; int spurts; float loudest; int calls;
+    int lost; int dry; int skipped; int late;
+
+    void line() { delay = 30; uneven = 0; loses = 0; stall = 0; still = false; skew = 0; restarts = false; speakers = 1; }
+
+    // Speaks for `talk` ms, is silent for `rest` ms, and so on, for so many seconds.
+    int talk; int rest; int seq; int stamp; float before; int began; bool sounding; int ssrc; int next_us; int now; int until;
+    void run(int t, int r, int seconds) {
+        try Sound::end(0);
+        for (Sent@ s in Sent) { try free s; }
+        lost = Sound::lost; dry = Sound::dry; skipped = Sound::skipped; late = Sound::late;
+        heard = 0; gaps = 0; jump = 0; first = 0; spurts = 0; loudest = 0;
+        talk = t; rest = r; seq = 65500; stamp = 0x7ffff000; before = 0; began = -1; sounding = false; ssrc = 100; next_us = 0;
+        now = 1000; until = 1000 + seconds * 1000;
+    }
+
+    // Goes on for a while. False once it is over.
+    bool goes() {
+        for (int turn = 0; turn < 20; turn++) {
+            if (now >= until) {
+                lost = Sound::lost - lost; dry = Sound::dry - dry; skipped = Sound::skipped - skipped; late = Sound::late - late;
+                return false;
+            }
+            int t = now - 1000;
+            while (next_us <= t * 1000) {               // the speaker's side
+                int at = next_us / 1000; int part = try (at % (talk + rest));
+                if (part < talk + 100 && rest > 0 || rest == 0) {
+                    bool quiet = part >= talk && rest > 0;
+                    if (part < 20 && rest > 0 && began < 0) { began = now; if (restarts && at > 0) { seq = try random(65536); stamp = try random(32768) * 65536; ssrc = 100; } }
+                    for (int who = 0; who < speakers; who++) {
+                        int n = 3;
+                        if (quiet) { opus[0] = 0xf8; opus[1] = 0xff; opus[2] = 0xfe; try phase[who] = 0; }
+                        else {
+                            for (int i = 0; i < 960; i++) { try frame[i] = 0.3 * sin(try phase[who] * 6.2831853 * (440 + 110 * who) / 48000); try phase[who] = (try phase[who] + 1) % 48000; }
+                            n = try opus_encode(try encoders[who], frame, opus);
+                        }
+                        if (try random(100) >= loses) {
+                            Sent@ s = try new Sent;
+                            try s.at = 1000 + at + delay + (uneven > 0 ? try random(uneven) : 0); try s.seq = seq & 0xffff; try s.stamp = stamp; try s.n = n; try s.ssrc = ssrc + who;
+                            if (stall > 0 && at % 3000 > 2600 && at % 3000 < 2600 + stall) { try s.at = 1000 + at - at % 3000 + 2600 + stall + delay; }
+                            try Bytes::move(s.data, 0, opus, 0, n);
+                        }
+                    }
+                    seq++; stamp += 960;
+                } else if (!still) { stamp += 960; }
+                next_us += 20000 - skew;
+            }
+            while (true) {                              // what has come by now, in the order in which it did
+                Sent@ s = null;
+                for (Sent@ x in Sent) { if (try x.at <= now && (s == null || try x.at < try s.at || (try x.at == try s.at && try x.stamp - try s.stamp < 0))) { s = x; } }
+                if (s == null) { break; }
+                try Sound::arrive(0, try s.ssrc, try s.ssrc, try s.seq, try s.stamp, s.data, try s.n, now);
+                if (try random(50) == 0) { try Sound::arrive(0, try s.ssrc, try s.ssrc, try s.seq, try s.stamp, s.data, try s.n, now); }
+                try free s;
+            }
+            try Sound::mix(out, now);
+            float sum = 0;
+            for (int i = 0; i < 480; i++) {
+                float v = try out[i * 2]; float d = v - before; if (d < 0) { d = -d; }
+                if (d > jump) { jump = d; }
+                before = v; sum += v * v;
+                if (v > loudest) { loudest = v; }
+            }
+            bool on = sum / 480 > 0.01;                 // -20 dB; the tone has -13.5
+            if (on) { heard++; if (began >= 0) { first += now - began; spurts++; began = -1; } }
+            else if (sounding && (rest == 0 || try ((t - delay) % (talk + rest)) < talk && try ((t - delay) % (talk + rest)) > 300)) { gaps++; }
+            sounding = on;
+            now += 10;
+        }
+        return true;
+    }
+
+    void say(const byte[] what) { print(what, ": heard", heard * 10, "ms, gaps", gaps, ", steepest", jump, ", after", spurts > 0 ? try (first / spurts) : 0, "ms; lost", lost, "dry", dry, "left out", skipped, "late", late); }
+
+    int stage = -1;
+    pub void step() {
+        if (stage < 0) { for (int i = 0; i < 4; i++) { try encoders[i] = try opus_encoder(1, OPUS_MUSIC, 64000); } }
+        else if (try goes()) { return; }
+        else { try over(); }
+        stage++;
+        try line();
+        switch (stage) {
+            case 0: try run(2000, 500, 20);
+            case 1: uneven = 60; try run(2000, 500, 40);
+            case 2: uneven = 20; loses = 5; try run(2000, 500, 40);
+            case 3: stall = 300; try run(100000, 0, 40);
+            case 4: still = true; try run(1500, 1000, 20);
+            case 5: restarts = true; try run(1500, 1000, 20);
+            case 6: skew = 20; try run(100000, 0, 60);
+            case 7: skew = -20; try run(100000, 0, 60);
+            case 8: speakers = 3; try Sound::ignore(101, true); try Sound::set_percent(102, 50); try run(2000, 500, 10);
+            default: print("sound:", good, "right,", bad, "wrong"); quit();
+        }
+    }
+    // Says how it went if it did not go as well as it must.
+    void must(const byte[] what, int ms, int most_gaps, int most_ms) {
+        bool ok = heard * 10 >= ms && gaps <= most_gaps && jump < 0.03 && (spurts == 0 || try (first / spurts) <= most_ms);
+        try check(ok, what);
+        if (!ok) { try say(what); }
+    }
+    void over() {
+        switch (stage) {
+            case 0: try must("a good line", 15900, 0, 60); try check(lost + dry + skipped + late == 0, "a good line needs no help");
+            case 1: try must("an uneven one", 31800, 0, 140);
+            case 2: try must("one that loses packets", 31800, 0, 100); try check(lost > 50, "what was lost");
+            case 3: try must("one that stalls", 39500, 1, 0); try check(skipped > 0, "waiting less again afterwards");
+            case 4: try must("stamps that stand still", 11900, 0, 60);
+            case 5: try must("one who begins anew", 11900, 0, 60);
+            case 6: try must("a clock that is fast", 59900, 0, 0);
+            case 7: try must("a clock that is slow", 59900, 0, 0);
+            case 8: jump = 0; try must("three at once", 7900, 0, 60); try check(loudest > 0.38 && loudest < 0.46, "one is not heard, and one half as loud");
+        }
+    }
+}
+void init() { }
+void tick() { Test::step() catch (e) { print("sound: it failed,", e); quit(); } }

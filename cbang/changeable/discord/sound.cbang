@@ -1,0 +1,321 @@
+// The sound of a call: what the others say is put in order, decoded, mixed and played,
+// and what the microphone hears is encoded and sent while somebody speaks.
+//
+// Packets come unevenly, some too late and some never. So each speaker's first words
+// wait a moment (`wait` below), as long as packets were late lately and 20 ms more:
+// 40 ms on a good line, 240 at most. A packet that is missing when its turn comes is
+// made up from what was heard before it.
+
+const int HELD = 32;                // packets of one speaker that can wait, by the last bits of their numbers
+const int BLOCK = 480;              // 10 ms: what is mixed at a time
+const int TALKERS = 24;
+
+// Someone who speaks. Whoever shows a stream is one more, for its sound.
+struct Talker {
+    int line; int ssrc; long who; int opus;
+    byte held[HELD][1400]; int size[HELD]; int seqs[HELD]; int stamps[HELD];        // size 0: none
+    bool playing; int next; int newest; int stamp;      // next: the number whose turn it is; stamp: of the last one played
+    bool some; int first_at;                            // the packets that wait since then are to be played
+    int count; int base; float late;                    // how late packets are, in samples; base is of the quickest
+    int missing; bool ended;                            // in a row; the last one said that it is silent from now on
+    int least; int looked;                              // the fewest that waited over the last packets
+    float pcm[11520]; int at; int n;                    // decoded pairs that are still to be mixed
+    float gain; bool rises; float left; float right;    // the last pair that was played
+    int heard_at; bool speaking;
+}
+
+// What was set for somebody: how loud they are in percent, and whether we do not want to hear them.
+struct Loudness { long who; int percent; bool muted; }
+
+module Sound {
+    pub float speakers = 1; pub float microphone = 1;   // how much louder all that is played, and we
+    pub bool muted; pub bool deaf; pub bool clean = true;       // clean: noise is taken out of what we say
+    pub byte device[256];                               // the microphone's name, "" for the usual one
+    pub int late; pub int lost; pub int dry; pub int skipped;   // packets, for finding out what goes wrong
+    float mixed[960]; float spare[11520];
+
+    // ---- others ----
+
+    Talker@ talker(int line, int ssrc, long who) {
+        for (Talker@ t in Talker) { if (try t.line == line && try t.ssrc == ssrc) { try t.who = who; return t; } }
+        if (count(Talker) == TALKERS) { return null; }
+        int opus = opus_decoder() catch { return null; }
+        Talker@ t = try new Talker;
+        try t.line = line; try t.ssrc = ssrc; try t.who = who; try t.opus = opus;
+        try t.late = 960; try t.gain = -1;
+        return t;
+    }
+
+    void drop(Talker@ t) {
+        if (try t.speaking) { Model::changed++; }
+        opus_close(try t.opus) catch { }
+        try free t;
+    }
+
+    // Nobody on this line is heard any more.
+    pub void end(int line) { for (Talker@ t in Talker) { if (try t.line == line) { try drop(t); } } }
+
+    pub bool speaking(long who) {
+        for (Talker@ t in Talker) { if (try t.who == who && try t.speaking) { return true; } }
+        return who == try Model::me.id && open;
+    }
+
+    int apart(int a, int b) { return ((a - b) << 16) >> 16; }           // how far number a is ahead of b
+
+    void clear(Talker@ t) { for (int i = 0; i < HELD; i++) { try t.size[i] = 0; } try t.some = false; try t.playing = false; }
+
+    // A packet has come.
+    pub void arrive(int line, int ssrc, long who, int seq, int stamp, const byte[] opus, int n, int now) {
+        if (n < 1 || n > 1400) { return; }
+        Talker@ t = try talker(line, ssrc, who);
+        if (t == null) { return; }
+        bool silent = n == 3 && try opus[0] == 0xf8 && try opus[1] == 0xff && try opus[2] == 0xfe;
+        if (!silent) { try t.heard_at = now; if (!(try t.speaking)) { try t.speaking = true; Model::changed++; } }
+        if (try t.playing || try t.some) {
+            int ahead = try apart(seq, try t.playing ? try t.next : try t.newest);
+            if (ahead < -HELD || ahead >= HELD) { try clear(t); try opus_reset(try t.opus); }       // they began anew
+            else if (ahead < 0 && try t.playing) { late++; try later(t, stamp, now); return; }
+        }
+        int slot = seq & (HELD - 1);
+        if (try t.size[slot] > 0 && try t.seqs[slot] == seq) { return; }        // came twice
+        if (!(try t.some)) {
+            try t.some = true; try t.first_at = now;
+            if (!(try t.playing)) { try t.newest = seq; try t.base = now * 48 - stamp; }
+        }
+        try Bytes::move(t.held[slot], 0, opus, 0, n);
+        try t.size[slot] = n; try t.seqs[slot] = seq; try t.stamps[slot] = stamp;
+        if (try apart(seq, try t.newest) > 0) { try t.newest = seq; }
+        try later(t, stamp, now);
+    }
+
+    // Learns how late packets can be. It forgets slowly: in 14 s half of it.
+    void later(Talker@ t, int stamp, int now) {
+        int over = now * 48 - stamp - try t.base;
+        try t.count += 1;
+        if (over < 0) { try t.base += over; over = 0; }
+        else if ((try t.count & 7) == 0) { try t.base += 1; }                   // no two clocks agree
+        if (over > 48000) { return; }                                           // a pause, not lateness
+        float was = try t.late * 0.999;
+        try t.late = over > was ? over : was;
+    }
+
+    int wait(Talker@ t) { int w = (int)(try t.late) + 960; return w < 1920 ? 1920 : w > 11520 ? 11520 : w; }     // samples
+
+    int waiting(Talker@ t) { int n = 0; for (int i = 0; i < HELD; i++) { if (try t.size[i] > 0) { n++; } } return n; }
+
+    // Decodes the packet whose turn it is into dst. 0 if it cannot be.
+    int decode(Talker@ t, int slot, float[] dst) {
+        int n = opus_decode(try t.opus, t.held[slot], 0, try t.size[slot], dst) catch { return 0; }
+        return n;
+    }
+
+    // 20 ms of silence, which what was heard last runs out into within 5 ms, lest it click.
+    int nothing(Talker@ t) {
+        for (int i = 0; i < 960; i++) { float g = i < 240 ? 1 - i / 240.0 : 0.0; try t.pcm[i * 2] = try t.left * g; try t.pcm[i * 2 + 1] = try t.right * g; }
+        return 960;
+    }
+
+    // Gets the next piece of what t says, if there is one now.
+    bool more(Talker@ t, int now) {
+        if (!(try t.playing)) {
+            if (!(try t.some)) { return false; }
+            int first = try t.newest;                   // the lowest number that waits
+            for (int i = 0; i < HELD; i++) { if (try t.size[i] > 0 && try apart(try t.seqs[i], first) < 0) { first = try t.seqs[i]; } }
+            int there = (try apart(try t.newest, first) + 1) * 960; int need = try wait(t);
+            if (there < need && (now - try t.first_at) * 48 < need) { return false; }
+            try t.playing = true; try t.next = first; try t.missing = 0; try t.rises = true; try t.ended = false;
+            try t.stamp = try t.stamps[first & (HELD - 1)] - 960;
+            try t.least = HELD; try t.looked = 0;
+        }
+        int next = try t.next; int slot = next & (HELD - 1);
+        try t.at = 0;
+        if (try t.size[slot] > 0 && try t.seqs[slot] == next) {
+            int stamp = try t.stamps[slot];
+            if (try t.missing == 0 && stamp - try t.stamp > 4800) {             // they were silent in between
+                try t.playing = false; try t.first_at = now; try t.base = now * 48 - stamp;
+                return false;
+            }
+            try t.ended = try t.size[slot] == 3;
+            // the decoder does not hear of the silence, else it would begin the next word too softly
+            int n = try t.ended ? try nothing(t) : try decode(t, slot, t.pcm);
+            try t.size[slot] = 0; try t.next = (next + 1) & 0xffff; try t.stamp = stamp; try t.missing = 0;
+            if (n == 0) { n = 960; try opus_lost(try t.opus, 960, t.pcm); lost++; }
+            try t.n = n;
+            try hurry(t);
+            return true;
+        }
+        int ahead = try waiting(t);
+        try t.missing += 1;
+        if (ahead == 0) {                               // nothing at all: they are done, or the line is held up
+            if (try t.ended || try t.missing > 3) {
+                if (!(try t.ended)) { dry++; }
+                try t.playing = false; try t.some = false;
+                return false;
+            }
+            try t.late += 960;                          // next time we wait longer
+        } else {
+            lost++;
+            try t.next = (next + 1) & 0xffff; try t.stamp += 960;
+        }
+        if (try t.missing > 5 || try t.ended) { try nothing(t); } else { try opus_lost(try t.opus, 960, t.pcm); }
+        try t.n = 960;
+        if (ahead == 0 && try t.missing == 3) { for (int i = 0; i < 960; i++) { float g = 1 - i / 960.0; try t.pcm[i * 2] *= g; try t.pcm[i * 2 + 1] *= g; } }
+        return true;
+    }
+
+    // If for two seconds more was waiting than need be, leaves 20 ms out, so that what is said is heard sooner.
+    void hurry(Talker@ t) {
+        int there = try waiting(t);
+        if (there < try t.least) { try t.least = there; }
+        try t.looked += 1;
+        if (try t.looked < 100) { return; }
+        bool much = try t.least * 960 > try wait(t) + 960;
+        try t.least = HELD; try t.looked = 0;
+        int next = try t.next; int slot = next & (HELD - 1);
+        if (!much || try t.size[slot] == 0 || try t.seqs[slot] != next) { return; }
+        int n = try decode(t, slot, spare);
+        if (n != try t.n || n < 480) { return; }
+        for (int i = 0; i < n; i++) {                   // from the one into the other within 10 ms
+            float to = i < 480 ? i / 480.0 : 1.0;
+            try t.pcm[i * 2] = try t.pcm[i * 2] * (1 - to) + try spare[i * 2] * to;
+            try t.pcm[i * 2 + 1] = try t.pcm[i * 2 + 1] * (1 - to) + try spare[i * 2 + 1] * to;
+        }
+        try t.size[slot] = 0; try t.next = (next + 1) & 0xffff; try t.stamp += 960;
+        skipped++;
+    }
+
+    float wanted(long who) {
+        for (Loudness@ l in Loudness) { if (try l.who == who) { return try l.muted ? 0.0 : try l.percent / 100.0; } }
+        return 1;
+    }
+    Loudness@ loudness(long who) {
+        for (Loudness@ l in Loudness) { if (try l.who == who) { return l; } }
+        Loudness@ l = try new Loudness;
+        try l.who = who; try l.percent = 100;
+        return l;
+    }
+    pub int percent(long who) { for (Loudness@ l in Loudness) { if (try l.who == who) { return try l.percent; } } return 100; }
+    pub bool ignored(long who) { for (Loudness@ l in Loudness) { if (try l.who == who) { return try l.muted; } } return false; }
+    pub void set_percent(long who, int p) { Loudness@ l = try loudness(who); try l.percent = p < 0 ? 0 : p > 200 ? 200 : p; Model::changed++; }
+    pub void ignore(long who, bool on) { Loudness@ l = try loudness(who); try l.muted = on; Model::changed++; }
+
+    // The next 10 ms of everyone together: 480 pairs.
+    pub void mix(float[] dst, int now) {
+        fill(mixed, 0);
+        for (Talker@ t in Talker) {
+            if (try t.speaking && now - try t.heard_at > 300) { try t.speaking = false; Model::changed++; }
+            if (now - try t.heard_at > 60000 && !(try t.playing)) { try drop(t); continue; }
+            float to = deaf ? 0.0 : try wanted(try t.who); float from = try t.gain < 0 ? to : try t.gain;
+            int done = 0;
+            while (done < BLOCK) {
+                if (try t.at >= try t.n) { if (!(try more(t, now))) { try t.n = 0; try t.at = 0; break; } }
+                int at = try t.at; int n = try t.n - at;
+                if (n > BLOCK - done) { n = BLOCK - done; }
+                bool rises = try t.rises;               // begins softly, lest it click
+                for (int i = 0; i < n; i++) {
+                    float g = from + (to - from) * (done + i) / BLOCK;
+                    if (rises && i < 120) { g *= i / 120.0; }
+                    try mixed[(done + i) * 2] += try t.pcm[(at + i) * 2] * g;
+                    try mixed[(done + i) * 2 + 1] += try t.pcm[(at + i) * 2 + 1] * g;
+                }
+                try t.rises = false;
+                try t.at = at + n; done += n;
+                try t.left = try t.pcm[(at + n) * 2 - 2]; try t.right = try t.pcm[(at + n) * 2 - 1];
+            }
+            try t.gain = to;
+        }
+        for (int i = 0; i < BLOCK * 2; i++) {           // what is too loud for the speakers bends instead of breaking
+            float v = try mixed[i] * speakers; float size = v < 0 ? -v : v;
+            if (size > 0.8) { size = 0.8 + 0.2 * (1 - 1 / (1 + (size - 0.8) * 5)); v = v < 0 ? -size : size; }
+            try dst[i] = v;
+        }
+    }
+
+    // ---- playing ----
+
+    int goal = 1920; bool fed; int steady_since;        // how much is queued ahead: more if we were too slow
+    float ready[960];
+    pub int gaps;
+
+    // Keeps the speakers supplied, with silence too, for closed ones would miss the first word.
+    pub void play(int now) {
+        int queued = audio_queued();
+        if (fed && queued == 0) { gaps++; steady_since = now; if (goal < 5760) { goal += 480; } }
+        else if (now - steady_since > 20000) { steady_since = now; if (goal > 1920) { goal -= 480; } }
+        for (int i = 0; i < 16 && queued < goal; i++) {
+            try mix(ready, now);
+            audio_push(ready);
+            queued += BLOCK;
+        }
+        fed = true;
+    }
+    pub void silence() { if (fed) { audio_unqueue(); } fed = false; }
+
+    // ---- we ----
+    //
+    // Sent is only what is said: from -45 dB on, until it was below -55 dB for 700 ms. The 60 ms
+    // before it goes along, for a word begins softly.
+
+    int encoder; bool has_encoder; bool open; int quiet; int clock; int sent;     // clock: samples heard so far; sent: the last one's stamp
+    float before[3][960]; int nbefore; float said[960]; byte packet[1276];
+    pub float power;                                    // how loud we are: 1 is as loud as can be, 0.0000316 is -45 dB
+    int opened_at;
+
+    void send(int line, const byte[] opus, int n, int at) {
+        if (at - sent <= 0) { at = sent + 960; }
+        sent = at;
+        try Rtc::speak(line, opus, n, at);
+    }
+    void encode(int line, const float[] s, int at) {
+        if (!has_encoder) { encoder = try opus_encoder(1, OPUS_VOICE, 64000); has_encoder = true; }
+        int n = try opus_encode(encoder, s, packet);
+        try send(line, packet, n, at);
+    }
+
+    // Tells the others that we are done, with a little silence, so that they do not make up what is missing.
+    pub void hush(int line) {
+        nbefore = 0;
+        if (!open) { return; }
+        open = false; Model::changed++;
+        byte none[3]; none[0] = 0xf8; none[1] = 0xff; none[2] = 0xfe;
+        for (int i = 1; i < 6; i++) { try send(line, none, 3, clock + i * 960); }
+        try Rtc::speaking(line, 0);
+    }
+
+    // 20 ms from the microphone.
+    pub void hear(int line, float[] s) {
+        clock += 960;
+        if (muted || deaf) { try hush(line); return; }
+        float sum = 0;
+        for (int i = 0; i < 960; i++) { float v = try s[i] * microphone; v = v > 1 ? 1.0 : v < -1 ? -1.0 : v; try s[i] = v; }
+        for (int i = 0; i < 960; i++) { sum += try s[i] * try s[i]; }
+        power = sum / 960;
+        quiet = power < 0.00000316 ? quiet + 1 : 0;
+        if (!open && power > 0.0000316) {
+            open = true; quiet = 0; Model::changed++;
+            if (has_encoder) { try opus_reset(encoder); }       // the others have heard silence since
+            try Rtc::speaking(line, 1);
+            for (int i = 0; i < nbefore; i++) { try encode(line, before[i], clock - (nbefore - i) * 960); }
+            nbefore = 0;
+        }
+        if (open) {
+            if (quiet > 35) { try hush(line); return; }
+            try encode(line, s, clock);
+            return;
+        }
+        if (nbefore == 3) { for (int k = 0; k < 2; k++) { try copy(before[k], before[k + 1]); } nbefore = 2; }
+        try copy(before[nbefore], s);
+        nbefore++;
+    }
+
+    // Reads the microphone, and opens it again if it went away.
+    pub void listen(int line, int now) {
+        int m = mic_state();
+        if ((m == MIC_CLOSED || m == MIC_GONE) && (opened_at == 0 || now - opened_at > 2000)) {
+            opened_at = now;
+            mic_open(device) catch { }
+        }
+        while (mic_queued() >= 960) { try mic_read(said); try hear(line, said); }
+    }
+    pub void unlisten() { mic_close(); opened_at = 0; open = false; nbefore = 0; quiet = 0; }
+}
