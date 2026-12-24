@@ -208,6 +208,17 @@ module Pictures {
 
     // ---- showing ----
 
+    // Where in r a picture goes that turns out to have other proportions than Discord said: it is made smaller, never stretched.
+    pub Rect shape(Picture@ p, int wide, int tall, Rect r) {
+        int w = try p.w; int h = try p.h;
+        if (try p.state != PICTURE_READY || w <= 0 || h <= 0 || wide <= 0 || tall <= 0) { return r; }
+        float off = (float)w * (float)tall / ((float)h * (float)wide);
+        float most = 1.1 + 1.0 / (float)(w < h ? w : h);        // a pixel is lost to rounding
+        if (off < most && off * most > 1.0) { return r; }
+        Rect q = try grown_box(w, h, r.w, r.h, 1000.0);
+        q.row = r.row; q.col = r.col;
+        return q;
+    }
     pub void place(Picture@ p, int row, int col, int h, int w, bool selected) {
         if (!alive(p) || h <= 0 || w <= 0) { return; }
         try ask(p);

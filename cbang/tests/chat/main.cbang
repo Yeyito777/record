@@ -216,10 +216,38 @@ module Test {
         }
     }
 
+    // How many of the newest message's pictures are there; `stretched` unless all of them have their own proportions: in the screen as in their pixels.
+    bool stretched;
+    int several() {
+        Message@ m = try App::chat.newest; int top = try row_of(m); int n = 0;
+        if (top < 0) { return 0; }
+        Laid l = try Lay::laids[try m.laid]; stretched = false;
+        for (int i = 0; i < l.nmarks; i++) {
+            Mark x = try Lay::marks[l.mark + i];
+            if (x.kind != MARK_PICTURE) { continue; }
+            Picture@ p = try ChatPaint::wanted(x); int y = top + x.line - (l.gap ? 1 : 0); int col = App::chat_rect.col + 1 + x.col;
+            if (!alive(p) || !(try p.there)) { continue; }
+            int w = 0; int h = 0;
+            while (w < x.w && (try Screen::look(y, col + w).attr & Screen::PICTURED) != 0) { w++; }
+            while (h < x.h && (try Screen::look(y + h, col).attr & Screen::PICTURED) != 0) { h++; }
+            if (w == 0 || h == 0) { continue; }
+            float off = (float)(w * App::cell_w * try p.h) / (float)(h * App::cell_h * try p.w);
+            if (off > 1.2 || off < 0.83) { print("  a picture of", try p.w, try p.h, "takes", w, h); stretched = true; }
+            n++;
+        }
+        return n;
+    }
+
     // Pictures that cannot be had say why, and Enter has them tried again.
     void lost(int s) {
         if (s == 27) {
-            if (try Look::first()) { try Look::trick("lost"); return; }
+            if (try Look::first()) { try Look::trick("several"); k = 0; return; }
+            if (k < 3) {
+                int n = try several();
+                if (n > k) { k = n; try Look::more(); }         // loading them takes a while on a busy computer
+                if (k == 3) { try Look::check(!stretched, "pictures keep their proportions"); try Look::trick("lost"); }
+                return;
+            }
             if (!(try Look::shows("Could not display image")) || !(try Look::shows("Could not display lost.png"))) { return; }
             try Look::check(try Look::shows("✗ Could not display lost.png: Download failed: HTTP 404") && try Look::shows("✗ Could not display image: Download failed: HTTP 404"), "why pictures cannot be seen");
             try Look::press("Gk", 0); try Look::tap(Keys::ENTER, 0); try Look::next();
@@ -391,9 +419,19 @@ module Test {
             try Look::check(true, "a click opens it");
             if (App::focus != FOCUS_HISTORY) { try Look::press("n", Keys::CTRL); } try Look::press("u", Keys::CTRL); try Look::next();
         } else {
-            if (!(try Look::shows("4 votes · ends in 5 hours"))) { if (Chat::up == 0) { try Look::press("u", Keys::CTRL); } return; }
-            try Look::check(try Look::shows("✓ 🌞 Lisbon · 3 votes") && try Look::shows("• Oslo · 1 vote"), "a poll, its answers and votes");
-            try Look::press("G", 0); try Look::next();
+            if (try Look::first()) { k = 0; }
+            if (k == 0) {
+                if (!(try Look::shows("4 votes · ends in 5 hours"))) { if (Chat::up == 0) { try Look::press("u", Keys::CTRL); } return; }
+                try Look::check(try Look::shows("✓ 🌞 Lisbon · 3 votes") && try Look::shows("• Oslo · 1 vote"), "a poll, its answers and votes");
+                try Look::trick("votes"); k = 1;
+            } else if (k == 1) {
+                if (!(try Look::shows("✓ Oslo · 3 votes"))) { return; }
+                try Look::check(try Look::shows("• 🌞 Lisbon · 2 votes") && try Look::shows("5 votes · ends in 5 hours"), "votes that come and go");
+                try Look::press("G", 0); k = 2;
+            } else if (try Look::shows("now decide")) {
+                try Look::check(try Look::shows("• Yes · 1 vote") && try Look::shows("• No · 0 votes"), "votes in a poll that just came, which stay when the message changes");
+                try Look::next();
+            }
         }
     }
 

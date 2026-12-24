@@ -60,7 +60,8 @@ module Viewer : Overlays(10) {
         }
         if (!all_here) { n = try Bytes::put(title, n, failed ? " · Preview only" : " · Loading…"); }
         r = try ViewerFrame::draw(screen, r, title, n, "", 0);
-        try Pictures::place(all_here ? p : v.small, r.row, r.col, r.h, r.w, false);
+        Picture@ q = all_here ? p : v.small;
+        if (alive(q)) { r = try Pictures::shape(q, v.wide, v.tall, r); try Pictures::place(q, r.row, r.col, r.h, r.w, false); }
     }
 }
 

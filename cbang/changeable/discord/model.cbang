@@ -597,17 +597,52 @@ module Model {
     }
 
     // An update names only what differs: its members replace ours, and the rest stays.
+    // Somebody voted in a poll, or took it back. delta 0: it only just came, so where nothing is said of votes there are none yet.
+    pub void voted(Message@ m, long answer, int delta, bool mine) {
+        if (!alive(m) || !(try open_raw(m))) { return; }
+        int poll = try Json::get(parts, old, 1, "poll"); int results = try Json::get(parts, old, poll, "results");
+        if (!(try Json::there(parts, poll)) || try Json::there(parts, results) != (delta != 0)) { return; }
+        int at = 1; bool met = false; bool some = false;
+        mixed[0] = '{';
+        for (int each = try Json::first(parts, 1); each != 0; each = try Json::next(parts, each)) { if (each != poll) { at = try member_text(at, parts, old, each); } }
+        at = try Bytes::put(mixed, at, ",\"poll\":{\"results\":{\"is_finalized\":");
+        at = try Bytes::put(mixed, at, try Json::yes(parts, try Json::get(parts, old, results, "is_finalized")) ? "true,\"answer_counts\":[" : "false,\"answer_counts\":[");
+        for (int each = try Json::first(parts, try Json::get(parts, old, results, "answer_counts")); each != 0; each = try Json::next(parts, each)) {
+            long id = try Json::id(parts, old, try Json::get(parts, old, each, "id"));
+            long c = try Json::id(parts, old, try Json::get(parts, old, each, "count"));
+            bool ours = try Json::yes(parts, try Json::get(parts, old, each, "me_voted"));
+            if (id == answer) {
+                met = true;
+                if (!mine || ours != (delta > 0)) { c += delta; }
+                if (mine) { ours = delta > 0; }
+            }
+            if (c > 0) { at = try votes(at, some, id, c, ours); some = true; }
+        }
+        if (!met && delta > 0) { at = try votes(at, some, answer, 1L, mine); }
+        at = try Bytes::put(mixed, at, "]}");
+        for (int each = try Json::first(parts, poll); each != 0; each = try Json::next(parts, each)) { if (each != results) { at = try member_text(at, parts, old, each); } }
+        try mixed[at] = '}';
+        try close_raw(m, at + 1);
+    }
+    int votes(int at, bool more, long id, long c, bool ours) {
+        at = try Bytes::put_number(mixed, try Bytes::put(mixed, at, more ? ",{\"id\":" : "{\"id\":"), id);
+        at = try Bytes::put_number(mixed, try Bytes::put(mixed, at, ",\"count\":"), c);
+        return try Bytes::put(mixed, at, ours ? ",\"me_voted\":true}" : ",\"me_voted\":false}");
+    }
     pub void patch(const Json1[] list, const byte[] src, int v) {
         Message@ m = try message(try Json::id(list, src, try Json::get(list, src, v, "id")));
         if (!alive(m)) { return; }
         if (!(try open_raw(m))) { return; }
         int at = 1;
         mixed[0] = '{';
+        int poll = try Json::get(list, src, v, "poll"); int before = try Json::get(parts, old, 1, "poll");
+        bool stays = poll != 0 && before != 0 && !(try Json::there(list, try Json::get(list, src, poll, "results")));      // without the votes: we know better
         int each = try Json::first(list, v);
-        while (each != 0) { at = try member_text(at, list, src, each); each = try Json::next(list, each); }
+        while (each != 0) { if (!stays || each != poll) { at = try member_text(at, list, src, each); } each = try Json::next(list, each); }
         each = try Json::first(parts, 1);
         while (each != 0) {
             Json1 j = try parts[each];
+            if (stays && each == before) { at = try member_text(at, parts, old, each); each = j.next; continue; }
             bool replaced = false;
             int o = try Json::first(list, v);
             while (o != 0 && !replaced) {

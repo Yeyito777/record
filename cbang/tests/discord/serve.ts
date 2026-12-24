@@ -2,7 +2,7 @@
 // POST /api/v9/test/NAME from the client does what `tricks` says.
 import { writeFileSync } from "node:fs";
 import { DEMO_TOKEN } from "../../../src/demo/env";
-import { snowflake } from "../../../src/demo/data";
+import { imageVariant, snowflake } from "../../../src/demo/data";
 import { DemoDiscordServer, type FakeGatewaySocket } from "../../../src/demo/server";
 import { Calls } from "../lib-call";
 
@@ -28,11 +28,13 @@ const third: any = [...world.users.values()].find((user: any) => user.id !== oth
 let counter = 0;
 const elsewhere = 1438019511155691520n;        // a thread nobody told dc about; the one after it does not exist
 let named = 0;
+let asking = "";                // the message with the poll
 const message = (channel: any, content: string) => ({
   id: snowflake(Date.now(), 7000 + counter++), channel_id: channel.id, type: 0, content, timestamp: new Date().toISOString(),
   author: { id: other.id, username: other.username, global_name: other.globalName, avatar: other.avatar },
   mentions: [], attachments: [], embeds: [],
 });
+const size = (n: number) => { const { width, height } = imageVariant(n); return { width, height }; };
 const json = (body: unknown, status = 200) => Response.json(body, { status });
 // the account's settings as the protobuf they are: field 11 has the presence, the custom status, and things of no concern to us
 let settings = Buffer.from("0a0208055a390a080a066f6e6c696e6512220a116f66666c696e652064656d6f206d6f64651a04f09f8cb4210100000000000000", "hex");
@@ -124,7 +126,7 @@ const tricks: Record<string, () => Response | Promise<Response> | void> = {
     ]) { server.dispatch("MESSAGE_CREATE", each); dm.last_message_id = each.id; }
   },
   album: () => {                               // two pictures of one post
-    const embeds = ["b%C3%A4r%20one", "%FFtwo"].map((name, i) => ({ type: "rich", url: "https://example.com/post", image: { url: `https://example.com/${name}.png`, proxy_url: `https://images-ext-1.discordapp.net/external/demo-${i}/a`, width: 640, height: 480 } }));
+    const embeds = ["b%C3%A4r%20one", "%FFtwo"].map((name, i) => ({ type: "rich", url: "https://example.com/post", image: { url: `https://example.com/${name}.png`, proxy_url: `https://images-ext-1.discordapp.net/external/demo-${i}/a`, ...size(i) } }));
     server.dispatch("MESSAGE_CREATE", { ...message(dm, "two at once"), embeds });
   },
   lost: () => {                                // pictures that are not there; one of them comes later
@@ -158,14 +160,27 @@ const tricks: Record<string, () => Response | Promise<Response> | void> = {
       answers: [{ answer_id: 1, poll_media: { text: "Lisbon", emoji: { id: null, name: "🌞" } } }, { answer_id: 2, poll_media: { text: "Oslo" } }], results: { is_finalized: false, answer_counts: [{ id: 1, count: 3, me_voted: true }, { id: 2, count: 1, me_voted: false }] } } });
     const voice = say("", { flags: 8192, attachments: [{ id: "81", filename: "voice-message.ogg", size: 9000, url: "https://cdn.discordapp.com/attachments/1/81/voice-message.ogg", content_type: "audio/ogg", duration_secs: 72.4, waveform: "AA==" }] });
     const invited = say("", { activity: { type: 1, party_id: "p1" }, application: { id: "5", name: "Chess" } });
-    const image = (n: number) => ({ url: `https://example.com/${n}.png`, proxy_url: `https://images-ext-1.discordapp.net/external/demo-${n}/a`, width: 640, height: 480, content_type: "image/png" });
+    const image = (n: number) => ({ url: `https://example.com/${n}.png`, proxy_url: `https://images-ext-1.discordapp.net/external/demo-${n}/a`, ...size(n), content_type: "image/png" });
     const parts = say("", { flags: 32768, components: [{ type: 17, accent_color: 0xe04f5f, components: [
       { type: 10, content: "## Order 52\nships **today**, see [the list](https://example.com/list)" }, { type: 14, divider: true }, { type: 12, items: [{ media: image(1) }, { media: image(2) }] },
       { type: 13, file: { url: "https://cdn.discordapp.com/attachments/1/82/bill.pdf" }, name: "bill.pdf", size: 2048 },
       { type: 1, components: [{ type: 2, style: 5, label: "Track", url: "https://example.com/track" }, { type: 2, style: 4, label: "Cancel", custom_id: "a", emoji: { id: null, name: "✖" } }] },
       { type: 1, components: [{ type: 3, custom_id: "b", placeholder: "Reason", options: [] }] }] },
       { type: 17, spoiler: true, components: [{ type: 10, content: "it is a kettle" }] }] });
+    asking = poll.id;
     about(poll, "Lisbon!"); about(voice, "louder"); about(invited, "in a minute"); about(parts, "finally");
+  },
+  votes: () => {                               // in the poll of `parts`, and in a new one
+    const vote = (id: string, user: string, answer: number, taken = false) => server.dispatch(taken ? "MESSAGE_POLL_VOTE_REMOVE" : "MESSAGE_POLL_VOTE_ADD", { user_id: user, channel_id: dm.id, message_id: id, answer_id: answer });
+    vote(asking, world.self.id, 1, true); vote(asking, other.id, 2); vote(asking, world.self.id, 2); vote(asking, world.self.id, 2);
+    const poll = { question: { text: "Tea?" }, answers: [{ answer_id: 1, poll_media: { text: "Yes" } }, { answer_id: 2, poll_media: { text: "No" } }], expiry: null };
+    const m = { ...message(dm, "before"), poll };
+    server.dispatch("MESSAGE_CREATE", m); vote(m.id, other.id, 1); vote(m.id, third.id, 2); vote(m.id, third.id, 2, true);
+    server.dispatch("MESSAGE_UPDATE", { ...m, content: "now decide" });
+  },
+  several: () => {                             // pictures of all shapes, one of them not of the shape that is said
+    const attachments = [1, 8, 2].map((n) => ({ id: String(90 + n), filename: `${n}.png`, size: 2048, url: `https://images-ext-1.discordapp.net/external/demo-${n}/b`, content_type: "image/png", ...(n === 2 ? { width: 640, height: 640 } : size(n)) }));
+    server.dispatch("MESSAGE_CREATE", { ...message(dm, "all of them"), attachments });
   },
   names: () => { const m = message(dm, `see <#${elsewhere}> and <#${elsewhere + 1n}>, or <#${elsewhere}>`); server.dispatch("MESSAGE_CREATE", m); },
   leave: () => { server.dispatch("GUILD_DELETE", { id: world.guilds[1].id }); },

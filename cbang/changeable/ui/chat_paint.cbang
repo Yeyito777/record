@@ -92,7 +92,9 @@ module ChatPaint {
         if (!(try p.there) && row >= pane.row && m.say > 0) { try waiting(m, row, left, tag); }
         if (m.h == 0) { return; }
         if (m.moves != 0) { try Pictures::moving(p, url, 0, try Store::get(m.moves, url, 0, len(url))); }
-        try Pictures::place(p, row, left, m.h, m.w, selected);
+        Rect r; r.row = row; r.col = left; r.h = m.h; r.w = m.w;
+        r = try Pictures::shape(p, m.wide, m.tall, r);
+        try Pictures::place(p, row, left, r.h, r.w, selected);
     }
 
     // A spoiler, which is not loaded either.
