@@ -19,6 +19,11 @@ module Test {
         }
         return -1;
     }
+    // Whether two pictures begin in the same row of a message that is on screen.
+    bool album() {
+        for (int i = 1; i < len(Lay::marks); i++) { Mark a = try Lay::marks[i - 1]; Mark b = try Lay::marks[i]; if (a.kind == MARK_PICTURE && b.kind == MARK_PICTURE && a.line == b.line && a.h > 0 && b.col == a.w + 1) { return true; } }
+        return false;
+    }
     void run(const byte[] command) { byte line[256]; int n = try Bytes::put(line, 0, command); try Typed::run(line, 0, n); }
     void say(const byte[] what) { try Editor::clear(); App::focus = FOCUS_PROMPT; try Look::press(what, 0); try Look::tap(Keys::ENTER, 0); }
     bool quiet() { return count(IgCall) == 0 && !Instagram::page_due && try Instagram::connected() && try IgKept::cold() == null; }
@@ -27,7 +32,7 @@ module Test {
         return false;
     }
 
-    int sent_at; int closest = 1000000;
+    Download@ film; int sent_at; int closest = 1000000;
     pub void step() {
         int s = Look::stage;
         if (IgWire::last != sent_at) { if (sent_at != 0 && IgWire::last - sent_at < closest) { closest = IgWire::last - sent_at; } sent_at = IgWire::last; }
@@ -217,10 +222,47 @@ module Test {
         } else if (s == 30) {
             if (!(try Look::shows("Use /login instagram"))) { return; }
             try Look::check(!(try quiet()), "and it stays so");
+            try Browser::make();
+            try Look::next();
+        } else if (s == 31) {
+            if (!(try Browser::ready())) { return; }
+            try run("/login instagram browser 7");
+            try Look::next();
+        } else if (s == 32) {
+            if (!(try Look::shows("Could not import Instagram auth."))) { return; }
+            try Look::check(count(IgCall) == 0, "a tab of the browser that shows something else is no good");
+            try run("/login instagram browser");
+            try Look::next();
+        } else if (s == 33) {
+            if (!(try Look::shows("Instagram connected.")) || !(try quiet())) { return; }
+            try Look::check(try chat("Maya Lopes") != null, "logged in with the browser's cookies");
+            byte url[32]; int n = try Bytes::put(url, 0, "instagram:reel/C1RkUTvEALp"); byte name[16]; int m = try Bytes::put(name, 0, "reel.mp4");
+            film = try Downloads::fetch(url, 0, n, name, 0, m, 0, false, true);
+            try App::go(try chat("Theo Martin"));
+            try Look::next();
+        } else if (s == 34) {
+            if (!(try film.done) || !(try quiet())) { return; }
+            byte words[128]; int n = file_read(film.path, words) catch 0;
+            try Look::check(try film.why == 0 && try Bytes::has(words, n, "Record demo media"), "a reel is asked for when it is wanted");
+            try file_remove(film.path);
+            try Look::check(try album(), "two pictures of an album side by side");
             try Look::check(closest >= 250, "never two questions at once");
             try Look::done();
         }
     }
+}
+
+// A browser that says which cookies it has.
+module Browser {
+    Running@ job; byte path[300]; byte args[320];
+    pub void make() {
+        byte what[2048]; int k = try Bytes::put(what, 0, "#!/bin/sh\ncase \"$1 $2\" in\n'tabs --json') echo '{\"tabs\":[{\"id\":7,\"url\":\"https://example.com/\"}]}' ;;\n'cookies --url') [ \"$VIMBROWSER_CLI_COOKIE_VALUES\" = 1 ] && echo '{\"cookies\":[{\"domain\":\".instagram.com\",\"name\":\"sessionid\",\"value\":\"demo-session-not-real\"},{\"domain\":\".instagram.com\",\"name\":\"csrftoken\",\"value\":\"demo\"},{\"domain\":\".instagram.com\",\"name\":\"ds_user_id\",\"value\":\"17841400000000001\"},{\"domain\":\"example.com\",\"name\":\"other\",\"value\":\"x\"}]}' ;;\n*) exit 1 ;;\nesac\n");
+        try file_write("browser", what, k);
+        int n = env_read("DC_DATA", path); n = try Bytes::put(path, n, "/browser");
+        copy(IgLogin::browser, path);
+        job = try Run::start("chmod 700 \"$1\"", path, n, "", 0, 5000);
+    }
+    pub bool ready() { if (!(try Run::over(job))) { return false; } try free job; return true; }
 }
 
 // The session is there as the client before this one left it: a test begins with nothing else.

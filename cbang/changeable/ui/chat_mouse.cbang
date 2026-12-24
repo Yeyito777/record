@@ -21,8 +21,9 @@ module ChatMouse {
         }
         x -= App::chat_rect.col + 1;
         Sight g = try ChatCursor::see(s);
-        s.col = x < 0 || g.part == PART_PICTURE ? 0 : x;
+        s.col = x < 0 ? 0 : x;
         int found = try ChatMarks::picture(s);
+        if (found == 0 && g.part == PART_PICTURE) { s.col = 0; }
         on = x >= 0 && (x < g.n || found > 0 || try ChatMarks::beside(s) > 0);
         if (found == 0) { s = try ChatCursor::settled(s); }
         return s;

@@ -72,7 +72,7 @@ module ChatMarks {
             if (m.kind != MARK_PICTURE || m.open != 0 || m.cover) { continue; }
             if (k + 1 == which) { shown = nth; }
             int n = try Store::get(m.url, url, 0, len(url)); int t = try Lay::file_name(name, 0, m);
-            try Viewer::add(try Pictures::fitting(url, 0, n, m.wide, m.tall, m.box), url, 0, n, name, 0, t, m.wide, m.tall);
+            try Viewer::add(try ChatPaint::wanted(m), url, 0, n, name, 0, t, m.wide, m.tall);
             nth++;
         }
         try Viewer::show(shown);
