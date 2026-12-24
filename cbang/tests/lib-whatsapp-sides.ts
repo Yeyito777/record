@@ -79,7 +79,7 @@ export class Now extends Side {
         set: async (data: any) => { for (const type of Object.keys(data)) for (const [id, v] of Object.entries(data[type])) if (v) keys.set(`${type}.${id}`, v); else keys.delete(`${type}.${id}`); },
       } as any }, saveCreds: async () => {} }),
       versionFetcher: async () => [2, 3000, this.wa.revision],
-      socketFactory: (config) => makeWASocket({ ...config, waWebSocketUrl: `wss://127.0.0.1:${this.wa.port}/ws/chat`, agent }) as any,
+      socketFactory: (config) => makeWASocket({ ...config, getMessage: async (key: any) => this.sent.get(key.id), waWebSocketUrl: `wss://127.0.0.1:${this.wa.port}/ws/chat`, agent }) as any,
       callbacks: { onQr: ({ qr }: any) => { this.code = qr; } },
     });
     const { state } = this;
@@ -110,9 +110,10 @@ export class Now extends Side {
     const sent = await socket.sendMessage(chat, { text, ...(mentions.length ? { mentions } : {}) }, buildWhatsAppSendOptions(quoted, after));
     // It means to remember that they have our token, but writes that where it is lost (into a transaction that is over).
     if (chat.endsWith("@s.whatsapp.net")) { await wait(20); const name = this.keys.get(`lid-mapping.${chat.split("@")[0]}`), key = `tctoken.${name ? `${name}@lid` : chat}`; this.keys.set(key, { token: Buffer.alloc(0), senderTimestamp: Math.floor(Date.now() / 1000), ...this.keys.get(key) }); }
-    this.mine.push(sent!.key.id!); upsertWhatsAppMessages(this.state, [toWhatsAppMessage(sent!, { selfId: socket.user?.id })!], { preferExisting: true });
+    this.sent.set(sent!.key.id!, sent!.message); this.mine.push(sent!.key.id!); upsertWhatsAppMessages(this.state, [toWhatsAppMessage(sent!, { selfId: socket.user?.id })!], { preferExisting: true });
   }
   timers = new Map<string, number>();
+  sent = new Map<string, any>();                                    // the current client has no such memory, and so says something again only to the first that asks, and to nobody's second device
   key(chat: string, wa: string) { const m = this.message(chat, wa); return { remoteJid: chat, id: m.key.id, fromMe: m.fromMe, participant: m.fromMe ? undefined : m.key.participantId }; }
   async edit(chat: string, wa: string, text: string) { await this.backend.getSocket().sendMessage(chat, { text, edit: this.key(chat, wa) }); }
   async revoke(chat: string, wa: string) { await this.backend.getSocket().sendMessage(chat, { delete: this.key(chat, wa) }); }

@@ -131,6 +131,15 @@ export class Post {
     throw new Error(`${id} was not asked for the ${nth}. time`);
   }
 
+  // One of them asks to have a message of the client again. `keys`: as it has begun anew, and has no session any more.
+  async unread(d: Device, chat: string, id: string, how: { count?: number; keys?: boolean; lid?: boolean } = {}) {
+    const from = d.person.jid(!!how.lid, d.number), count = `${how.count ?? 1}`; const group = chat.endsWith("@g.us"); const content: Node[] = [{ tag: "retry", attrs: { count, id, t: `${Math.floor(Date.now() / 1000)}`, v: "1" } }];
+    if (how.keys) { for (const key of Object.keys(d.store)) if (key.startsWith("session/")) delete d.store[key]; const user = d.bundle(d.jid); content.push(child(user, "registration")!, { tag: "keys", attrs: {}, content: (user.content as Node[]).filter((n) => n.tag !== "registration") }); }
+    else content.push({ tag: "registration", attrs: {}, content: encodeBigEndian(d.creds.registrationId) });
+    this.line!.send({ tag: "receipt", attrs: { from: group ? chat : from, id, type: "retry", t: `${Math.floor(Date.now() / 1000)}`, ...(group ? { participant: from } : d.person === this.me ? { recipient: chat } : {}) }, content });
+    await new Promise((done) => setTimeout(done, 150));
+  }
+
   // ---- from the client ----
 
   private async open(d: Device, enc: Node, chat: string): Promise<proto.IMessage> {

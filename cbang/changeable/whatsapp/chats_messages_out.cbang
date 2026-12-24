@@ -23,7 +23,7 @@ struct Post {
     int edit;                               // what WhatsApp is told: 1 an edit, 7 a deletion, 8 one as an admin
     long shown; long letter;                // the id the screen shows it with, and that of the letter: its own, or the one it changes
     int was; bool on;                       // CHANGE: what the screen showed before; a reaction that is not taken back
-    bool anew;                              // everybody's devices are asked for, known or not
+    bool anew;                              // the devices of the group's members are asked for, known or not
     long at; int since;
 }
 struct Seal { int to; int at; int n; bool first; }                              // to: in Devices::list
@@ -572,7 +572,7 @@ module Posts {
         try askers[a].times += 1;
         bool all = try Devices::number(who) == 0;
         Post@ p = try make(all ? POST_ALL : POST_AGAIN, to, id);
-        try p.body = try Store::put(own, body.at, body.n); try p.count = times; try p.anew = all;
+        try p.body = try Store::put(own, body.at, body.n); try p.count = times; try p.anew = all && try Mail::ends(to, "@g.us");
         if (!all) { try p.who = try put(who); }
     }
 }

@@ -84,6 +84,16 @@ const steps: Step[] = [
     await side.edit(MIKA, "-11", "hello, better"); await side.edit(GROUP, "-9", "to all of you, better"); await side.edit(LIDS, "-7", "better names");
     await side.revoke(MIKA, "-6"); await side.revoke(GROUP, "-4"); await side.revoke(LIDS, "B4");
   }, shown: (all) => all.filter((m) => m.wa !== "B4" && !(m.wa.startsWith("3EB0") && ["that I mean", "no"].includes(m.text))) },
+  { name: "asked again", ms: 600, does: async (side, { mika, rosa, ben }) => {
+    const { post } = side; const [m, m3, r, b, b1, b2] = [...mika.devices, ...rosa.devices, ...ben.devices] as any;
+    await side.send(MIKA, "one"); await side.send(ROSA, "two"); await side.send(GROUP, "three"); await side.send(LIDS, "four"); await side.send(MIKA, "five");
+    const [one, two, three, four, five] = side.mine.slice(-5) as [string, string, string, string, string];
+    await post.unread(m3, MIKA, one); await post.unread(m3, MIKA, one, { count: 2, keys: true }); await post.unread(m, MIKA, one); await post.unread(r, ROSA, two, { keys: true });
+    await post.unread(post.me.devices[1]!, MIKA, one); await post.unread(post.me.devices[0]!, ROSA, two);
+    await post.unread(b2, GROUP, three); await post.unread(b2, GROUP, three, { count: 2, keys: true }); await post.unread(b, GROUP, three, { keys: true }); await post.unread(b1, LIDS, four, { lid: true, keys: true }); await post.unread(b1, GROUP, "3EB0NOTOURS");
+    for (let i = 1; i < 7; i++) await post.unread(m3, MIKA, five, { count: i, keys: i % 2 === 0 });
+    await side.send(GROUP, "after that"); await side.send(LIDS, "after that"); await side.send(MIKA, "after that");
+  } },
   { name: "files", does: async ({ post }, { mika, rosa, next }) => {
     const m = mika.devices[0]!; const file = { mediaKey: Buffer.alloc(32, 7), directPath: "/v/t62/file?x=1", url: "https://mmg.whatsapp.net/v/t62/file?x=1", fileEncSha256: Buffer.alloc(32, 1), fileSha256: Buffer.alloc(32, 2) };
     const all: any[] = [
