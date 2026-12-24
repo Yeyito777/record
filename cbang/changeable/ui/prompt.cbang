@@ -147,7 +147,7 @@ module Prompt {
     bool mine(Message@ m) { return alive(Model::me) && try m.author == Model::me; }
 
     pub void reply(Message@ m, bool pings) {
-        if (!alive(m)) { try App::tell("Select a message to reply.", TONE_MUTED); return; }
+        if (!alive(m) || try m.state == MESSAGE_NOTE) { try App::tell("Select a message to reply.", TONE_MUTED); return; }
         if (!(try sent(m, "Wait until the message is sent before replying to it."))) { return; }
         try stop_reacting();
         reply_to = m; ping = pings && !(try mine(m));
@@ -193,7 +193,7 @@ module Prompt {
 
     // Reacts with the one emoji that is written there, or takes it back.
     pub void react_with(Message@ m, const byte[] words, int from, int n, bool on, bool from_prompt) {
-        if (!(try sent(m, "Wait until the message is sent before reacting."))) { if (!alive(m)) { try App::tell("Select a message in history before reacting.", TONE_WARNING); } return; }
+        if (!(try sent(m, "Wait until the message is sent before reacting."))) { if (!alive(m) || try m.state == MESSAGE_NOTE) { try App::tell("Select a message in history before reacting.", TONE_WARNING); } return; }
         if (!(try EmojiText::read(words, from, n))) { try App::tell("Choose one emoji (type :name then Tab).", TONE_WARNING); return; }
         if (from_prompt && !(try stop_reacting())) { try clear(); }
         try Discord::react(m, EmojiText::id, EmojiText::name, EmojiText::nname, on);

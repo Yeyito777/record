@@ -173,7 +173,7 @@ module ImagesCommand : Commands(210) {
     int words(byte[] dst) { return try Bytes::put(dst, 0, "show\tExpand visible image attachments automatically\nhide\tKeep images collapsed until Enter is pressed\n"); }
     void run(const byte[] rest, int n) {
         bool show = try Bytes::is(rest, 0, n, "show");
-        if (n == 0) { try Typed::say(try Config::is("images.mode", "show") ? "Images: show" : "Images: hide"); return; }
+        if (n == 0) { try Typed::say(try Config::is("images.mode", "hide") ? "Images: hide" : "Images: show"); return; }
         if (!show && !(try Bytes::is(rest, 0, n, "hide"))) { try Typed::say("Usage: /images hide|show"); return; }
         try Config::keep_text("images.mode", show ? "show" : "hide", 4);
         try Chat::pictures(show);

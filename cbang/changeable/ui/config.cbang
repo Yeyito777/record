@@ -24,7 +24,7 @@ module Config {
     pub void begin() {
         if (arg_count() > 0) { fill(dir, 0); ndir = try arg_read(0, dir); }
         nsrc = 0; nmine = 0;
-        load() catch (e) { nsrc = 0; print("config.json:", e); }
+        load() catch (e) { nsrc = 0; print("config.json:", e); if (e != NotFound) { try App::tell("config.json could not be read.", TONE_WARNING); } }
         int n = file_read("settings.json", mine) catch 0;
         nmine = n;
         parse(mine, nmine, set) catch (e) { nmine = 0; Json1 none; set[0] = none; set[1] = none; print("settings.json:", e); }
@@ -43,6 +43,15 @@ module Config {
         while (at < size) { int n = try disk_read(path, at, next_mine); if (n == 0) { break; } try Bytes::move(src, at, next_mine, 0, n); at += n; }
         nsrc = at;
         try parse(src, nsrc, list);
+    }
+
+    // The name of the theme. The client before this one kept it in a file of its own.
+    pub void theme(byte[] dst) {
+        if (try text("theme", dst) > 0 || ndir == 0) { return; }
+        byte path[1100]; byte old[256];
+        try beside(path, "theme.json");
+        int n = disk_read(path, 0, old) catch 0;
+        for (int i = 0; i + 10 <= n; i++) { if (try Bytes::same(old, i, "\"cerberus\"", 0, 10)) { copy(dst, "cerberus"); } }
     }
 
     // The value called "a.b" in config.json.

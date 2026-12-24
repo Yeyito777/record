@@ -403,6 +403,9 @@ module Chat {
         try Shortcuts::to(FOCUS_HISTORY);
     }
 
+    // Back to all messages, wherever the keyboard is.
+    pub void unpinned() { if (pins) { try restart(); pins = false; try App::redraw(); } }
+
     pub void details() {
         Lay::details = !Lay::details; Lay::version++;
         try Config::keep_yes("images.details", Lay::details);

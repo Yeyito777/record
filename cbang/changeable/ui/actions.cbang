@@ -57,7 +57,8 @@ module Actions : Overlays(40) {
     // Mutes what a row shows, or takes that back.
     pub void mute(Row r) {
         if (r.kind == ROW_OLDER) { return; }
-        if (r.kind == ROW_SERVER && !(try Homes::is_place(r.id))) { try Manage::mute_guild(r.guild, !(try r.guild.muted)); }
+        if (r.kind == ROW_VOICE) { try Calls::hush(try r.voice.user); }
+        else if (r.kind == ROW_SERVER && !(try Homes::is_place(r.id))) { try Manage::mute_guild(r.guild, !(try r.guild.muted)); }
         else if (r.kind == ROW_CATEGORY || r.kind == ROW_CHANNEL) { try Manage::mute_channel(r.channel, !(try r.channel.muted)); }
         else { try App::tell("Select a server, category, channel, DM, or group chat to mute or unmute it.", TONE_WARNING); }
     }

@@ -34,21 +34,23 @@ module Test {
         if (s == 19) { try click("Record Lounge"); }
         if (s == 20) { for (int i = 0; i < len(SideRows::list); i++) { if (try SideRows::list[i].kind == ROW_VOICE && try SideRows::list[i].voice.user != Model::me) { try SideRows::pick(i); break; } } try Look::press(";", 0); }
         if (s == 21) { try Look::press("jj", 0); try enter(); }
-        if (s == 22) { try Look::press("/quiet", 0); try enter(); try enter(); try Look::press(":noh", 0); try enter(); }
-        if (s == 23) { try Look::press(";", Keys::CTRL); }
-        if (s == 24) { try Shortcuts::to(FOCUS_MEMBERS); try Look::press("G", 0); }
-        if (s == 25) { try Shortcuts::to(FOCUS_SIDE); try Look::press("/quiet", 0); try enter(); try Look::press(";j", 0); try enter(); try enter(); }
-        if (s == 26) { try Look::press(":noh", 0); try enter(); }
-        if (s == 27) { try Side::unread(1); }
-        if (s == 28) { try Look::press(":noh", 0); try enter(); began = time_ms(); }
-        if (s == 29) { SideRows::server = 1; try SideRows::stir(); try Look::trick("typing"); }
-        if (s == 30) { Screen::rows = 20; try App::redraw(); try Look::press("gg", 0); }
-        if (s == 31) { for (int i = 0; i < 3; i++) { try Look::mouse(8, 5, 65, false); } }
-        if (s == 32) { try Look::mouse(8, 60, 35, false); }
-        if (s == 33) { try Shortcuts::to(FOCUS_SIDE); try Config::keep_text("sidebar.arrows", "show", 4); try Side::changed(); try Look::press("gg", 0); }
-        if (s == 34) { try Config::keep_text("sidebar.arrows", "hide", 4); try Config::keep_text("sidebar.folders", "navigate", 8); try Side::changed(); try enter(); try Look::press("jvfInner", 0); try enter(); }
-        if (s == 35) { try Look::press("l", 0); }
-        if (s == 36) { try Look::press("h", 0); }
+        if (s == 22) { try Look::press("m", 0); try enter(); }
+        if (s == 23) { try Look::press("m", 0); }
+        if (s == 24) { try Look::press("/quiet", 0); try enter(); try enter(); try Look::press(":noh", 0); try enter(); }
+        if (s == 25) { try Chat::pinned(); try Shortcuts::to(FOCUS_SIDE); try Look::tap(Keys::ESCAPE, 0); try Look::press(";", Keys::CTRL); }
+        if (s == 26) { try Shortcuts::to(FOCUS_MEMBERS); try Look::press("G", 0); }
+        if (s == 27) { try Shortcuts::to(FOCUS_SIDE); try Look::press("/quiet", 0); try enter(); try Look::press(";j", 0); try enter(); try enter(); }
+        if (s == 28) { try Look::press(":noh", 0); try enter(); }
+        if (s == 29) { try Side::unread(1); }
+        if (s == 30) { try Look::press(":noh", 0); try enter(); began = time_ms(); }
+        if (s == 31) { SideRows::server = 1; try SideRows::stir(); try Look::trick("typing"); }
+        if (s == 32) { Screen::rows = 20; try App::redraw(); try Look::press("gg", 0); }
+        if (s == 33) { for (int i = 0; i < 3; i++) { try Look::mouse(8, 5, 65, false); } }
+        if (s == 34) { try Look::mouse(8, 60, 35, false); }
+        if (s == 35) { try Shortcuts::to(FOCUS_SIDE); try Config::keep_text("sidebar.arrows", "show", 4); try Side::changed(); try Look::press("gg", 0); }
+        if (s == 36) { try Config::keep_text("sidebar.arrows", "hide", 4); try Config::keep_text("sidebar.folders", "navigate", 8); try Side::changed(); try enter(); try Look::press("jvfInner", 0); try enter(); }
+        if (s == 37) { try Look::press("l", 0); }
+        if (s == 38) { try Look::press("h", 0); }
     }
 
     bool right(int s) {
@@ -93,16 +95,18 @@ module Test {
         }
         if (s == 20) { try Look::check(try Look::shows("▸ Mute") && try Look::shows("Volume 100%") && try Look::shows("Server Mute") && try Look::shows("Ban From Server"), "the menu of somebody in a voice channel"); }
         if (s == 21) { if (Actions::shown || !(try here().voice.held_muted)) { return false; } try Look::check(try on("🔇"), "muted by us"); }
-        if (s == 22) {
+        if (s == 22) { try Look::check(try Sound::ignored(try here().voice.user.id) && try on("🔕"), "m does not let us hear them, and enter does nothing"); }
+        if (s == 23) { try Look::check(!(try Sound::ignored(try here().voice.user.id)), "and heard again"); }
+        if (s == 24) {
             if (App::chat == null || try App::chat.asking) { return false; }
             try Look::check(try Look::shows("Record Lounge / #quiet"), "a channel opened");
         }
-        if (s == 23) { if (!(try Look::shows(" Members (47)"))) { return false; } try Look::check(try Look::shows("▸ Demo User"), "the member list, on ourselves"); }
-        if (s == 24) { try Look::check(Members::at == 46, "its end"); }
-        if (s == 25) { if (alive(App::chat)) { return false; } try Look::check(try row("# quiet") < 0, "a channel deleted"); }
-        if (s == 26) { return SideRows::nseek == 0; }
-        if (s == 27) { try Look::check(alive(App::chat) && try SideRows::place_of(App::chat) == SideRows::current && (try here()).channel == App::chat, "the next chat with something new"); }
-        if (s == 28) {
+        if (s == 25) { if (!(try Look::shows(" Members (47)"))) { return false; } try Look::check(try Look::shows("▸ Demo User"), "the member list, on ourselves"); try Look::check(!Chat::pins, "escape in the sidebar leaves the pinned messages"); }
+        if (s == 26) { try Look::check(Members::at == 46, "its end"); }
+        if (s == 27) { if (alive(App::chat)) { return false; } try Look::check(try row("# quiet") < 0, "a channel deleted"); }
+        if (s == 28) { return SideRows::nseek == 0; }
+        if (s == 29) { try Look::check(alive(App::chat) && try SideRows::place_of(App::chat) == SideRows::current && (try here()).channel == App::chat, "the next chat with something new"); }
+        if (s == 30) {
             if (time_ms() - began < 600) { return false; }          // by then it is saved
             byte kept[4096]; byte id[32];
             int n = try Config::json("sidebar.state", kept);
@@ -111,7 +115,7 @@ module Test {
             for (int i = 0; i + m <= n; i++) { if (try Bytes::same(kept, i, id, 0, m)) { there = true; } }
             try Look::check(there, "what is open is kept");
         }
-        if (s == 29) {
+        if (s == 31) {
             Channel@ c = try Model::channel(try Look::known("direct"));
             if (!(try Side::writes(c))) { return false; }
             byte name[256]; int n = try Model::channel_name(c, name, 0, 200); try Bytes::put(name, n, " ");
@@ -122,13 +126,13 @@ module Test {
             }
             try Look::check(turning, "somebody writing");
         }
-        if (s == 30) { try Look::check(Side::top == 0 && SideRows::at == 0, "a low window"); }
-        if (s == 31) { try Look::check(Side::top == 3 && SideRows::at == 9 && App::focus == FOCUS_SIDE, "the wheel, and what is under the mouse selected"); }
-        if (s == 32) { try Look::check(App::focus != FOCUS_SIDE, "the mouse leaves with the keyboard"); }
-        if (s == 33) { try Look::check(try Look::shows("▸ ▾ ") && try on("Direct Messages"), "arrows"); }
-        if (s == 34) { try Look::check(try on("📁 Inner/ 1") && Side::top == 0, "a folder with the server that was selected"); }
-        if (s == 35) { try Look::check(try row(" Inner/") == 0 && try row("..") == 2 && len(SideRows::list) == 2, "a folder by itself"); }
-        if (s == 36) {
+        if (s == 32) { try Look::check(Side::top == 0 && SideRows::at == 0, "a low window"); }
+        if (s == 33) { try Look::check(Side::top == 3 && SideRows::at == 9 && App::focus == FOCUS_SIDE, "the wheel, and what is under the mouse selected"); }
+        if (s == 34) { try Look::check(App::focus != FOCUS_SIDE, "the mouse leaves with the keyboard"); }
+        if (s == 35) { try Look::check(try Look::shows("▸ ▾ ") && try on("Direct Messages"), "arrows"); }
+        if (s == 36) { try Look::check(try on("📁 Inner/ 1") && Side::top == 0, "a folder with the server that was selected"); }
+        if (s == 37) { try Look::check(try row(" Inner/") == 0 && try row("..") == 2 && len(SideRows::list) == 2, "a folder by itself"); }
+        if (s == 38) {
             try Look::check(try row(" Servers") == 0 && try on("Inner/ 1"), "and out of it");
             try Look::done();
             return false;

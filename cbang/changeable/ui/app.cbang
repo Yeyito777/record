@@ -69,7 +69,7 @@ module App {
         if (!term_ok() && Screen::cols == 0) { print("dc needs a terminal: start it with ./dc"); quit(); return; }     // a test sets the size itself
         try Config::begin();
         byte which[16];
-        try Config::text("theme", which);
+        try Config::theme(which);
         try Theme::use(which);
         byte leave[] = { 27, '_', 'G', 'a', '=', 'd', ',', 'd', '=', 'A', 27, '\\', 27, '[', '<', 'u', 27, '[', '?', '1', '0', '0', '3', 'l', 27, '[', '?', '1', '0', '0', '6', 'l', 27, '[', '?', '1', '0', '0', '4', 'l',
                          27, '[', '?', '2', '0', '0', '4', 'l', 27, '[', '?', '5', '5', '2', '2', 'l', 27, '[', '?', '2', '0', '2', '6', 'l', 27, '[', '?', '2', '0', '3', '2', 'l', 27, ']', '1', '1', '2', 27, '\\', 27, '[', '?', '1', '0', '4', '9', 'l',

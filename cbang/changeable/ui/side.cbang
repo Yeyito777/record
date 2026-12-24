@@ -657,7 +657,6 @@ module Side {
             case ROW_CHANNEL:
                 if (try r.channel.sort == SORT_VOICE) { try Calls::start(r.channel); }
                 else if (try r.channel.sort != SORT_FORUM) { try open(r.channel); }         // a forum holds threads, which are listed below it
-            case ROW_VOICE: try Calls::hush(try r.voice.user);
             default: return;
         }
     }
@@ -670,7 +669,7 @@ module Side {
         if (e.kind != IN_KEY) { return; }
         int was = half_typed; half_typed = 0;
         int plain = e.mods & ~Keys::SHIFT;
-        if (e.key == Keys::ESCAPE) { marking = false; return; }
+        if (e.key == Keys::ESCAPE) { marking = false; try Chat::unpinned(); return; }
         if (was != 0) { if (e.text == 'g' && plain == 0) { try ends(false); } return; }
         if (e.key == 'e' && e.mods == (Keys::CTRL | Keys::SHIFT)) { try arrange(0); return; }
         if (plain != 0) { return; }
