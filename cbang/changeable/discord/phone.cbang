@@ -119,6 +119,7 @@ module Phone {
             else { try call_step(now); }
         }
         try Stream::step(now);
+        try Show::step(now);
         if (state == PHONE_ON || try Tunes::playing()) { try Sound::play(now); } else { try Sound::rest(); }
     }
 

@@ -44,7 +44,8 @@ function cipher(key: Buffer, count: Buffer) {
   const tag = (extra: Buffer, text: Buffer) => { const sizes = Buffer.alloc(16); sizes.writeUInt32LE(extra.length, 0); sizes.writeUInt32LE(text.length, 8); return poly(chacha(sub, [0, 0, 0], 0, Buffer.alloc(32)), Buffer.concat([pad(extra), pad(text), sizes])); };
   return {
     seal: (extra: Buffer, text: Buffer) => { const c = chacha(sub, [0, 0, 0], 1, text); return Buffer.concat([c, tag(extra, c)]); },
-    open: (extra: Buffer, text: Buffer) => { const c = text.subarray(0, -16); return tag(extra, c).equals(text.subarray(-16)) ? chacha(sub, [0, 0, 0], 1, c) : null; },
+    /** `trusted`: the tag is not looked at, which takes most of the time. */
+    open: (extra: Buffer, text: Buffer, trusted = false) => { const c = text.subarray(0, -16); return trusted || tag(extra, c).equals(text.subarray(-16)) ? chacha(sub, [0, 0, 0], 1, c) : null; },
   };
 }
 
@@ -75,7 +76,7 @@ export class VoiceServer {
   people: Person[] = [];
   /** The client. `inside`: it is in the group and can understand the others. */
   ws: any = null; ssrc = 0; key = Buffer.alloc(32); back: RemoteInfo | null = null; inside = false; leaf = 0; pack = Buffer.alloc(0);
-  session = ""; token = ""; beatMs = 1000; deaf = false; refuse = false;
+  session = ""; token = ""; beatMs = Number(process.env.DC_TEST_BEAT_MS ?? 1000); deaf = false; refuse = false;
   /** Every message since the last connection that was not a resumption, to send again what was missed. */
   private sent: Array<{ seq: number; data: string | Buffer }> = []; private seq = 0; private count = 0; private transition = 1; private nextSsrc = 1000; private turned = 0;
   private waiting: Array<{ match: (op: number, d: any) => boolean; done: (d: any) => void }> = [];
@@ -84,12 +85,14 @@ export class VoiceServer {
   /** A report of the client's on what arrived (RTCP). */
   reported: (b: Buffer) => void = () => {};
   speaking = 0;
+  /** Where it may send pictures of its own, what it began with, and a packet with a part of one: head and body. */
+  allotted: any[] = []; began: any = null; private films = 0; filmed: ((head: Buffer, body: Buffer) => void) | null = null;
   random: (n: number) => number = (n) => Math.floor(Math.random() * n);
 
   constructor(readonly me: string, readonly channel: string) {
     this.udp.on("message", (packet, from) => this.packet(packet, from));
   }
-  async listen(): Promise<void> { await new Promise<void>((done) => this.udp.bind(0, "127.0.0.1", done)); this.port = this.udp.address().port; }
+  async listen(): Promise<void> { await new Promise<void>((done) => this.udp.bind(0, "127.0.0.1", done)); this.udp.setRecvBufferSize(4 << 20); this.port = this.udp.address().port; }
 
   // -- the WebSocket
 
@@ -127,8 +130,8 @@ export class VoiceServer {
   private binary(op: number, b: Buffer): void { if (op === 26) this.pack = Buffer.from(b); }
   private identify(ws: any, d: any): void {
     if (d.session_id !== this.session || d.token !== this.token || d.user_id !== this.me || d.max_dave_protocol_version !== 1) { ws.close(4004, "Authentication failed."); return; }
-    this.sent = []; this.seq = 0; this.ssrc = 500 + (this.nextSsrc++); this.back = null; this.inside = false;
-    this.say(2, { ssrc: this.ssrc, ip: "127.0.0.1", port: this.port, modes: ["aead_aes256_gcm_rtpsize", "aead_xchacha20_poly1305_rtpsize"], streams: [] });
+    this.began = d; this.sent = []; this.seq = 0; this.ssrc = 500 + (this.nextSsrc++); this.back = null; this.inside = false;
+    this.say(2, { ssrc: this.ssrc, ip: "127.0.0.1", port: this.port, modes: ["aead_aes256_gcm_rtpsize", "aead_xchacha20_poly1305_rtpsize"], streams: this.allotted });
   }
 
   // -- packets
@@ -141,6 +144,7 @@ export class VoiceServer {
     if (b.length === 8) { this.events("kept"); return; }
     if (!this.back || from.port !== this.back.port) return;
     if (b[1]! >= 200 && b[1]! <= 207) { const text = cipher(this.key, b.subarray(-4)).open(b.subarray(0, 8), b.subarray(8, -4)); if (text) this.reported(Buffer.concat([b.subarray(0, 8), text])); else this.events("badPacket"); return; }
+    if (this.filmed && (b[1]! & 127) !== 120) { const body = cipher(this.key, b.subarray(-4)).open(b.subarray(0, 16), b.subarray(16, -4), this.films++ % 8 !== 0); if (body) this.filmed(b.subarray(0, 16), body); else this.events("badPacket"); return; }
     const body = cipher(this.key, b.subarray(-4)).open(b.subarray(0, 12), b.subarray(12, -4));
     if (!body || b.readUInt32BE(8) !== this.ssrc || b[1] !== 120) { this.events("badPacket"); return; }
     const seq = b.readUInt16BE(2); const stamp = b.readUInt32BE(4);

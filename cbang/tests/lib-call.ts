@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { SILENCE, VoiceServer, type Person } from "./lib-voice";
-import { Stream, clip } from "./lib-stream";
+import { Shown, Stream, clip } from "./lib-stream";
 
 /** What people say, as packets of 20 ms: made by ../tools/sounds.ts. */
 const file = readFileSync(new URL("./voices.bin", import.meta.url));
@@ -63,7 +63,7 @@ export class Calls {
       if (there.length > 0) await server.change([], [], "comes");
     });
   }
-  private end(code: number): void { const c = this.call; this.stream?.stop(); this.stream = null; this.call = null; c?.server.ws?.close(code, "Disconnected."); setTimeout(() => c?.server.udp.close(), 500); }
+  private end(code: number): void { const c = this.call; this.stream?.stop(); this.stream = null; this.shown?.stop(); this.shown = null; this.call = null; c?.server.ws?.close(code, "Disconnected."); setTimeout(() => c?.server.udp.close(), 500); }
 
   // -- private calls: who is in the one the demo has
   inside: string[] = []; private place = "";
@@ -116,6 +116,7 @@ export class Calls {
   /** Ops 20 and 19 of the gateway: we want to watch, and do not any more. */
   watch(op: number, name: string): void {
     const [owner, channel] = name.split(":").reverse();
+    if (owner === this.me) { if (op === 19) this.unshow("user_requested"); return; }
     if (op === 19) { this.unwatch("user_requested", owner!); return; }
     const c = this.call; if (!c || c.channel !== channel) { this.told("STREAM_DELETE", { stream_key: name, reason: "stream_not_found" }); return; }
     this.stream?.stop();
@@ -135,7 +136,28 @@ export class Calls {
   loses(): void { this.stream?.stop(4006); this.stream = null; }
   private reads(words: Buffer[]): () => Buffer | null { let at = 0; return () => { const one = at < words.length ? words[at]! : SILENCE; at = (at + 1) % (words.length + 30); return one; }; }
 
-  socket(host: string): VoiceServer | null { return this.stream && host.startsWith(`demo-s${this.streams}.`) ? this.stream.server : this.call && host.startsWith(`demo-${this.call.number}.`) ? this.call.server : null; }
+  // -- our own stream
+  shown: Shown | null = null; private shows_ = 0; private shownAs = ""; pings = 0;
+  /** Ops 18, 21 and 22 of the gateway: we show our screen; somebody watches it. */
+  show(op: number, d: any): void {
+    if (op === 21) { this.pings++; return; }
+    if (op === 22) { if (this.shown) this.shown.paused = d.paused; return; }
+    const c = this.call; if (!c || c.channel !== d.channel_id || (c.guild ?? null) !== (d.guild_id ?? null) || d.type !== (c.guild ? "guild" : "call")) { console.error("a wrong request to stream:", JSON.stringify(d)); return; }
+    this.shown?.stop(4006);
+    const id = String(710000000000000000n + BigInt(++this.shows_)); const token = randomBytes(8).toString("hex"); const name = this.shownAs = `${c.guild ? `guild:${c.guild}` : "call"}:${c.channel}:${this.me}`;
+    const s = this.shown = new Shown(this.me, id, c.server.people[0]?.id ?? "1", this.shown);
+    this.state(c.guild, c.channel, this.me, c.server.session, { ...this.mute, self_stream: true });
+    this.told("STREAM_CREATE", { stream_key: name, rtc_server_id: id, rtc_channel_id: c.channel, region: "toronto", viewer_ids: [], paused: true });
+    s.start(c.server.session, token, () => this.told("STREAM_SERVER_UPDATE", { stream_key: name, guild_id: null, token, endpoint: `demo-o${this.shows_}.discord.media:2083` })).catch((e) => console.error("our stream:", e));
+  }
+  unshow(reason: string, unavailable = false): void {
+    if (!this.shown) return;
+    const c = this.call; this.shown.stop(4014); if (!unavailable) this.shown = null;
+    if (c && !unavailable) this.state(c.guild, c.channel, this.me, c.server.session, { ...this.mute, self_stream: false });
+    this.told("STREAM_DELETE", { stream_key: this.shownAs, reason, unavailable });
+  }
+
+  socket(host: string): VoiceServer | null { return this.shown && host.startsWith(`demo-o${this.shows_}.`) ? this.shown.server : this.stream && host.startsWith(`demo-s${this.streams}.`) ? this.stream.server : this.call && host.startsWith(`demo-${this.call.number}.`) ? this.call.server : null; }
 
   // -- talking
   private turns = 0; private memory: Array<{ at: number; opus: Buffer }> = [];

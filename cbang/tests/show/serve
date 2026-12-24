@@ -1,0 +1,4 @@
+#!/bin/sh
+# The fake Discord, which receives what we show. It takes its time to answer: decoding it all is work. Usage: serve DIR
+export DC_TEST_BEAT_MS=5000
+exec "$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/../discord/serve" "$1"

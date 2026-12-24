@@ -392,6 +392,88 @@ module Dave {
         return end + 3 - from;
     }
 
+    // How many bytes of a part of a picture must stay readable, for those who cut it into packets: up to the number of
+    // the settings it uses, which is the third of its numbers of a few bits each. at: where its first byte is.
+    int plain_of(const byte[] buf, int at, int end) {
+        int kind = try buf[at] & 31;
+        if (kind != 1 && kind != 5) { return end - at; }
+        int bit = 0; int from = at + 1;
+        for (int i = 0; i < 3; i++) {
+            int zeros = 0; int skip = -1;               // skip: bits of the number after its first 1
+            while (skip != 0) {
+                int o = from + (bit >> 3);
+                if (o >= end) { return end - at; }
+                if ((bit & 7) == 0 && (bit >> 3) >= 2 && try buf[o] == 3 && try buf[o - 1] == 0 && try buf[o - 2] == 0) { bit += 8; continue; }       // put in lest it look like a beginning
+                bool one = (try buf[o] >> (7 - (bit & 7)) & 1) == 1;
+                bit++;
+                if (skip > 0) { skip--; } else if (one) { skip = zeros; } else { zeros++; if (zeros > 31) { return end - at; } }
+            }
+        }
+        int n = 2 + (bit >> 3);
+        return n < end - at ? n : end - at;
+    }
+
+    int open_at[512];                 // where the readable parts of a picture are: begin, end, ...
+
+    // Whether something in a..b looks like the beginning of a part, which would confuse those who cut the picture.
+    bool confuses(const byte[] buf, int a, int b) {
+        for (int i = a + 2; i < b; i++) {
+            int c = try buf[i];
+            if (c > 1) { i += 2; continue; }            // it is neither the end nor the middle of one
+            if (try buf[i - 1] == 0 && try buf[i - 2] == 0) { return true; }
+            if (c == 1) { i += 2; }
+        }
+        return false;
+    }
+
+    // Encrypts a picture of n bytes, H.264 of m parts that begin at starts[] with 00 00 00 01, where it is, and gives
+    // how long it is then: at most 268 more. -1 if it must not be sent, or cannot be.
+    pub int seal_film(int k, byte[] buf, int n, const int[] starts, int m) {
+        if (try line[k].version == 0) { return n; }
+        if (!(try line[k].ready) || n > len(inner)) { return -1; }
+        int ranges = 0; int nclear = 0; int ninner = 0;
+        for (int i = 0; i < m; i++) {
+            int a = try starts[i]; int end = i + 1 < m ? try starts[i + 1] : n;
+            int b = a + 4 + try plain_of(buf, a + 4, end);
+            if (ranges > 0 && try open_at[ranges * 2 - 1] == a) { try open_at[ranges * 2 - 1] = b; continue; }
+            if (ranges == 256) { return -1; }
+            try open_at[ranges * 2] = a; try open_at[ranges * 2 + 1] = b; ranges++;
+        }
+        int done = 0;
+        for (int i = 0; i <= ranges; i++) {
+            int a = i < ranges ? try open_at[i * 2] : n; int b = i < ranges ? try open_at[i * 2 + 1] : n;
+            try Bytes::move(inner, ninner, buf, done, a - done); ninner += a - done;
+            if (nclear + b - a > len(clear)) { return -1; }
+            try Bytes::move(clear, nclear, buf, a, b - a); nclear += b - a;
+            done = b;
+        }
+        byte nonce[12]; byte tag[16]; byte tail[1600];
+        for (int once = 0; once < 10; once++) {
+            int count = try line[k].number + 1;
+            try line[k].number = count;
+            int turn = (count >> 24) & 255;
+            if (turn != try line[k].turn) { try line[k].key = try turned(line[k].base, turn); try line[k].turn = turn; }
+            try put_int(nonce, 8, count);
+            try Gcm::seal(line[k].key, nonce, clear, nclear, inner, 0, ninner, tag);
+            try Bytes::move(tail, 0, tag, 0, 8);
+            int t = try put_number(tail, 8, (long)count & 0xffffffffL);
+            for (int i = 0; i < ranges; i++) { int a = try open_at[i * 2]; t = try put_number(tail, t, a); t = try put_number(tail, t, try open_at[i * 2 + 1] - a); }
+            if (t + 3 > 255) { return -1; }
+            try tail[t] = (byte)(t + 3); try tail[t + 1] = (byte)0xfa; try tail[t + 2] = (byte)0xfa; t += 3;
+            done = 0; int from = 0; bool good = true;
+            for (int i = 0; i <= ranges; i++) {
+                int a = i < ranges ? try open_at[i * 2] : n;
+                try Bytes::move(buf, done, inner, from, a - done); from += a - done;
+                if (i == ranges) { try Bytes::move(buf, n, tail, 0, t); a = n + t - 2; }
+                if (good && (a > done || i == ranges)) { good = !(try confuses(buf, done < 2 ? 0 : done - 2, a + 2 < n + t ? a + 2 : n + t)); }
+                done = i < ranges ? try open_at[i * 2 + 1] : n;
+            }
+            if (good) { return n + t; }
+            try Gcm::open(line[k].key, nonce, clear, nclear, inner, 0, ninner, tag, 0, 8);          // and once more with another number
+        }
+        return -1;
+    }
+
     // Whether what we send and hear is encrypted end to end.
     pub bool safe(int k) { return try line[k].version != 0 && try line[k].ready; }
 }

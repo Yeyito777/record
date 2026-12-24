@@ -307,6 +307,27 @@ module Live {
         try say();
     }
 
+    // We want to show our screen in this channel's call; server 0 for a private one.
+    pub void show(long server, long channel) {
+        if (state != LIVE_ON) { return; }
+        try begin(server != 0 ? "{\"op\":18,\"d\":{\"type\":\"guild\",\"guild_id\":\"" : "{\"op\":18,\"d\":{\"type\":\"call\",\"guild_id\":null");
+        if (server != 0) { try add_number(server); try add("\""); }
+        try add(",\"channel_id\":\""); try add_number(channel); try add("\"");
+        if (Regions::n > 0) {
+            int end = 1;
+            while (try Regions::names[end] != ',' && try Regions::names[end] != ']') { end++; }
+            try add(",\"preferred_region\":"); try Bytes::move(out, out_n, Regions::names, 1, end - 1); out_n += end - 1;
+        }
+        try add("}}");
+        try say();
+    }
+    // It goes on, or shows nothing for now.
+    pub void show_paused(const byte[] name, bool on) {
+        if (state != LIVE_ON) { return; }
+        try begin("{\"op\":22,\"d\":{\"stream_key\":\""); try add(name); try add(on ? "\",\"paused\":true}}" : "\",\"paused\":false}}");
+        try say();
+    }
+
     // Asks who is in a private channel's call, if there is one; CALL_CREATE says it.
     pub void call_of(Channel@ c) {
         if (state != LIVE_ON) { return; }

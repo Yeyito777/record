@@ -1,0 +1,228 @@
+// Our own stream: everybody in the call we are in can see this computer's first screen, and hear what it plays.
+//
+//     Show::begin()       also stop()
+//
+// It goes like Stream: Discord is asked for it over Live and says where its voice server is. What is shown comes from
+// Capture; pictures go out through Film. It ends with the call, and comes back when its line or server goes.
+
+enum ShowState { SHOW_OFF, SHOW_ASKING, SHOW_JOINING, SHOW_ON }
+
+enum ShowNote { SHOW_NOTHING, SHOW_WAITS, SHOW_GOOD, SHOW_TELLS, SHOW_WARNS, SHOW_FAILS }
+
+const int SHOW_LINE = 2;                // of Rtc
+
+module Show {
+    pub ShowState state; pub bool on; pub Channel@ channel;
+    pub bool seen;                      // pictures went out: it is a stream now
+    byte name[128]; long guild; long server; long place; byte token[256]; byte where[256]; byte session[128];
+    bool has_place; bool has_server; bool asked; int asked_at; int not_before; int wanted_at; int on_at; int began;
+    pub int tries;                      // to get it back, since it last went well
+    pub byte note[512]; pub ShowNote how;       // what is to be told; taken by whoever shows it
+    int encoder; bool has_encoder;
+
+    // ---- wanting ----
+
+    void say(ShowNote kind, const byte[] a, const byte[] b) { fill(note, 0); int k = try Bytes::put(note, 0, a); try Bytes::put(note, k, b); how = kind; Model::changed++; }
+
+    pub void begin() {
+        if (on) { return; }
+        if (Live::state == LIVE_OFF || Live::state == LIVE_REFUSED) { try say(SHOW_WARNS, "Login required to stream.", ""); return; }
+        if (Phone::state == PHONE_OFF || !alive(Phone::channel)) { try say(SHOW_WARNS, "Join a call before starting /stream.", ""); return; }
+        if (Phone::state != PHONE_ON) { try say(SHOW_WARNS, "Discord voice session is still connecting; try /stream again in a moment.", ""); return; }
+        if (Live::state != LIVE_ON) { try say(SHOW_WARNS, "Discord gateway is still connecting; try again in a moment.", ""); return; }
+        channel = Phone::channel; guild = Phone::guild == null ? 0L : try Phone::guild.id;
+        fill(name, 0);
+        int k = try Bytes::put(name, 0, guild == 0 ? "call:" : "guild:");
+        if (guild != 0) { k = try Bytes::put_number(name, k, guild); k = try Bytes::put(name, k, ":"); }
+        k = try Bytes::put_number(name, k, try channel.id); k = try Bytes::put(name, k, ":"); try Bytes::put_number(name, k, try Model::me.id);
+        on = true; seen = false; tries = 0; began = time_ms();
+        state = SHOW_ASKING; asked = false; not_before = began; wanted_at = began; has_place = false;
+        try Capture::begin();
+        try say(SHOW_WAITS, "Starting screen stream…", "");
+    }
+
+    pub void stop() {
+        if (!on) { return; }
+        try quit_it();
+        try say(SHOW_TELLS, "Stream stopped.", "");
+    }
+
+    void quit_it() {
+        if (asked) { try Live::stream(19, name); }
+        if (seen) { try Tunes::once(TUNE_STREAM_END); }
+        try Rtc::close(SHOW_LINE);
+        try Capture::end();
+        if (has_encoder) { opus_close(encoder) catch { } has_encoder = false; }
+        on = false; seen = false; state = SHOW_OFF; asked = false; channel = null;
+        Model::changed++;
+    }
+
+    // It is over, not by our wish.
+    void over(const byte[] why) {
+        bool was = seen;
+        try quit_it();
+        if (was) { try say(SHOW_WARNS, "Stream: ", why); } else { try say(SHOW_FAILS, "Failed to start stream: ", why); }
+    }
+
+    // Asks for it again.
+    void again(const byte[] why) {
+        tries++;
+        if (tries > 8) { try over(why); return; }
+        try Rtc::close(SHOW_LINE);
+        int wait = 250;
+        for (int i = 1; i < tries && wait < 5000; i++) { wait = wait * 2; }
+        state = SHOW_ASKING; asked = false; not_before = time_ms() + wait; wanted_at = not_before;
+        Model::changed++;
+    }
+
+    // ---- going on ----
+
+    pub void step(int now) {
+        if (!on) { return; }
+        if (!alive(channel) || Phone::state == PHONE_OFF || Phone::channel != channel) { try stop(); return; }
+        if (Capture::failed) { try over(Capture::why); return; }
+        try Capture::step();
+        if (state == SHOW_ASKING) { try ask(now); try spill(); return; }
+        for (int i = 0; i < 200 && try Rtc::hear(SHOW_LINE); i++) { if (Rtc::it.kind == REPORT) { try Film::heard(SHOW_LINE, Rtc::packet, Rtc::it.n, now); } }
+        RtcState line = try Rtc::state(SHOW_LINE);
+        if (line == RTC_ENDED) { try again("its server cannot be reached"); return; }
+        if (Phone::state == PHONE_ON && !(try Bytes::same(session, 0, Phone::session, 0, len(session)))) { try again("the call went on elsewhere"); return; }      // it is known by the call's session
+        if (line != RTC_ON) { try spill(); return; }
+        if (state == SHOW_JOINING) { state = SHOW_ON; on_at = now; Model::changed++; }
+        if (tries > 0 && now - on_at > 30000) { tries = 0; }
+        try pictures(now);
+        try sounds(now);
+        try Film::step(SHOW_LINE, now);
+        if (now - told_at >= 1000) { told_at = now; try clocks(now); }
+    }
+
+    void ask(int now) {
+        if (!asked) {
+            if (now - not_before < 0) { return; }
+            if (Phone::state != PHONE_ON || Live::state != LIVE_ON) {
+                if (now - wanted_at > 30000) { try over("there is no connection to Discord"); }
+                return;
+            }
+            has_server = false; asked = true; asked_at = now;
+            copy(session, Phone::session);
+            if (tries > 0) { try Live::stream(21, name); }
+            try Live::show(guild, try channel.id);
+            try Live::show_paused(name, false);
+            return;
+        }
+        if (has_place && has_server) {
+            try Rtc::open(SHOW_LINE, server, place, session, token, where, true);
+            try Rtc::shows_ours(SHOW_LINE);
+            try start(now);
+            state = SHOW_JOINING;
+            return;
+        }
+        if (now - asked_at > 10000) { has_place = false; try again("Discord did not answer"); }
+    }
+
+    // ---- what goes out ----
+
+    byte r[8]; int film_base; int film_at; int film_first; int film_quick; bool has_film; int quickest; int quick_until; bool seen_any;       // the stamp of time 0; the time of the newest picture; and how
+    int sound_stamp; int sound_time; int quiet; int told_at; int sound_packets; long sound_bytes;       // much later than its time the quickest came
+    float pairs[1920]; byte opus[1500];
+
+    void start(int now) {
+        try Film::begin();
+        try System::random(r, 0, 8);
+        film_base = try get_int(r, 0); sound_stamp = try get_int(r, 4);
+        has_film = false; seen_any = false; has_sound = false; quiet = 1000; told_at = now; sound_packets = 0; sound_bytes = 0; sound_time = now;
+        if (has_encoder) { try opus_reset(encoder); }
+    }
+
+    // What is captured before anybody can get it is worth nothing.
+    void spill() { while (try Capture::picture()) { } while (try Capture::sound(pairs)) { } }
+
+    void pictures(int now) {
+        while (try Capture::picture()) {
+            int at = Capture::at;
+            int late = now - at;
+            if (!has_film) { has_film = true; film_quick = late; quickest = late; quick_until = now + 3000; }
+            if (late - quickest < 0) { quickest = late; }
+            if (late - film_quick < 0) { film_quick = late; }
+            if (now - quick_until >= 0) { film_quick = quickest; quickest = late; quick_until = now + 3000; }     // of the last seconds: clocks drift, and beginnings are odd
+            if (!(try Film::takes(Capture::n, Capture::key))) { continue; }
+            int stamp = film_base + at * 90;
+            if (seen_any && stamp - film_at <= 0) { stamp = film_at + 90; }
+            int size = try Dave::seal_film(SHOW_LINE, Capture::unit, Capture::n, Capture::starts, Capture::m);
+            if (size < 0) { Film::holed = true; Film::wants_key = true; continue; }         // nobody has our keys yet
+            if (Capture::key) { Film::wants_key = false; }
+            film_at = stamp; seen_any = true;
+            try Film::add(Capture::unit, size, Capture::starts, Capture::m, stamp, Capture::key, now);
+            if (!seen) { seen = true; opened_at = now; try Tunes::once(TUNE_STREAM); }
+        }
+        if (Film::wants_key) { try Capture::key_next(); }
+        if (seen && opened_at != 0 && (Capture::heard || Capture::silent)) {
+            opened_at = 0;
+            try say(SHOW_GOOD, Capture::heard ? "Streaming first monitor with desktop audio." : "Streaming first monitor without desktop audio.", "");
+        }
+    }
+    int opened_at;
+
+    // The programs of this computer are silent most of the time: then nothing is sent, after a little silence.
+    void sounds(int now) {
+        while (try Capture::sound(pairs)) {
+            bool some = false;
+            for (int i = 0; i < 1920 && !some; i++) { float v = try pairs[i]; some = v > 0.00005f || v < -0.00005f; }
+            quiet = some ? 0 : quiet + 1;
+            int due = sound_stamp + (now - sound_time) * 48;            // where we are by the clock
+            int next = sound_last + 960;
+            if (!has_sound || (now - sound_came > 300 && due - next > 0)) { next = due; has_sound = true; least = 48000; looked = now; }       // nothing played for a while
+            sound_came = now;
+            if (due - next < -9600) { continue; }                       // more than there is time for
+            if (due - next < least) { least = due - next; }
+            if (now - looked > 1000) { if (least > 2400) { next += least; } least = 48000; looked = now; }        // late packets are followed by others at once, a clock that is slow is not
+            sound_last = next;
+            if (quiet > 25) { continue; }
+            if (!has_encoder) { encoder = try opus_encoder(2, OPUS_MUSIC, 128000); has_encoder = true; }
+            int many = try opus_encode(encoder, pairs, opus);
+            try Rtc::speak(SHOW_LINE, opus, many, next);
+            sound_packets++; sound_bytes += many;
+        }
+    }
+    int sound_last; bool has_sound; int sound_came; int least; int looked;
+
+    void clocks(int now) {
+        long at = utc_ms() catch { return; }
+        if (has_film) { try Rtc::clock(SHOW_LINE, true, film_base + (now - film_quick) * 90, at, Film::packets, Film::bytes); }
+        if (has_sound && sound_packets > 0) { try Rtc::clock(SHOW_LINE, false, sound_stamp + (now - sound_time) * 48, at, sound_packets, sound_bytes); }
+    }
+
+    // ---- news ----
+
+    pub void news(const Json1[] list, const byte[] src, int t, int d) {
+        byte which[128];
+        int k = try Json::text(list, src, try Json::get(list, src, d, "stream_key"), which, 0, 127);
+        if (!on || !asked || k != try Bytes::length(name) || !(try Bytes::same(which, 0, name, 0, k))) { return; }
+        if (try Json::is(list, src, t, "STREAM_CREATE")) {
+            server = try Json::id(list, src, try Json::get(list, src, d, "rtc_server_id")); place = try Json::id(list, src, try Json::get(list, src, d, "rtc_channel_id"));
+            has_place = server != 0;
+        } else if (try Json::is(list, src, t, "STREAM_SERVER_UPDATE")) {
+            byte n1[256]; byte n2[256];
+            int nw = try Json::text(list, src, try Json::get(list, src, d, "endpoint"), n1, 0, 255);
+            try Json::text(list, src, try Json::get(list, src, d, "token"), n2, 0, 255);
+            has_server = nw > 0;                            // none for now: it will be said
+            try copy(where, n1); try copy(token, n2);
+            if (state != SHOW_ASKING) { try Rtc::close(SHOW_LINE); state = SHOW_ASKING; asked_at = time_ms(); }        // it moves
+        } else if (try Json::is(list, src, t, "STREAM_DELETE")) {
+            k = try Json::text(list, src, try Json::get(list, src, d, "reason"), which, 0, 127);
+            bool gone = try Json::yes(list, try Json::get(list, src, d, "unavailable"));
+            if (!gone && try Bytes::is(which, 0, k, "user_requested")) { if (state != SHOW_ASKING) { try over("it was ended elsewhere"); } return; }        // or an earlier wish of ours
+            has_place = false;
+            if (!gone && try Bytes::is(which, 0, k, "unauthorized")) { try over("you may not stream here"); }
+            else if (!gone && try Bytes::is(which, 0, k, "stream_full")) { try over("the stream is full"); }
+            else if (!gone && (try Bytes::is(which, 0, k, "invalid_channel") || try Bytes::is(which, 0, k, "safety_guild_rate_limited"))) { try over("Discord does not allow it here"); }
+            else { try again("its server cannot be reached"); }
+        }
+    }
+}
+
+module ShowNews : Listeners(22) {
+    void heard(const Json1[] list, const byte[] src, int t, int d) {
+        if (Show::on && (try Json::is(list, src, t, "STREAM_CREATE") || try Json::is(list, src, t, "STREAM_SERVER_UPDATE") || try Json::is(list, src, t, "STREAM_DELETE"))) { try Show::news(list, src, t, d); }
+    }
+}

@@ -1,0 +1,263 @@
+// This computer's first screen and what its programs play, for Show. The work is done by ffmpeg and PipeWire's own
+// programs, which assets/show.sh starts, each in a pty (cbang --allow pty).
+//
+//     Capture::begin()                         also end()
+//     while (try Capture::picture()) { ... unit[0..n), starts[0..m), key, at ... }
+//     while (try Capture::sound(pairs)) { ... }        20 ms: 960 pairs
+//     Capture::key_next()                      the next picture is to be one that needs no other
+//
+// What we play ourselves must not be in it, or those in the call would hear themselves. So nothing is recorded from the
+// speakers: a recorder that is joined to nothing is joined to each program that plays, but not to this one. PipeWire
+// says over and over which there are. Nothing about how they are heard here is changed, and it ends when we do.
+
+struct Player { int id; int kind; int pid; int owner; bool plays; bool takes; int side; bool joined; }      // kind: 1 a program, 2 what it plays, 3 a port of that
+
+module Capture {
+    pub bool on; pub bool failed; pub byte why[256];                // the pictures ended by themselves
+    pub bool silent; pub bool heard;                                // silent: there will be no sound; heard: there was some
+    int film; int music; int links;
+
+    int run(const byte[] what) {
+        byte script[8192]; byte args[8300];
+        try asset_read("show.sh", script);
+        int k = try Bytes::put(args, 0, "sh") + 1; k = try Bytes::put(args, k, "-c") + 1;
+        k = try Bytes::put(args, k, "stty raw -echo -onlcr; ");         // ffmpeg turns that on again otherwise, and bytes come twice
+        int size = try Bytes::length(script);
+        try Bytes::move(args, k, script, 0, size); k += size + 1;
+        k = try Bytes::put(args, k, "sh") + 1; k = try Bytes::put(args, k, what);
+        return pty_open(args, k, "", 0, "", 80, 24) catch 0;
+    }
+    void close(int p) { if (p != 0) { pty_close(p) catch { } } }
+
+    pub void begin() {
+        try end();
+        on = true; failed = false; silent = false; heard = false; fill(why, 0);
+        nheld = 0; read_to = 0; headed = false; nset = 0; mset = 0;
+        film = try run("picture"); music = try run("sound"); links = try run("links");
+        npcm = 0; nlist = 0; reading = false; into[0] = 0; into[1] = 0; asked_at = 0; ending = false; recorder = 0; ours = 0;
+        if (film == 0) { failed = true; copy(why, "no program could be started"); }
+        if (music == 0) { silent = true; }
+    }
+    pub void end() {
+        try close(film); try close(music); try close(links);
+        film = 0; music = 0; links = 0; on = false;
+        for (Player@ p in Player) { try free p; }
+    }
+
+    // ---- pictures: FLV, each of them behind a head of 11 bytes, and its size once more after it ----
+
+    byte held[4194304]; int nheld; int read_to; bool headed; bool ending;      // ending: no more comes
+    byte settings[1024]; int nset; int set_at[8]; int mset;         // what decoders need with a key picture
+    pub byte unit[4194304]; pub int n; pub int starts[128]; pub int m; pub bool key;
+    pub int at;                                                     // in ms, since it began
+    int asked_at;
+
+    // ffmpeg reads commands as if they were typed; this one marks the next pictures as new scenes, one or two of them.
+    pub void key_next() {
+        if (film == 0 || time_ms() - asked_at < 400) { return; }
+        asked_at = time_ms();
+        pty_write(film, "cmetadata@key -1 enable lt(st(0,ld(0)+1),3)\n", 44) catch { }
+    }
+
+    bool fetch() {
+        if (film == 0) { return false; }
+        if (read_to > 0) { nheld -= read_to; try Bytes::move(held, 0, held, read_to, nheld); read_to = 0; }
+        bool some = false; byte bit[65536];
+        while (nheld + len(bit) <= len(held)) {
+            int got = pty_read(film, bit) catch -1;
+            if (got < 0) { try close(film); film = 0; ending = true; return some; }
+            if (got == 0) { return some; }
+            try Bytes::move(held, nheld, bit, 0, got);
+            nheld += got; some = true;
+        }
+        return some;
+    }
+
+    pub bool picture() {
+        if (!on || failed) { return false; }
+        for (int i = 0; i < 1000; i++) {
+            int left = nheld - read_to;
+            if (left > 0 && try held[read_to] == '!') { if (!ending) { try fetch(); } if (ending) { try over(); } return false; }      // why it ends
+            int size = !headed ? 13 : left < 11 ? 11 : 15 + try Bytes::get24(held, read_to + 1);
+            if (size > len(held) - 65536) { failed = true; copy(why, "what ffmpeg wrote makes no sense"); return false; }
+            if (left < size) {
+                if (ending) { try over(); return false; }
+                if (!(try fetch()) && !ending) { return false; }
+                continue;
+            }
+            if (!headed) { headed = true; read_to += 13; continue; }
+            int from = read_to; read_to += size;
+            if (try held[from] == 9 && size >= 20 && try take(from + 11, size - 15)) { at = try Bytes::get24(held, from + 4) | (try held[from + 7] << 24); return true; }
+        }
+        return false;
+    }
+    void over() {
+        failed = true; ending = false;
+        int left = nheld - read_to;
+        if (left > 1 && try held[read_to] == '!') { try Bytes::move(why, 0, held, read_to + 1, left - 1 < 255 ? left - 1 : 255); } else { copy(why, "the capture ended"); }
+    }
+
+    void part(int from, int many) {
+        if (m == len(starts)) { fail TooBig; }
+        try starts[m] = n; m++;
+        try put_int(unit, n, 0x01000000);
+        try Bytes::move(unit, n + 4, held, from, many);
+        n += many + 4;
+    }
+
+    // One of them: a picture, or the settings of those that follow.
+    bool take(int from, int size) {
+        int kind = try held[from + 1]; int p = from + 5; int end = from + size;
+        n = 0; m = 0;
+        if (kind == 0 && size > 12) {
+            p += 5;                                     // version, profile, level and so on
+            for (int which = 0; which < 2; which++) {
+                int many = try held[p] & (which == 0 ? 31 : 255); p++;
+                for (int i = 0; i < many; i++) { int k = try Bytes::get16(held, p); if (p + 2 + k > end) { fail BadMessage; } try part(p + 2, k); p += k + 2; }
+            }
+            if (n > len(settings) || m > len(set_at)) { fail TooBig; }
+            try Bytes::move(settings, 0, unit, 0, n); nset = n; mset = m;
+            for (int i = 0; i < m; i++) { try set_at[i] = try starts[i]; }
+            return false;
+        }
+        if (kind != 1) { return false; }
+        key = try held[from] >> 4 == 1;
+        bool has_them = false; int first = p;
+        for (int pass = 0; pass < 2; pass++) {          // the settings, if it has none itself; then it
+            if (pass == 1 && key && !has_them) { try Bytes::move(unit, 0, settings, 0, nset); n = nset; for (int i = 0; i < mset; i++) { try starts[i] = try set_at[i]; } m = mset; }
+            p = first;
+            while (p + 4 < end) {
+                int k = try get_big(p); int what = try held[p + 4] & 31;
+                if (k <= 0 || p + 4 + k > end) { fail BadMessage; }
+                if (what == 7) { has_them = true; }
+                if (pass == 1 && what != 6 && what != 9 && what != 12) { try part(p + 4, k); }
+                p += k + 4;
+            }
+        }
+        return m > 0;
+    }
+    int get_big(int p) { return (try Bytes::get16(held, p) << 16) | try Bytes::get16(held, p + 2); }
+
+    // ---- sound ----
+
+    byte pcm[65536]; int npcm;
+
+    pub bool sound(float[] pairs) {
+        if (music == 0) { return false; }
+        if (npcm < 3840) {
+            byte bit[16384];
+            while (npcm + len(bit) <= len(pcm)) {
+                int got = pty_read(music, bit) catch -1;
+                if (got < 0) { try close(music); music = 0; silent = true; return false; }
+                if (got == 0) { break; }
+                try Bytes::move(pcm, npcm, bit, 0, got);
+                npcm += got;
+            }
+        }
+        if (npcm < 3840) { return false; }
+        for (int i = 0; i < 1920; i++) { int v = try pcm[i * 2] | (try pcm[i * 2 + 1] << 8); try pairs[i] = (v >= 32768 ? v - 65536 : v) / 32768.0f; }
+        npcm -= 3840;
+        try Bytes::move(pcm, 0, pcm, 3840, npcm);
+        heard = true;
+        return true;
+    }
+
+    // ---- which programs play ----
+
+    byte list[2097152]; int nlist; int looked; int whole; bool reading;
+    Json1 parsed[65536]; JsonReader@ reader; pub int into[2];
+
+    Player@ player(int id) { for (Player@ p in Player) { if (try p.id == id) { return p; } } return null; }
+
+    pub void step() {
+        if (links == 0) { return; }
+        if (!reading) {
+            byte bit[65536];
+            while (nlist + len(bit) <= len(list)) {
+                int got = pty_read(links, bit) catch -1;
+                if (got < 0) { try close(links); links = 0; return; }
+                if (got == 0) { break; }
+                if (nlist == 0) { looked = 0; }
+                try Bytes::move(list, nlist, bit, 0, got);
+                nlist += got;
+            }
+            if (ours == 0) {                // the first line: who started it
+                int i = 0; int v = 0;
+                while (i < nlist && try list[i] >= '0' && try list[i] <= '9') { v = v * 10 + try list[i] - '0'; i++; }
+                if (i == nlist) { return; }
+                ours = v; looked = i;
+            }
+            // each list ends with "]" at the beginning of a line
+            bool found = false;
+            while (looked + 1 < nlist && !found) { found = try list[looked] == '\n' && try list[looked + 1] == ']'; looked++; }
+            if (!found) { if (nlist + len(bit) > len(list)) { nlist = 0; } return; }
+            whole = looked + 1; reading = true;
+            if (reader == null) { reader = try new JsonReader; }
+            int from = 0;
+            while (try list[from] != '[') { from++; }
+            try Json::begin(reader, from, whole);
+        }
+        bool ready = Json::parse(reader, list, parsed, 4000) catch (e) { if (e == OutOfBudget) { fail e; } drop() catch { } return; }
+        if (!ready) { return; }
+        for (int v = try Json::first(parsed, 1); v != 0; v = try Json::next(parsed, v)) { try learn(v); }
+        try drop();
+        try join();
+    }
+    void drop() { nlist -= whole; try Bytes::move(list, 0, list, whole, nlist); looked = 0; reading = false; }
+
+    void learn(int v) {
+        int id = try Json::number(parsed, list, try Json::get(parsed, list, v, "id"));
+        int info = try Json::get(parsed, list, v, "info");
+        Player@ p = try player(id);
+        int type = try Json::get(parsed, list, v, "type");
+        if (try Json::first(parsed, info) == 0) { if (p != null) { if (try p.id == into[0]) { into[0] = 0; } if (try p.id == into[1]) { into[1] = 0; } try free p; } return; }
+        int kind = try Json::is(parsed, list, type, "PipeWire:Interface:Client") ? 1 : try Json::is(parsed, list, type, "PipeWire:Interface:Node") ? 2 : try Json::is(parsed, list, type, "PipeWire:Interface:Port") ? 3 : 0;
+        if (kind == 0) { return; }
+        int props = try Json::get(parsed, list, info, "props");
+        if (p == null) { p = try new Player; try p.id = id; }
+        try p.kind = kind; try p.side = 3;
+        if (kind < 3) { try p.pid = try Json::number(parsed, list, try Json::get(parsed, list, props, "application.process.id")); }
+        if (kind == 2) {
+            byte name[64]; byte its[64]; try Bytes::put_number(its, try Bytes::put(its, 0, "dc-stream-"), pty_pid(music));
+            try p.owner = try Json::number(parsed, list, try Json::get(parsed, list, props, "client.id"));
+            try p.plays = try Json::is(parsed, list, try Json::get(parsed, list, props, "media.class"), "Stream/Output/Audio");
+            int k = try Json::text(parsed, list, try Json::get(parsed, list, props, "node.name"), name, 0, 63);
+            if (music != 0 && try Bytes::is(name, 0, k, its)) { recorder = id; }
+        }
+        if (kind == 3) {
+            int side = try Json::get(parsed, list, props, "audio.channel");
+            try p.owner = try Json::number(parsed, list, try Json::get(parsed, list, props, "node.id"));
+            try p.plays = try Json::is(parsed, list, try Json::get(parsed, list, info, "direction"), "output") && !(try Json::yes(parsed, try Json::get(parsed, list, props, "port.monitor")));
+            try p.takes = try Json::is(parsed, list, try Json::get(parsed, list, info, "direction"), "input");
+            if (try Json::is(parsed, list, side, "FL") || try Json::is(parsed, list, side, "RL") || try Json::is(parsed, list, side, "SL")) { try p.side = 1; }
+            if (try Json::is(parsed, list, side, "FR") || try Json::is(parsed, list, side, "RR") || try Json::is(parsed, list, side, "SR")) { try p.side = 2; }
+        }
+    }
+    pub int recorder;
+
+    // Whether this process is behind something: what the call sounds like, our own tunes.
+    bool from_us(Player@ node) {
+        Player@ who = try player(try node.owner);
+        return try node.pid == ours || (who != null && try who.pid == ours);
+    }
+    pub int ours;                                               // our process, as the helpers see it: their parent
+
+    void join() {
+        for (Player@ p in Player) {
+            if (try p.kind != 3 || !(try p.takes) || try p.owner != recorder || recorder == 0 || try p.side == 3) { continue; }
+            if (try into[try p.side - 1] != try p.id) { try into[try p.side - 1] = try p.id; for (Player@ q in Player) { try q.joined = false; } }
+        }
+        if (into[0] == 0 || into[1] == 0 || ours == 0) { return; }
+        for (Player@ p in Player) {
+            if (try p.kind != 3 || !(try p.plays) || try p.joined) { continue; }
+            Player@ node = try player(try p.owner);
+            if (node == null || !(try node.plays) || try node.id == recorder || try from_us(node)) { continue; }
+            try p.joined = true;
+            for (int i = 0; i < 2; i++) {
+                if ((try p.side >> i & 1) == 0) { continue; }
+                byte text[64]; int k = try Bytes::put_number(text, 0, try p.id); try text[k] = ' '; k = try Bytes::put_number(text, k + 1, try into[i]); try text[k] = '\n';
+                pty_write(links, text, k + 1) catch { }
+            }
+        }
+    }
+}

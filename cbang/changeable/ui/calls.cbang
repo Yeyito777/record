@@ -1,7 +1,7 @@
 // The call on screen: a block in the status line, who is in it below the sidebar, the
 // commands, and what is set for how loud everybody is. What goes on is in Phone and Sound.
 
-const int ON_CALL_PLACE = 0; const int ON_CALL_MUTE = 1; const int ON_CALL_DEAF = 2; const int ON_CALL_LEAVE = 3; const int ON_CALL_ANSWER = 4; const int ON_CALL_DECLINE = 5; const int ON_CALL_STREAM = 6; const int ON_CALL_CLOSE = 7;
+const int ON_CALL_PLACE = 0; const int ON_CALL_MUTE = 1; const int ON_CALL_DEAF = 2; const int ON_CALL_LEAVE = 3; const int ON_CALL_ANSWER = 4; const int ON_CALL_DECLINE = 5; const int ON_CALL_STREAM = 6; const int ON_CALL_CLOSE = 7; const int ON_CALL_SHOW = 8;
 const int ON_LIVE = -2;            // the mark beside somebody who shows their screen, in the sidebar and among those in the call
 
 module Calls {
@@ -57,6 +57,7 @@ module Calls {
             case ON_CALL_DECLINE: if (rings != null) { try Phone::decline(rings); }
             case ON_CALL_STREAM: if (try LiveView::shown()) { try LiveView::leave(); } else { try LiveView::back(); }
             case ON_CALL_CLOSE: try Stream::stop();
+            case ON_CALL_SHOW: try Show::stop();
         }
         try App::redraw();
     }

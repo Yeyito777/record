@@ -1,0 +1,96 @@
+// Showing our screen: what arrives must be decodable, in time, and with its sound, over a line that loses packets,
+// with a server that goes away. What is shown is made up (DC_SHOW), but takes the same way as the screen.
+module Test {
+    int turns; bool asked;  bool said;
+
+    void type(const byte[] what) { try Prompt::focus(false); try Look::press(what, 0); try Look::tap(Keys::ENTER, 0); }
+    void click(const byte[] what) { int at = try Look::find(what); if (at < 0) { print("nothing to click:", what); fail NotFound; } try Look::click(at / 1000, at % 1000); }
+    int count_of(const byte[] what) {
+        int n = try Bytes::length(Discord::notice); int k = len(what);
+        for (int i = 0; i + k < n; i++) {
+            if (!(try Bytes::same(Discord::notice, i, what, 0, k))) { continue; }
+            int v = 0; int at = i + k;
+            while (at < n && try Discord::notice[at] >= '0' && try Discord::notice[at] <= '9') { v = v * 10 + try Discord::notice[at] - '0'; at++; }
+            return v;
+        }
+        return -1;
+    }
+    bool told(const byte[] what) { return try Bytes::has(App::notice, len(App::notice), what); }       // on a narrow screen there is no room for all of it
+    // Asks what arrived there, once so many ms have passed. True when the answer is in Discord::notice.
+    bool told_after(int ms) {
+        if (!asked && time_ms() - Look::since < ms) { return false; }
+        if (!asked) {
+            asked = true; fill(Discord::notice, 0); try Look::more();
+            bool all = Look::stage == 3 || Look::stage == 6 || Look::stage == 10;          // what it had until then is decoded: that takes a while
+            try Api::ask(CALL_EDIT, "POST", all ? "/api/v9/test/decodes" : "/api/v9/test/sees", "", 0); return false;
+        }
+        if (try count_of("wrong ") < 0) { return false; }
+        print(" ", Discord::notice);
+        return true;
+    }
+
+    void act(int s) {
+        asked = false;
+        if (s == 0) { try type("/stream"); }
+        if (s == 1) { try Shortcuts::to(FOCUS_SIDE); try Look::press("gg/lounge", 0); try Look::tap(Keys::ENTER, 0); try Look::tap(Keys::ENTER, 0); }
+        if (s == 2) { try type("/stream"); }
+        if (s == 4) { try Look::trick("wantskey"); }
+        if (s == 5) { try Look::trick("wantsfull"); }
+        if (s == 6) { try Look::trick("thin"); }
+        if (s == 7) { try Look::trick("forgetsus"); }
+        if (s == 9) { try Look::trick("movesus"); }
+        if (s == 11) { try click("Stop"); }
+        if (s == 12) { try type("/stream"); }
+        if (s == 13) { try Look::trick("refusesus"); }
+        if (s == 14) { try type("/stream"); }
+        if (s == 15) { try type("/hangup"); }
+    }
+
+    bool right(int s) {
+        if (s == 0) { if (!(try told("Join a call before starting /stream."))) { return false; } try Look::check(!Show::on && !Capture::on, "only in a call"); }
+        if (s == 1) { return Phone::state == PHONE_ON && len(Phone::there) >= 3; }
+        if (s == 2) {
+            if (!Show::seen || !(try told("Streaming first monitor with desktop audio."))) { return false; }
+            try Look::check(try Look::shows("LIVE  Stop"), "the block in the status line"); print("  it took", time_ms() - Look::since, "ms");
+        }
+        if (s == 3) {
+            if (!(try told_after(3000))) { return false; }
+            try Look::check(try count_of("wrong ") == 0, "what arrives");
+            try Look::check(try count_of("pictures ") > 60 && try count_of("decoded ") == try count_of("pictures ") && try count_of("different ") > 60, "pictures");
+            try Look::check(try count_of("sounds ") > 100 && try count_of("reports ") >= 4, "sound and clocks");
+            try Look::check(try count_of("spread ") >= 8, "large pictures are spread");
+            try Look::check(try count_of("filmbehind ") < 400 && try count_of("soundbehind ") < 400, "sound and pictures are of the same time");
+        }
+        if (s == 4 || s == 5) {
+            if (!(try told_after(1500))) { return false; }
+            int ms = try count_of("keywait "); try Look::check(ms > 0 && ms < 1500 && try count_of("wrong ") == 0, "a key picture when somebody wants one");
+        }
+        if (s == 6) {
+            if (!(try told_after(3500))) { return false; }
+            try Look::check(try count_of("wrong ") == 0 && try count_of("repeats ") > 50 && try count_of("missing ") < 40, "what gets lost is sent again");
+        }
+        if (s == 7) { return Show::tries > 0; }
+        if (s == 8) { if (Show::state != SHOW_ON || !(try told_after(2500))) { return false; } try Look::check(Show::seen && try count_of("wrong ") == 0 && try count_of("pictures ") > 15, "back after its server forgot us"); }
+        if (s == 9) { return Show::tries > 1; }
+        if (s == 10) { if (Show::state != SHOW_ON || !(try told_after(3000))) { return false; } try Look::check(try count_of("wrong ") == 0 && try count_of("pictures ") > 15, "back on another server"); }
+        if (s == 11) { if (!(try told("Stream stopped."))) { return false; } try Look::check(!Show::on && !Capture::on && !(try Look::shows("LIVE  Stop")) && try Rtc::state(SHOW_LINE) == RTC_OFF && Phone::state == PHONE_ON, "stopped"); }
+        if (s == 12) { return Show::seen; }
+        if (s == 13) { if (Show::on) { return false; } try Look::check(try told("Stream: you may not stream here"), "Discord ends it"); }
+        if (s == 14) { return Show::seen; }
+        if (s == 15) {
+            if (Show::on || Phone::state != PHONE_OFF) { return false; }
+            try Look::check(!Capture::on && try Rtc::state(SHOW_LINE) == RTC_OFF, "it ends with the call");
+            try Look::done(); return false;
+        }
+        return true;
+    }
+
+    pub void step() {
+        if (try Look::first()) { turns = 0; try act(Look::stage); return; }
+        turns++;
+        if (time_ms() - Look::since > 7800 && !said) { said = true; print("show", (int)Show::state, "stage", Look::stage, "tries", Show::tries, "line", (int)(try Rtc::state(SHOW_LINE)), try Rtc::code(SHOW_LINE), "pictures", Film::pictures, "left out", Film::left_out, "wants", Film::wants_key, "capture", Capture::on, Capture::why, Discord::notice, Show::note); }
+        if (turns > 3 && try right(Look::stage)) { try Look::next(); }
+    }
+}
+void init() { try Look::begin("show:", 120, 40); }
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

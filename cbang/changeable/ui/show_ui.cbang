@@ -1,0 +1,35 @@
+// Our own stream on screen: /stream, and a block in the status line while everybody can see this computer's screen.
+
+module ShowBlock : Blocks(29) {
+    int width() { return Show::on ? 12 : 0; }
+    int weight() { return 45; }                         // the last to be left out: it must not be forgotten
+    void draw(int row, int col, int w) {
+        Hit h; h.kind = HIT_STATUS; h.what = ON_CALL_SHOW; h.hand = true;
+        Pen p = try Theme::on(Theme::badge_text, Theme::badge); p.attr = Screen::BOLD; p.tag = try Hits::tag(h);
+        if (Show::seen) { col = try Screen::say(row, col + 2, "LIVE", p); }
+        else { try App::spinner(row, col + 3, try Theme::ink(Theme::muted)); col += 6; }
+        Pen end = try Theme::ink(Theme::wrong); end.tag = p.tag;
+        try Screen::say(row, col + 2, "Stop", end);
+    }
+}
+
+module ShowWork : Works(6) {
+    void begin() { }
+    void step() {
+        ShowNote k = Show::how;
+        if (k == SHOW_NOTHING) { return; }
+        Show::how = SHOW_NOTHING;
+        try App::tell(Show::note, k == SHOW_GOOD ? TONE_GOOD : k == SHOW_WARNS ? TONE_WARNING : k == SHOW_FAILS ? TONE_BAD : TONE_MUTED);
+    }
+    int due() { return Show::how == SHOW_NOTHING ? -1 : 0; }
+}
+
+module StreamCommand : Commands(109) {
+    void name(byte[] dst) { copy(dst, "stream"); }
+    void about(byte[] dst) { copy(dst, "Toggle first-monitor screen sharing in the current call"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) {
+        if (n > 0) { try Typed::usage("Usage: /stream"); return; }
+        if (Show::on) { try Show::stop(); } else { try Show::begin(); }
+    }
+}

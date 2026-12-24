@@ -1,0 +1,122 @@
+// Sends pictures of our screen over a line of Rtc.
+//
+//     Film::begin()
+//     Film::add(k, buf, n, starts, m, stamp, key, now)     a picture, as Dave::seal_film left it
+//     Film::step(k, now)                                   sends some of what waits
+//     Film::heard(k, report, n, now)                       what the server says of how it arrives
+//
+// A picture is cut into packets as RTP has it for H.264: small parts together, large ones in pieces. They go out
+// evenly until the next picture comes, for a whole key picture at once would drown a slow line. All are kept for a
+// while, as those that get lost are asked for again. When far too many wait, pictures are left out up to a key picture.
+
+const int FILM_KEPT = 2048;
+const int FILM_PART = 1100;
+
+module Film {
+    byte parts[FILM_KEPT][FILM_PART]; int sizes[FILM_KEPT]; int stamps[FILM_KEPT]; bool lasts[FILM_KEPT]; int asked[FILM_KEPT];
+    int next; int out;                                  // the numbers of the packet to come, and of the first that waits
+    int until; int stepped; int again;
+    pub bool wants_key; pub bool holed;                 // holed: pictures were left out, so only a key picture helps
+    pub int packets; pub long bytes; pub int repeated; pub int left_out; pub int pictures;
+
+    pub void begin() {
+        byte r[8];
+        try System::random(r, 0, 8);
+        next = try Bytes::get16(r, 0); out = next; again = try Bytes::get16(r, 2);
+        for (int i = 0; i < FILM_KEPT; i++) { try sizes[i] = 0; }
+        wants_key = true; holed = true; packets = 0; bytes = 0; repeated = 0; left_out = 0; pictures = 0; stepped = 0;
+    }
+
+    void put(int size, int stamp) { int i = next & (FILM_KEPT - 1); try sizes[i] = size; try stamps[i] = stamp; try lasts[i] = false; try asked[i] = 0; next++; }
+
+    // Whether a picture is worth to be encrypted and added.
+    pub bool takes(int n, bool key) {
+        if (key && next - out < 1000 && n < 1000000) { return true; }
+        if (!holed && !key && next - out < 600 && n < 1000000) { return true; }
+        holed = true; wants_key = true; left_out++;
+        return false;
+    }
+
+    pub void add(const byte[] buf, int n, const int[] starts, int m, int stamp, bool key, int now) {
+        int size = 0;                                   // of the small parts that go together; the first byte is for all
+        if (key) { holed = false; }
+        for (int i = 0; i < m; i++) {
+            int at = try starts[i] + 4; int many = (i + 1 < m ? try starts[i + 1] : n) - at;
+            if (many <= 0) { continue; }
+            if (size > 0 && size + many + 2 > FILM_PART) { try together(size, stamp); size = 0; }
+            if (many + 3 <= FILM_PART) {
+                int o = next & (FILM_KEPT - 1);
+                if (size == 0) { try parts[o][0] = (byte)(24 | (try buf[at] & 0x60)); size = 1; }
+                try Bytes::put16(parts[o], size, many);
+                try Bytes::move(parts[o], size + 2, buf, at, many);
+                size += many + 2;
+                continue;
+            }
+            int first = try buf[at]; int done = 1;
+            while (done < many) {
+                int o = next & (FILM_KEPT - 1); int some = many - done < FILM_PART - 2 ? many - done : FILM_PART - 2;
+                try parts[o][0] = (byte)((first & 0xe0) | 28);
+                try parts[o][1] = (byte)((done == 1 ? 0x80 : 0) | (done + some == many ? 0x40 : 0) | (first & 31));
+                try Bytes::move(parts[o], 2, buf, at + done, some);
+                try put(some + 2, stamp);
+                done += some;
+            }
+        }
+        if (size > 0) { try together(size, stamp); }
+        try lasts[(next - 1) & (FILM_KEPT - 1)] = true;
+        until = now + 25; pictures++;
+    }
+    // Ends a packet with small parts; one alone goes as it is.
+    void together(int size, int stamp) {
+        int o = next & (FILM_KEPT - 1);
+        if (try Bytes::get16(parts[o], 1) == size - 3) { try Bytes::move(parts[o], 0, parts[o], 3, size - 3); size -= 3; }
+        try put(size, stamp);
+    }
+
+    byte p[1400];
+    void send(int k, int number, bool once_more) {
+        int i = number & (FILM_KEPT - 1); int n = try sizes[i];
+        if (once_more) { try Bytes::put16(p, 32, number); try Bytes::move(p, 34, parts[i], 0, n); again = (again + 1) & 0xffff; try Rtc::show_part(k, p, n + 2, true, again, try stamps[i], try lasts[i]); repeated++; return; }
+        try Bytes::move(p, 32, parts[i], 0, n);
+        try Rtc::show_part(k, p, n, false, number & 0xffff, try stamps[i], try lasts[i]);
+        packets++; bytes += n;
+    }
+
+    pub void step(int k, int now) {
+        int wait = next - out; int past = now - stepped;
+        stepped = now;
+        if (wait == 0 || past <= 0) { return; }
+        int left = until - now + past;
+        int many = left <= past ? wait : try (wait * past / left) + 1;
+        if (many > 60) { many = 60; }
+        for (int i = 0; i < many && out < next; i++) { try send(k, out, false); out++; }
+    }
+
+    void repeat(int k, int low, int now) {
+        int number = out - ((out - low) & 0xffff);
+        if (number == out || number < next - FILM_KEPT) { return; }
+        int i = number & (FILM_KEPT - 1);
+        if (try sizes[i] == 0 || (try asked[i] != 0 && now - try asked[i] < 20)) { return; }        // it is on its way
+        try asked[i] = now;
+        try send(k, number, true);
+    }
+
+    pub void heard(int k, const byte[] b, int n, int now) {
+        int film = try Rtc::our_film(k); int at = 0;
+        while (at + 12 <= n) {
+            int size = (try Bytes::get16(b, at + 2) + 1) * 4; int kind = try b[at + 1]; int how = try b[at] & 31;
+            if (at + size > n) { return; }
+            bool ours = size >= 12 && try whose(b, at + 8) == film;
+            if (kind == 205 && how == 1 && ours) {
+                for (int i = at + 12; i + 4 <= at + size; i += 4) {
+                    int first = try Bytes::get16(b, i); int also = try Bytes::get16(b, i + 2);
+                    try repeat(k, first, now);
+                    for (int j = 0; j < 16; j++) { if ((also >> j & 1) == 1) { try repeat(k, first + j + 1, now); } }
+                }
+            } else if (kind == 206 && how == 1 && ours) { wants_key = true; }
+            else if (kind == 206 && how == 4) { for (int i = at + 12; i + 8 <= at + size; i += 8) { if (try whose(b, i) == film) { wants_key = true; } } }
+            at += size;
+        }
+    }
+    int whose(const byte[] b, int at) { return (try Bytes::get16(b, at) << 16) | try Bytes::get16(b, at + 2); }
+}

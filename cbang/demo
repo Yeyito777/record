@@ -36,4 +36,5 @@ cat > "$d/config/config.json" <<C
 C
 "$here/tools/build" "$here/tools/cbang" build "$d" || exit 1
 [ -n "$DC_DEMO_SOUND" ] || export SDL_AUDIO_DRIVER=dummy SDL_AUDIODRIVER=dummy        # calls in it are silent, and hear nothing
+export DC_SHOW="${DC_SHOW-made-up}"      # /stream shows a made-up picture, unless this is set to nothing
 DC_ZONE="$("$here/tools/zone")" DC_CLOCK="$("$here/tools/clock")" DC_DATA="$d/data" CBANG_JOBS=3 "$here/tools/cbang" --terminal --allow files,pty,microphone "$d" -- "$d/config"

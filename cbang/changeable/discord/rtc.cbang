@@ -10,6 +10,7 @@
 //     while (try Rtc::hear(k)) { ... Rtc::packet ... }         the next thing someone sent
 //     Rtc::speak(k, opus, n, stamp)                            20 ms of sound
 //     Rtc::report(k, packet, n)                                how well packets arrive, and which to send again
+//     Rtc::shows_ours(k)                                       right after open: we show our screen on it, see Film
 //
 // A line that is cut comes back by itself if the server still knows us. If it does
 // not, the line is RTC_ENDED, and whoever opened it asks Discord for another.
@@ -21,13 +22,15 @@ const int RTC_IN = 262144;
 const int SOUND = 120;              // what a packet carries: the numbers that we chose for each
 const int PICTURE = 103;
 const int PICTURE_AGAIN = 104;      // sent once more, with the number it had in front
+const int REPORT = 200;             // how our own pictures arrive; only where we show some
 
 struct RtcLine {
     RtcState state; Error why; int code;        // what it ended with
     int since;                                  // when this state began
     long server; long channel; long user;       // server: the guild, or the channel of a private call
     byte session[128]; byte token[256]; byte place[256];
-    bool video;                                 // it is for a stream that we watch
+    bool video;                                 // it is for a stream that we watch, or show
+    bool ours; int our_film; int our_film_again;            // we show it: as what our pictures go, first and again
     long group;                                 // what its people encrypt for
     int film; int film_again; long film_of;     // whose pictures come, and as what; 0: none
     Socket@ w; int got; bool back;              // back: this connection is to go on with the last
@@ -37,7 +40,7 @@ struct RtcLine {
 
     int sock; bool has_sock; int there; int asked_at;
     int ssrc; int key[8]; bool keyed;
-    int count; int seq; int kept_at; int kept;
+    int count; int seq; int kept_at; int kept; int order;
     bool speaking;
     int ssrcs[1024]; long whose[1024]; int nssrcs;
 }
@@ -102,6 +105,7 @@ module Rtc {
         try copy(line[k].session, session); try copy(line[k].token, token); try copy(line[k].place, place);
         try connect(k, false);
     }
+    pub void shows_ours(int k) { if (try line[k].state != RTC_OFF) { try line[k].ours = true; } }
 
     void connect(int k, bool back) {
         byte headers[1024]; byte host[256];
@@ -210,6 +214,7 @@ module Rtc {
             try add(",\"user_id\":"); try add_id(try line[k].user);
             try add(try line[k].video ? ",\"video\":true" : ",\"video\":false");
             try add(",\"max_dave_protocol_version\":1");
+            if (try line[k].ours) { try add(",\"streams\":[{\"type\":\"screen\",\"rid\":\"100\",\"quality\":100,\"active\":true,\"max_framerate\":30}]"); }
         }
         try add("}}");
         try say(k);
@@ -244,9 +249,10 @@ module Rtc {
             try greet(k);
         } else if (op == 6) { try line[k].unanswered = false; try line[k].tries = 0; try line[k].trip = time_ms() - try line[k].beaten; }
         else if (op == 3) { try beat(k); }
-        else if (op == 9) { try turn(k, RTC_ON); }
+        else if (op == 9) { try turn(k, RTC_ON); try show(k); }
         else if (op == 2) {
             try line[k].ssrc = try field(k, d, "ssrc");
+            if (try line[k].ours) { try places(k, d); }
             byte ip[64];
             try Json::text(list, inbox[k], try Json::get(list, inbox[k], d, "ip"), ip, 0, 63);
             try line[k].there = try net_resolve(ip, try field(k, d, "port"));
@@ -262,6 +268,7 @@ module Rtc {
             try line[k].keyed = true; try line[k].tries = 0;
             int version = try field(k, d, "dave_protocol_version");
             try turn(k, RTC_ON);
+            try show(k);
             try Dave::start(k, line[k].group, line[k].user, version < 0 ? 0 : version);
         } else if (op == 5) {
             long user = try field_id(k, d, "user_id"); int ssrc = try field(k, d, "ssrc");
@@ -279,6 +286,29 @@ module Rtc {
         } else if (op == 21 || op == 22 || op == 24) {
             try Dave::told(k, op, try field(k, d, "transition_id"), try field(k, d, "protocol_version"), try field(k, d, "epoch"));
         }
+    }
+
+    // As what the server wants our pictures.
+    void places(int k, int d) {
+        int film = 0; int again = -1;
+        for (int v = try Json::first(list, try Json::get(list, inbox[k], d, "streams")); v != 0; v = try Json::next(list, v)) {
+            int one = try field(k, v, "ssrc");
+            if (one == -1 || one == 0 || (film != 0 && try field(k, v, "quality") != 100)) { continue; }
+            film = one; again = try field(k, v, "rtx_ssrc");
+        }
+        if (film == 0) { film = try line[k].ssrc + 1; }
+        try line[k].our_film = film; try line[k].our_film_again = again == -1 || again == 0 ? film + 1 : again;
+    }
+    // Says that we show our screen, with its sound.
+    void show(int k) {
+        if (!(try line[k].ours)) { return; }
+        int film = try line[k].our_film; int again = try line[k].our_film_again;
+        try begin("{\"op\":12,\"d\":{\"audio_ssrc\":"); try add_ssrc(try line[k].ssrc);
+        try add(",\"video_ssrc\":"); try add_ssrc(film); try add(",\"rtx_ssrc\":"); try add_ssrc(again);
+        try add(",\"streams\":[{\"type\":\"screen\",\"rid\":\"100\",\"ssrc\":"); try add_ssrc(film); try add(",\"rtx_ssrc\":"); try add_ssrc(again);
+        try add(",\"quality\":100,\"active\":true,\"max_bitrate\":10000000,\"max_framerate\":30,\"max_resolution\":{\"type\":\"fixed\",\"width\":1920,\"height\":1080}}]}}");
+        try say(k);
+        try speaking(k, 2);
     }
 
     // Somebody shows pictures, or shows them differently now: takes the best that they send.
@@ -345,8 +375,9 @@ module Rtc {
         for (int i = 0; i < 64 && try part[8 + i] != 0; i++) { try address[i] = try part[8 + i]; }
         try begin("{\"op\":1,\"d\":{\"protocol\":\"udp\",\"data\":{\"address\":"); try add_text(address);
         try add(",\"port\":"); try add_number(try Bytes::get16(part, 72));
-        try add(",\"mode\":\"aead_xchacha20_poly1305_rtpsize\"},\"codecs\":[{\"name\":\"opus\",\"type\":\"audio\",\"priority\":1000,\"payload_type\":120,\"encode\":"); try add(try line[k].video ? "false" : "true"); try add(",\"decode\":true}");
-        if (try line[k].video) { try add(",{\"name\":\"H264\",\"type\":\"video\",\"priority\":1000,\"payload_type\":103,\"rtx_payload_type\":104,\"encode\":false,\"decode\":true}"); }
+        bool sends = !(try line[k].video) || try line[k].ours;
+        try add(",\"mode\":\"aead_xchacha20_poly1305_rtpsize\"},\"codecs\":[{\"name\":\"opus\",\"type\":\"audio\",\"priority\":1000,\"payload_type\":120,\"encode\":"); try add(sends ? "true" : "false"); try add(",\"decode\":true}");
+        if (try line[k].video) { try add(",{\"name\":\"H264\",\"type\":\"video\",\"priority\":1000,\"payload_type\":103,\"rtx_payload_type\":104,\"encode\":"); try add(sends ? "true" : "false"); try add(",\"decode\":true}"); }
         try add("],\"rtc_connection_id\":\"");
         byte id[16];
         try System::random(id, 0, 16);
@@ -361,7 +392,7 @@ module Rtc {
         try add("\"}}");
         try turn(k, RTC_AGREEING);
         try say(k);
-        if (!(try line[k].video) || !alive(try line[k].w)) { return; }
+        if (!(try line[k].video) || try line[k].ours || !alive(try line[k].w)) { return; }
         try begin("{\"op\":12,\"d\":{\"audio_ssrc\":"); try add_ssrc(try line[k].ssrc);      // we show nothing ourselves
         try add(",\"video_ssrc\":0,\"rtx_ssrc\":0,\"streams\":[]}}");
         try say(k);
@@ -379,8 +410,9 @@ module Rtc {
             if (size == 74 && try Bytes::get16(part, 0) == 2) { if (try line[k].state == RTC_FINDING) { try found(k); } continue; }
             if (size < 32 || !(try line[k].keyed) || (try part[0] >> 6) != 2) { continue; }
             int second = try part[1];
-            if (second >= 192 && second <= 223) { continue; }           // reports on how well packets arrive
-            int head = 12 + 4 * (try part[0] & 15); bool more = (try part[0] & 16) != 0;
+            bool about = second >= 192 && second <= 223;                // a report on how well packets arrive
+            if (about && !(try line[k].ours)) { continue; }
+            int head = about ? 8 : 12 + 4 * (try part[0] & 15); bool more = !about && (try part[0] & 16) != 0;
             if (more) { head += 4; }
             int body = size - head - 20;
             if (body < 0) { bad++; continue; }
@@ -390,6 +422,7 @@ module Rtc {
             bool good = true;
             Aead::open(sub, zero, part, head, part, head, body + 16) catch { good = false; }
             if (!good) { bad++; continue; }
+            if (about) { try Bytes::move(packet, 0, part, 0, 8 + body); it.kind = REPORT; it.n = 8 + body; return true; }
             int at = head; int n = body;
             if (more) { int skip = 4 * try Bytes::get16(part, head - 2); at += skip; n -= skip; }
             if ((try part[0] & 32) != 0 && n > 0) { n -= try part[at + n - 1]; }
@@ -436,6 +469,24 @@ module Rtc {
         try off(k, p, 12, size);
     }
 
+    // Sends a packet with a part of a picture: p has it from 32 on, many bytes, and room for 20 more.
+    // What is before that is filled in; most of it is encrypted too. again: with what must be asked for as that.
+    pub void show_part(int k, byte[] p, int many, bool again, int seq, int stamp, bool marked) {
+        if (!(try line[k].keyed) || !(try line[k].has_sock)) { return; }
+        int s = again ? try line[k].our_film_again : try line[k].our_film; int order = try line[k].order;
+        try line[k].order = (order + 1) & 0xffff;
+        try p[0] = (byte)0x90; try p[1] = (byte)((again ? PICTURE_AGAIN : PICTURE) | (marked ? 128 : 0));
+        try Bytes::put16(p, 2, seq); try Bytes::put16(p, 4, stamp >> 16); try Bytes::put16(p, 6, stamp);
+        try Bytes::put16(p, 8, s >> 16); try Bytes::put16(p, 10, s);
+        try Bytes::put16(p, 12, 0xbede); try Bytes::put16(p, 14, 4);
+        try p[16] = 0x51; try Bytes::put16(p, 17, order);                       // which packet of all with pictures it is
+        try p[19] = 0x62; try Bytes::put24(p, 20, 10);                          // it may be held back for 100 ms at most
+        try p[23] = 0x70; try p[24] = 1;                                        // it is a screen
+        try p[25] = (byte)(again ? 0xc2 : 0xb2); try p[26] = '1'; try p[27] = '0'; try p[28] = '0';      // the rid
+        try p[29] = 0; try p[30] = 0; try p[31] = 0;
+        try off(k, p, 16, many + 16);
+    }
+
     // Encrypts the n bytes of p that follow its readable head, and sends it all.
     void off(int k, byte[] p, int head, int size) {
         int nonce[4]; int sub[8]; int zero[3];
@@ -451,10 +502,22 @@ module Rtc {
     // Sends a report (RTCP) of n bytes, of which p has room for 20 more. Who sends it is filled in.
     pub void report(int k, byte[] p, int n) {
         if (!(try line[k].keyed) || !(try line[k].has_sock)) { return; }
-        int s = try line[k].ssrc;
-        try Bytes::put16(p, 4, s >> 16); try Bytes::put16(p, 6, s);
-        try off(k, p, 8, n - 8);
+        try report_as(k, p, n, try line[k].ssrc);
     }
+    void report_as(int k, byte[] p, int n, int s) { try Bytes::put16(p, 4, s >> 16); try Bytes::put16(p, 6, s); try off(k, p, 8, n - 8); }
+
+    // Tells when what we sent was: `stamp` is of time `at`, in ms by utc_ms(), and so many packets and bytes went until now.
+    // Those who watch need it to have sound and pictures together. film: of the pictures, not the sound.
+    pub void clock(int k, bool film, int stamp, long at, int packets, long bytes) {
+        if (!(try line[k].keyed) || !(try line[k].has_sock)) { return; }
+        byte p[48]; long s = at / 1000 + 2208988800L; long part_of = (at % 1000) * 4294967296L / 1000;
+        try Bytes::put16(p, 0, 0x80c8); try Bytes::put16(p, 2, 6);
+        try put32(p, 8, s); try put32(p, 12, part_of); try put32(p, 16, stamp); try put32(p, 20, packets); try put32(p, 24, bytes);
+        try report_as(k, p, 28, film ? try line[k].our_film : try line[k].ssrc);
+    }
+    void put32(byte[] p, int at, long v) { try Bytes::put16(p, at, (int)(v >> 16)); try Bytes::put16(p, at + 2, (int)v); }
+    pub int our_film(int k) { return try line[k].our_film; }
+    pub bool ready(int k) { return try line[k].state == RTC_ON && try line[k].keyed && try line[k].has_sock; }
     pub int ssrc(int k) { return try line[k].ssrc; }
     pub int trip(int k) { return try line[k].trip; }
 }

@@ -57,7 +57,7 @@ const interact = (payload: any, files?: FormData) => {
   else server.dispatch("MESSAGE_CREATE", message({ id: payload.channel_id }, `${data.name} ${typed(data.options)}`));
 };
 const calls: Calls = new Calls(world.self.id, (type, data) => server.dispatch(type, data), (channel) => world.guilds.flatMap((guild: any) => guild.voiceStates).filter((v: any) => v.channelId === channel).map((v: any) => v.userId));
-const tricks: Record<string, () => Response | void> = {
+const tricks: Record<string, () => Response | Promise<Response> | void> = {
   rings: () => calls.rings(dm.id, other.id),          // somebody calls us, gives up, comes, goes, ...
   over: () => calls.over(dm.id),
   comes: () => calls.comes(third.id),
@@ -75,6 +75,15 @@ const tricks: Record<string, () => Response | void> = {
   gone: () => { calls.stream!.loses = 100; },
   tight: () => { if (calls.stream!.loses === 100) calls.stream!.forget(); calls.stream!.loses = 0; calls.stream!.swaps = 0; },
   showed: () => { const s = calls.stream; return json({ message: s ? `pictures ${s.pictures}, keys ${s.keys}, repeats ${s.repeats}, reports ${s.reports}, lost ${s.lost}, wrong ${s.wrong.length} ${s.wrong[0] ?? ""}` : "no stream" }, 400); },
+  sees: async () => json({ message: await calls.shown?.tell(false) ?? "no stream" }, 400),
+  decodes: async () => json({ message: await calls.shown?.tell(true) ?? "no stream" }, 400),       // what arrives of our own stream
+  thin: () => { calls.shown!.loses = 8; },
+  thick: () => { calls.shown!.loses = 0; },
+  wantskey: () => calls.shown!.ask(false),
+  wantsfull: () => calls.shown!.ask(true),
+  forgetsus: () => { calls.shown!.stop(4006); },
+  movesus: () => calls.unshow("stream_ended", true),
+  refusesus: () => calls.unshow("unauthorized"),
   heard: () => json({ message: `heard ${calls.heard}, asked ${calls.asked}, rung ${calls.rung.length}, stopped ${calls.stopped.length}` }, 400),
   settings: () => json({ hex: settings.toString("hex") }),
   incoming: () => { const m = message(dm, "are you there?"); world.histories; server.dispatch("MESSAGE_CREATE", m); dm.last_message_id = m.id; },
@@ -197,6 +206,7 @@ const web = Bun.serve({
       const payload = JSON.parse(String(text));
       if (payload.op === 2) calls.login();
       if (payload.op === 4) { calls.request(payload.d); return; }
+      if (payload.op === 18 || payload.op === 21 || payload.op === 22) { calls.show(payload.op, payload.d); return; }
       if (payload.op === 19 || payload.op === 20) { calls.watch(payload.op, payload.d.stream_key); return; }
       if (payload.op === 13) { if (calls.inside.length > 0 && payload.d.channel_id === dm.id) calls.update(dm.id, [], "CALL_CREATE"); return; }
       if (payload.op === 40) { if (!deaf) ws.data.line.deliver({ op: 11 }); return; }
