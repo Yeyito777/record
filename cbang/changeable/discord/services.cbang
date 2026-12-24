@@ -1,0 +1,74 @@
+// Chat services besides Discord: WhatsApp, Instagram. A chat, a person and a message of theirs are a
+// Channel, a User and a Message like any other, so the screen shows and handles all alike; what is asked of
+// Discord:: about them goes to their service instead.
+//
+//     module WhatsApp : Services(10) { Home which() { return HOME_WHATSAPP; } ... }
+//
+// - Ids. The top four bits of an id say whose it is: Homes::id(HOME_WHATSAPP, x) for a chat or a person, x being
+//   the same for it each time (Homes::hash of its name there). Message ids are by time like Discord's,
+//   Homes::when(utc_ms, x), as messages are listed by them: never two alike, and the same one again for the same message.
+// - What we know comes in as Discord's JSON, as the screen reads that. A chat: Model::channel_from with type 1 or 3,
+//   `recipients`, and `icon` as a whole address. Messages asked for: Discord::page. News: Discord::news, with the
+//   names Discord has for it (MESSAGE_CREATE, MESSAGE_UPDATE, MESSAGE_DELETE, MESSAGE_REACTION_ADD, MESSAGE_ACK, TYPING_START, CHANNEL_UPDATE).
+//   Messages of our own have Model::me as their author. One that was sent has the id it was shown with as `nonce`.
+enum Home { HOME_DISCORD, HOME_WHATSAPP, HOME_INSTAGRAM }
+
+registry Services {
+    Home which();
+    void name(byte[] dst);                                      // "WhatsApp"; dst is all zeros
+    void letters(byte[] dst);                                   // "WA", where its picture cannot be shown
+    bool on();                                                  // it is used, so it is in the sidebar
+    bool coming();                                              // its chats are still on their way
+    void step();                                                // each tick, also while it is not used
+
+    void ask(Channel@ c, CallKind what, Message@ m);            // the newest messages, or those before, after or around m: ends in Discord::page or Discord::no_page
+    void post(Message@ m);                                      // sends what is shown as being sent: ends in news of it, or in Discord::failed
+    // m shows them already, and one deleted is gone. `was`: what it was before, a Store text that is the service's now,
+    // for Discord::not_edited or not_deleted if it cannot be, and to be dropped once that is known.
+    void edit(Message@ m, const byte[] words, int n, int was);
+    void delete(Channel@ c, long id, int was);
+    void react(Message@ m, const byte[] emoji, int n, bool on);
+    void read(Channel@ c);                                      // all of it has been seen
+    void typing(Channel@ c);
+}
+
+module Homes {
+    pub Home of(long id) { int x = (int)(id >> 60); return x == 4 ? HOME_WHATSAPP : x == 5 ? HOME_INSTAGRAM : HOME_DISCORD; }
+    pub long id(Home h, long x) { return (long)((int)h + 3) << 60 | (x & 0xfffffffffffffffL); }
+    pub long when(long ms, long x) { return (ms - 1420070400000L) << 22 | (x & 0x3fffff); }
+
+    // The same number for the same text each time.
+    pub long hash(const byte[] src, int from, int n) {
+        long h = 0xcbf29ce484222325L;
+        for (int i = 0; i < n; i++) { h = (h ^ (try src[from + i] & 255)) * 0x100000001b3L; }
+        return h ^ (h >> 29 & 0x7ffffffffL);
+    }
+
+    // What stands for a server's id where the chats of a service are meant: 1 for Discord's direct messages, 2, 3.
+    pub long place(long id) { return 1L + (int)(try of(id)); }
+    pub bool is_place(long x) { return x >= 1 && x <= 3; }
+    // Whether it has its place in the sidebar.
+    pub bool shown(long at) { if (at == 1) { return true; } int s = try here(at); return s >= 0 && try Services::on(s); }
+    pub int here(long at) { return at == 2 ? try serving(HOME_WHATSAPP) : at == 3 ? try serving(HOME_INSTAGRAM) : -1; }
+    pub int title(long at, byte[] dst) {
+        int s = try here(at);
+        fill(dst, 0);
+        if (s < 0) { return try Bytes::put(dst, 0, "Direct Messages"); }
+        try Services::name(s, dst);
+        return try Bytes::length(dst);
+    }
+    pub int letters(long at, byte[] dst) {
+        int s = try here(at);
+        fill(dst, 0);
+        if (s < 0) { return try Bytes::put(dst, 0, "DM"); }
+        try Services::letters(s, dst);
+        return try Bytes::length(dst);
+    }
+
+    // The service a chat is of, for Services::...(i, ...). -1: Discord, or one that is not there.
+    pub int service(Channel@ c) { return try serving(try of(try c.id)); }
+    pub int serving(Home h) {
+        for (int i = 0; h != HOME_DISCORD && i < Services::count; i++) { if (try Services::which(i) == h) { return i; } }
+        return -1;
+    }
+}

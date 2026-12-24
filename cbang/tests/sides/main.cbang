@@ -6,7 +6,7 @@ module Test {
     void click(const byte[] what) { int y = try row(what); if (y < 0) { print("nothing to click:", what); fail NotFound; } try Look::click(y, 8); }
     Row here() { return try SideRows::here(); }
     bool on(const byte[] what) { int y = 2 + SideRows::at - Side::top; int n = try Screen::row_text(y, 0, 27, line); for (int i = 0; i + len(what) <= n; i++) { if (try Bytes::same(line, i, what, 0, len(what))) { return true; } } return false; }
-    int chats() { int n = 0; for (int i = 0; i < len(SideRows::list); i++) { if (try SideRows::list[i].kind == ROW_CHANNEL && try SideRows::list[i].place == SideRows::HOME) { n++; } } return n; }
+    int chats() { int n = 0; for (int i = 0; i < len(SideRows::list); i++) { if (try SideRows::list[i].kind == ROW_CHANNEL && try SideRows::list[i].place == 1) { n++; } } return n; }
     Guild@ called(const byte[] name) { byte g[256]; for (Guild@ o in Guild) { int n = try Store::get(try o.name, g, 0, 200); if (n == len(name) && try Bytes::same(g, 0, name, 0, n)) { return o; } } return null; }
     void enter() { try Look::tap(Keys::ENTER, 0); }
 
@@ -41,7 +41,7 @@ module Test {
         if (s == 26) { try Look::press(":noh", 0); try enter(); }
         if (s == 27) { try Side::unread(1); }
         if (s == 28) { try Look::press(":noh", 0); try enter(); began = time_ms(); }
-        if (s == 29) { SideRows::server = SideRows::HOME; try SideRows::stir(); try Look::trick("typing"); }
+        if (s == 29) { SideRows::server = 1; try SideRows::stir(); try Look::trick("typing"); }
         if (s == 30) { Screen::rows = 20; try App::redraw(); try Look::press("gg", 0); }
         if (s == 31) { for (int i = 0; i < 3; i++) { try Look::mouse(8, 5, 65, false); } }
         if (s == 32) { try Look::mouse(8, 60, 35, false); }

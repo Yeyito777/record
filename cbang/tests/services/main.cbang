@@ -1,0 +1,108 @@
+// Chats of another service than Discord: listed, read and answered like any other, and Discord hears nothing of it.
+module Test {
+    int acks; Message@ last; int had;
+
+    // Which row has this name, of a service or a chat.
+    int row(const byte[] what) {
+        byte words[256];
+        for (int i = 0; i < len(SideRows::list); i++) {
+            Row r = try SideRows::list[i]; int n = 0;
+            if (r.kind == ROW_SERVER && try Homes::is_place(r.id)) { n = try Homes::title(r.id, words); }
+            if (r.kind == ROW_CHANNEL) { n = try Model::channel_name(r.channel, words, 0, 200); }
+            if (n > 0 && try Bytes::is(words, 0, n, what)) { return i; }
+        }
+        return -1;
+    }
+    bool did(const byte[] what) { bool same = try Bytes::is(MadeUp::did, 0, try Bytes::length(MadeUp::did), what); if (!same) { print("  it was asked to", MadeUp::did); } fill(MadeUp::did, 0); return same; }
+
+    pub void step() {
+        int s = Look::stage;
+        if (s == 0) {
+            if (try Look::first()) { try Look::check(try row("WhatsApp") < 0, "not listed while it is not used"); try MadeUp::open(); return; }
+            if (try row("WhatsApp") < 0) { return; }
+            try Look::check(try row("WhatsApp") == try row("Direct Messages") + 1, "listed below the direct messages");
+            try Look::check(try SideRows::list[try row("WhatsApp")].pings == 0, "nothing new in it");
+            Seat none; none.id = try MadeUp::first.id; try Folders::put(none);           // the last run has pinned it
+            SideRows::server = 2; try SideRows::stir();
+            try Look::next();
+        } else if (s == 1) {
+            if (try row("Mika") < 0) { return; }
+            int at = try row("WhatsApp");
+            try Look::check(try row("Rosa") == at + 1 && try row("Mika") == at + 2 && try row("Amara Silva") < 0, "its chats, and only those, the newest first");
+            try App::go(MadeUp::first);
+            try Look::next();
+        } else if (s == 2) {
+            if (!(try Look::shows("word 60"))) { return; }
+            try Look::check(try Look::shows("WhatsApp / Mika"), "where we are");
+            try Look::same(try MadeUp::first.nmessages, 60, "a page as long as the service likes");
+            try Look::check(try MadeUp::first.oldest.gap, "there may be older ones");
+            try Look::check(try did("newest;"), "only the messages were asked for");
+            try Discord::older(try MadeUp::first.oldest);
+            try Look::next();
+        } else if (s == 3) {
+            if (try MadeUp::first.asking) { return; }
+            try Look::same(try MadeUp::first.nmessages, 65, "and older ones");
+            try Look::check(!(try MadeUp::first.oldest.gap), "and that was all");
+            fill(MadeUp::did, 0);
+            App::focus = FOCUS_PROMPT;
+            try Look::press("some words", 0);
+            try Look::next();
+        } else if (s == 4) {
+            if (!(try Look::shows("> some words"))) { return; }
+            try Look::tap(Keys::ENTER, 0);
+            try Look::next();
+        } else if (s == 5) {
+            last = try MadeUp::first.newest;
+            if (try last.state != MESSAGE_SENT || !(try Look::shows("sent words"))) { return; }
+            try Look::check(try MadeUp::first.nmessages == 66 && !(try Look::shows("some words")), "sent, and shown once");
+            try Look::check(try did("post;"), "it was asked to send it");
+            byte emoji[8]; try Discord::react(last, 0, emoji, try Bytes::put(emoji, 0, "👍"), true);
+            byte words[16]; try Discord::edit(last, words, try Bytes::put(words, 0, "other words"));
+            try Look::next();
+        } else if (s == 6) {
+            if (!(try Look::shows("other words"))) { return; }
+            try Look::check(try Look::shows("👍 1"), "a reaction");
+            try Look::check(try did("react;edit;"), "both went there");
+            MadeUp::refuses = true;
+            byte words[16]; try Discord::edit(last, words, try Bytes::put(words, 0, "third words"));
+            try Look::next();
+        } else if (s == 7) {
+            if (time_ms() - Look::since < 100) { return; }
+            try Look::check(try Look::shows("other words"), "a refused change is taken back");
+            had = try MadeUp::first.nmessages;
+            try Discord::delete(last);
+            try Look::check(try MadeUp::first.nmessages == had, "a refused deletion too");
+            MadeUp::refuses = false;
+            try Discord::delete(try MadeUp::first.newest);
+            try Look::check(try MadeUp::first.nmessages == had - 1 && try did("edit;delete;delete;"), "deleted");
+            MadeUp::refuses = true;
+            byte words[16]; try Discord::send(MadeUp::first, words, try Bytes::put(words, 0, "never sent"), null, false);
+            try Look::next();
+        } else if (s == 8) {
+            if (try MadeUp::first.newest.state != MESSAGE_FAILED) { return; }
+            try Look::check(try Look::shows("not linked"), "why it was not sent");
+            try Discord::delete(try MadeUp::first.newest);
+            MadeUp::refuses = false; fill(MadeUp::did, 0);
+            try MadeUp::says(MadeUp::other, "hello from Rosa's chat", false, 0);
+            try Look::next();
+        } else if (s == 9) {
+            int at = try row("WhatsApp");
+            if (at < 0 || try SideRows::list[at].pings == 0) { return; }
+            try Look::check(try SideRows::list[at].pings == 1 && try SideRows::list[try row("Rosa")].pings == 1, "something new is counted");
+            try App::go(MadeUp::other);
+            try Look::next();
+        } else if (s == 10) {
+            if (time_ms() - Look::since < 800 || !(try Look::shows("word 60"))) { return; }
+            try Look::check(try MadeUp::other.mentions == 0 && try did("newest;read;"), "read, and it is told so once");
+            try Folders::pin(try MadeUp::first.id);
+            try Look::next();
+        } else if (s == 11) {
+            try SideRows::fresh();
+            try Look::check(try row("Mika") == try row("WhatsApp") + 1, "a pinned chat comes first");
+            try Look::done();
+        }
+    }
+}
+
+void init() { try Look::begin("services:", 140, 60); }
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

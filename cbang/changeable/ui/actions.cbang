@@ -19,7 +19,7 @@ module Actions : Overlays(40) {
     pub void open_at(Row r, int y) {
         try resize(list, 0);
         Guild@ g = r.guild;
-        if (r.kind == ROW_SERVER && r.id != SideRows::HOME) { try push(list, ACT_INVITE); try push(list, ACT_MUTE); try push(list, ACT_LEAVE); }
+        if (r.kind == ROW_SERVER && !(try Homes::is_place(r.id))) { try push(list, ACT_INVITE); try push(list, ACT_MUTE); try push(list, ACT_LEAVE); }
         else if (r.kind == ROW_CATEGORY) { try push(list, ACT_MUTE); }
         else if (r.kind == ROW_CHANNEL) {
             try push(list, ACT_MUTE);
@@ -57,7 +57,7 @@ module Actions : Overlays(40) {
     // Mutes what a row shows, or takes that back.
     pub void mute(Row r) {
         if (r.kind == ROW_OLDER) { return; }
-        if (r.kind == ROW_SERVER && r.id != SideRows::HOME) { try Manage::mute_guild(r.guild, !(try r.guild.muted)); }
+        if (r.kind == ROW_SERVER && !(try Homes::is_place(r.id))) { try Manage::mute_guild(r.guild, !(try r.guild.muted)); }
         else if (r.kind == ROW_CATEGORY || r.kind == ROW_CHANNEL) { try Manage::mute_channel(r.channel, !(try r.channel.muted)); }
         else { try App::tell("Select a server, category, channel, DM, or group chat to mute or unmute it.", TONE_WARNING); }
     }

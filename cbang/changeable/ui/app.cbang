@@ -238,7 +238,7 @@ module App {
         at = try Bytes::put(words, at, " — ");
         if (alive(chat)) {
             Guild@ g = try chat.guild;
-            if (alive(g)) { at = try Store::get(try g.name, words, at, 700); } else { at = try Bytes::put(words, at, "Direct Messages"); }
+            if (alive(g)) { at = try Store::get(try g.name, words, at, 700); } else { byte service[64]; int n = try Homes::title(try Homes::place(try chat.id), service); try Bytes::move(words, at, service, 0, n); at += n; }
             at = try Bytes::put(words, at, " / ");
             Channel@ up = try chat.sort == SORT_THREAD ? try Model::channel(try chat.parent) : null;
             if (alive(up)) { at = try title(up, words, at, 800); at = try Bytes::put(words, at, " / "); }

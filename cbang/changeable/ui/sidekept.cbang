@@ -98,7 +98,7 @@ module SideKept : Works(40) {
     // ---- from the client before this one ----
 
     int inner(int v, const byte[] name) { return try Json::get(parts, text, v, name); }
-    long place(int v) { return try Json::is(parts, text, v, "@me::dms") ? SideRows::HOME : try Json::id(parts, text, v); }
+    long place(int v) { return try Json::is(parts, text, v, "@me::dms") ? 1L : try Json::is(parts, text, v, "@me::whatsapp") ? 2L : try Json::is(parts, text, v, "@me::instagram") ? 3L : try Json::id(parts, text, v); }
 
     bool theirs() {
         fill(text, 0);

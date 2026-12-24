@@ -22,7 +22,7 @@ module Side {
 
     byte words[2048]; byte more[2048];
 
-    pub void changed() { try SideRows::settings(); SideRows::older = false; }
+    pub void changed() { try SideRows::settings(); SideRows::older = 0; }
     pub bool typing() { return ask != ASK_NONE; }
     pub bool busy() { return ask != ASK_NONE || marking || half_typed != 0; }
     pub void stop_marking() { marking = false; }
@@ -76,10 +76,11 @@ module Side {
     // The address of a row's picture. Returns its length, 0 if it has none.
     int picture(Row r, byte[] dst) {
         if (r.kind == ROW_SERVER) {
-            if (r.id == SideRows::HOME) { return try Bytes::put(dst, 0, "asset:direct-messages.png"); }
+            if (try Homes::is_place(r.id)) { return try Bytes::put(dst, 0, r.id == 1 ? "asset:direct-messages.png" : r.id == 2 ? "asset:whatsapp.png" : "asset:instagram.png"); }
             return try address(dst, "icons/", r.id, try r.guild.icon);
         }
-        if (r.kind != ROW_CHANNEL || r.place != SideRows::HOME) { return 0; }
+        if (r.kind != ROW_CHANNEL || !(try Homes::is_place(r.place))) { return 0; }
+        if (r.place > 1) { return try Store::get(try r.channel.icon, dst, 0, len(dst)); }                   // a whole address
         if (try r.channel.sort != SORT_DM) { return try address(dst, "channel-icons/", r.id, try r.channel.icon); }
         User@ u = try r.channel.npeople > 0 ? try Model::person(try r.channel.people[0]) : null;
         return alive(u) ? try address(dst, "avatars/", try u.id, try u.avatar) : 0;
@@ -108,7 +109,7 @@ module Side {
 
     // A row's name in `words`. Returns its length.
     int label(Row r) {
-        if (r.kind == ROW_SERVER) { return r.id == SideRows::HOME ? try Bytes::put(words, 0, "Direct Messages") : try Store::get(try r.guild.name, words, 0, 1000); }
+        if (r.kind == ROW_SERVER) { return try Homes::is_place(r.id) ? try Homes::title(r.id, words) : try Store::get(try r.guild.name, words, 0, 1000); }
         if (r.kind == ROW_UP) { return try Bytes::put(words, 0, ".."); }
         if (r.kind == ROW_OLDER) { return try Bytes::put(words, try Bytes::put_number(words, 0, r.older), " older"); }
         if (r.kind == ROW_FOLDER) {
@@ -120,7 +121,7 @@ module Side {
         int at = r.kind == ROW_CHANNEL && try r.channel.hidden ? try Bytes::put(words, 0, "🔒 ") : 0;
         int start = at;
         at = try Model::channel_name(r.channel, words, at, 1000);
-        if (at == start) { at = try Bytes::put(words, at, r.place == SideRows::HOME ? "Unknown DM" : "unnamed"); }
+        if (at == start) { at = try Bytes::put(words, at, try Homes::is_place(r.place) ? "Unknown DM" : "unnamed"); }
         return at;
     }
     int person(Row r, int at) {
@@ -148,7 +149,7 @@ module Side {
             if (r.kind == ROW_SERVER || r.kind == ROW_FOLDER || r.kind == ROW_UP) { try Screen::say(y, x, lit ? "▸ " : marked ? "│ " : "  ", p); col += 2; }
             if (r.kind == ROW_SERVER || r.kind == ROW_CATEGORY || r.kind == ROW_OLDER) { try Screen::say(y, col, r.open ? "▾" : "▸", p); col += 2; }
         }
-        bool icon = r.kind == ROW_SERVER || (r.kind == ROW_CHANNEL && r.place == SideRows::HOME);
+        bool icon = r.kind == ROW_SERVER || (r.kind == ROW_CHANNEL && try Homes::is_place(r.place));
         if (r.kind == ROW_VOICE) { Pen dot = p; if (try Calls::speaks(r.voice)) { dot.fg = Theme::success; } col = try Screen::say(y, col, "• ", dot); }
         else if (icon && r.kind == ROW_CHANNEL) { if (SideRows::arrows) { col += 2; } }
         else if (r.kind == ROW_CHANNEL) {
@@ -159,7 +160,7 @@ module Side {
         if (icon) {
             byte url[256]; int m = try picture(r, url);
             Picture@ q = m > 0 ? try Pictures::of(url, 0, m) : null;
-            m = r.id == SideRows::HOME ? try Bytes::put(url, 0, "DM") : try Names::initials(words, n, url);
+            m = r.kind == ROW_SERVER && try Homes::is_place(r.id) ? try Homes::letters(r.id, url) : try Names::initials(words, n, url);
             Pen tile = p; tile.bg = Theme::line; tile.fg = r.muted ? Theme::muted : lit || bold ? Theme::text : Theme::command;
             try Screen::block(y, col, 1, 2, tile);
             try Screen::text(y, col, url, 0, m, tile);
@@ -343,7 +344,7 @@ module Side {
     void jump_chat(int by) {
         try SideRows::fresh();
         int n = len(SideRows::list); int i = SideRows::at;
-        for (int k = 0; k < n; k++) { i = (i + by + n) % n catch 0; Row r = try SideRows::list[i]; if (r.kind == ROW_CHANNEL && r.place == SideRows::HOME) { try SideRows::pick(i); return; } }
+        for (int k = 0; k < n; k++) { i = (i + by + n) % n catch 0; Row r = try SideRows::list[i]; if (r.kind == ROW_CHANNEL && try Homes::is_place(r.place)) { try SideRows::pick(i); return; } }
     }
     pub void notice(int by) {
         touched++;
@@ -381,7 +382,7 @@ module Side {
         long place = try SideRows::place_of(c);
         Channel@ up = try c.sort == SORT_THREAD ? try Model::channel(try c.parent) : c;
         if (alive(up) && try up.parent != 0) { try SideRows::close(try up.parent, false); }
-        Folder@ f = place == SideRows::HOME ? null : try Folders::spot(place).folder;
+        Folder@ f = try Homes::is_place(place) ? null : try Folders::spot(place).folder;
         if (SideRows::tree) { try Folders::reveal(f); } else { SideRows::inside = f; }
         SideRows::server = place; SideRows::current = place;
         try SideRows::seek_out(ROW_CHANNEL, try c.id, place);
@@ -392,7 +393,7 @@ module Side {
     // The folder that what we make goes into, and that things are moved out of.
     Folder@ inside() { return SideRows::tree ? try SideRows::holder(try SideRows::here()) : alive(SideRows::inside) ? SideRows::inside : null; }
 
-    bool movable(Row r) { return r.kind == ROW_FOLDER || (r.kind == ROW_SERVER && r.id != SideRows::HOME); }
+    bool movable(Row r) { return r.kind == ROW_FOLDER || (r.kind == ROW_SERVER && !(try Homes::is_place(r.id))); }
 
     // Has Folders hold the selected servers and folders. One in a folder that is selected too goes with that.
     void hold() {
@@ -434,7 +435,7 @@ module Side {
             for (int i = under ? first + 1 : first - 1; i >= 0 && i < len(SideRows::list) && near < 0; i += under ? 1 : -1) {
                 Row r = try SideRows::list[i];
                 if ((r.kind != ROW_SERVER && r.kind != ROW_FOLDER) || (under && try goes(r))) { continue; }
-                if (pass > 1 || (try SideRows::holder(r) == of && try pinned(r) == pin && r.id != SideRows::HOME)) { near = i; }
+                if (pass > 1 || (try SideRows::holder(r) == of && try pinned(r) == pin && !(r.kind == ROW_SERVER && try Homes::is_place(r.id)))) { near = i; }
             }
         }
         if (near >= 0) { try SideRows::pick(near); }
@@ -496,7 +497,7 @@ module Side {
     // e and E: moves servers and folders among those beside them, and pinned chats among the pinned ones.
     void arrange(int by) {
         Row r = try SideRows::here();
-        if (r.kind == ROW_CHANNEL && r.place == SideRows::HOME) {
+        if (r.kind == ROW_CHANNEL && try Homes::is_place(r.place)) {
             Seat s = try Folders::spot(r.id);
             if (!s.pinned) { try App::tell("Unpinned chats follow recent activity; pin one with p to arrange it.", TONE_MUTED); return; }
             for (int i = SideRows::at + (by > 0 ? 1 : -1); i >= 0 && i < len(SideRows::list); i += by > 0 ? 1 : -1) {
@@ -578,7 +579,7 @@ module Side {
         SideRows::nseek = 0;
         long g = SideRows::current;
         top = 0; marking = false;
-        Folder@ f = g == 0 || g == SideRows::HOME ? null : try Folders::spot(g).folder;
+        Folder@ f = g == 0 || try Homes::is_place(g) ? null : try Folders::spot(g).folder;
         if (SideRows::tree) { try Folders::reveal(f); } else { SideRows::inside = f; }
         SideRows::server = g;
         if (g == 0) { SideRows::at = 0; SideRows::chosen.kind = ROW_NONE; try SideRows::stir(); } else { try SideRows::seek_out(ROW_SERVER, g, g); }
@@ -647,10 +648,10 @@ module Side {
                 if (!SideRows::tree) { try into(r.folder); return; }
                 marking = false;
                 if (!(try found(r.folder))) { try opened(r.folder, !(try r.folder.open)); }
-            case ROW_OLDER: SideRows::older = !SideRows::older; try SideRows::stir();
+            case ROW_OLDER: SideRows::older = SideRows::older == r.id ? 0L : r.id; try SideRows::stir();
             case ROW_SERVER:
                 SideRows::current = r.id;
-                if (SideRows::server == r.id) { SideRows::server = 0; SideRows::older = SideRows::older && r.id != SideRows::HOME; } else { SideRows::server = r.id; }
+                if (SideRows::server == r.id) { SideRows::server = 0; if (SideRows::older == r.id) { SideRows::older = 0; } } else { SideRows::server = r.id; }
                 try SideRows::stir();
             case ROW_CATEGORY: try SideRows::close(r.id, !(try SideRows::closed(r.id))); try SideRows::stir();
             case ROW_CHANNEL:
@@ -692,8 +693,8 @@ module Side {
             case 'L': try take(try Moves::edge(try view(), 1));
             case '{': try jump(ROW_SERVER, -1);
             case '}': try jump(ROW_SERVER, 1);
-            case '[': if (SideRows::server == SideRows::HOME) { try jump_chat(-1); } else { try jump(ROW_CATEGORY, -1); }
-            case ']': if (SideRows::server == SideRows::HOME) { try jump_chat(1); } else { try jump(ROW_CATEGORY, 1); }
+            case '[': if (try Homes::is_place(SideRows::server)) { try jump_chat(-1); } else { try jump(ROW_CATEGORY, -1); }
+            case ']': if (try Homes::is_place(SideRows::server)) { try jump_chat(1); } else { try jump(ROW_CATEGORY, 1); }
             case 'o': Row r = try SideRows::here(); if (r.kind == ROW_CHANNEL && try r.channel.sort != SORT_FORUM) { try open(r.channel); }
             case 'h': try out();
             case 'l': Row r = try SideRows::here(); if (r.kind == ROW_FOLDER) { try into(r.folder); } else if (r.kind == ROW_UP) { try out(); }
@@ -710,7 +711,7 @@ module Side {
             case '<': try moved_out();
             case 'e': try arrange(-1);
             case 'E': try arrange(1);
-            case 'p': Row r = try SideRows::here(); if (r.kind == ROW_CHANNEL && r.place == SideRows::HOME) { try Folders::pin(r.id); }
+            case 'p': Row r = try SideRows::here(); if (r.kind == ROW_CHANNEL && try Homes::is_place(r.place)) { try Folders::pin(r.id); }
             case 'm': try Actions::mute(try SideRows::here());
             case ';': marking = false; try Actions::open_for(try SideRows::here());
             case '+', '=': Row r = try SideRows::here(); if (r.kind == ROW_VOICE) { try Calls::louder(try r.voice.user, false, 10); }

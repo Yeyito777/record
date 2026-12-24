@@ -20,6 +20,7 @@ module Discord {
     pub void step() {
         try Api::step();
         try Live::step();
+        for (int i = 0; i < Services::count; i++) { try Services::step(i); }
         int now = time_ms();
         for (Ack@ a in Ack) {
             if (now - try a.due < 0) { continue; }
@@ -65,7 +66,7 @@ module Discord {
 
     // Asks for the newest messages, if we do not have them.
     pub void load(Channel@ c) {
-        if (try c.asking || (try c.held && !(try c.stale))) { return; }
+        if (try c.asking || (try c.held && !(try c.stale)) || try elsewhere(c, CALL_NEWEST, null)) { return; }
         try route("/channels/", try c.id, "/messages?limit=50");
         try ask_page(c, CALL_NEWEST, 0);
     }
@@ -73,14 +74,14 @@ module Discord {
     // Asks for those before one, or after one, if there may be any that we do not have.
     pub void older(Message@ m) {
         Channel@ c = try m.channel;
-        if (try c.asking || !(try m.gap)) { return; }
+        if (try c.asking || !(try m.gap) || try elsewhere(c, CALL_OLDER, m)) { return; }
         int at = try route("/channels/", try c.id, "/messages?limit=50&before=");
         try Bytes::put_number(path, at, try m.id);
         try ask_page(c, CALL_OLDER, try m.id);
     }
     pub void newer(Message@ m) {
         Channel@ c = try m.channel;
-        if (try c.asking || !(try more_after(m))) { return; }
+        if (try c.asking || !(try more_after(m)) || try elsewhere(c, CALL_NEWER, m)) { return; }
         int at = try route("/channels/", try c.id, "/messages?limit=50&after=");
         try Bytes::put_number(path, at, try m.id);
         try ask_page(c, CALL_NEWER, try m.id);
@@ -89,9 +90,20 @@ module Discord {
 
     // Asks for a message, by its id, and those around it.
     pub void around(Channel@ c, long id) {
+        if (try Homes::service(c) >= 0) { Message@ m = try Model::message(id); if (alive(m)) { try elsewhere(c, CALL_AROUND, m); } return; }
         int at = try route("/channels/", try c.id, "/messages?limit=50&around=");
         try Bytes::put_number(path, at, id);
         try ask_page(c, CALL_AROUND, id);
+    }
+
+    // Whether another service is asked for them.
+    bool elsewhere(Channel@ c, CallKind what, Message@ m) {
+        int s = try Homes::service(c);
+        if (s < 0) { return false; }
+        try c.asking = true; try c.asked = what;
+        Model::changed++;
+        try Services::ask(s, c, what, m);
+        return true;
     }
 
     void ask_page(Channel@ c, CallKind what, long id) {
@@ -101,9 +113,10 @@ module Discord {
         Model::changed++;
     }
 
-    // Takes in messages that came with nothing left out between them. `from` is the one they were asked for by.
-    void page(Channel@ c, const Json1[] list, const byte[] src, CallKind what, long from) {
+    // Takes in messages that came with nothing left out between them, the newest first. `from` is the one they were asked for by; end: there are no more that way.
+    pub void page(Channel@ c, const Json1[] list, const byte[] src, CallKind what, long from, bool end) {
         int n = try Json::count(list, 1);
+        try c.asking = false;
         long low = 0; long high = 0;
         for (int each = try Json::first(list, 1); each != 0; each = try Json::next(list, each)) {       // newest first
             low = try Json::id(list, src, try Json::get(list, src, each, "id"));
@@ -112,8 +125,8 @@ module Discord {
         if (what == CALL_AROUND && n == 0) { return; }
         if (what == CALL_NEWEST) { high = END_OF_TIME; try c.held = false; }
         if (what == CALL_OLDER) { high = from; }
-        if (what == CALL_NEWER) { low = from; if (n < PAGE) { high = END_OF_TIME; } }
-        if (n < PAGE && (what == CALL_NEWEST || what == CALL_OLDER)) { low = 0; }
+        if (what == CALL_NEWER) { low = from; if (end) { high = END_OF_TIME; } }
+        if (end && (what == CALL_NEWEST || what == CALL_OLDER)) { low = 0; }
         // one we have from that stretch that is not in the page was deleted meanwhile
         for (Message@ m = try c.newest; m != null && try m.id >= low; m = try m.older) {
             try m.gone = try m.state == MESSAGE_SENT && try m.id <= high && try m.id != from;
@@ -131,6 +144,13 @@ module Discord {
         }
         if (high == END_OF_TIME) { try c.held = true; try c.stale = false; }
         Model::changed++;
+    }
+
+    // They did not come.
+    pub void no_page(Channel@ c, CallKind what) {
+        try c.asking = false;
+        Model::changed++;
+        if (what == CALL_NEWEST) { try c.held = true; try c.stale = false; }        // or it would be asked for forever
     }
 
     // ---- pinned messages ----
@@ -232,7 +252,10 @@ module Discord {
 
     // Sends one that is not Discord's yet, for the first time or once more.
     pub void post(Message@ m) {
-        if (try m.state == MESSAGE_SENDING || try join(m) != null) { return; }
+        if (try m.state == MESSAGE_SENDING) { return; }
+        int s = try Homes::service(try m.channel);
+        if (s >= 0) { try m.state = MESSAGE_SENDING; Model::changed++; try Services::post(s, m); return; }
+        if (try join(m) != null) { return; }
         int at = try payload(m);
         try route("/channels/", try m.channel.id, "/messages");
         Call@ a = try Api::ask(CALL_SEND, "POST", path, body, at);
@@ -302,6 +325,20 @@ module Discord {
 
     // Both show at once, and are taken back if Discord refuses them.
     pub Message@ unedited; pub Message@ unsent;     // the last one that was refused, until somebody cares
+    // It could not be sent, and why.
+    pub void failed(Message@ m, const byte[] why, int n) {
+        try m.state = MESSAGE_FAILED;
+        try Store::drop(try m.why);
+        try m.why = try Store::put(why, 0, n);
+        unsent = m;
+        Model::changed++;
+    }
+    pub void not_edited(int was, long id) {
+        if (!alive(try Model::message(id))) { return; }
+        try Model::put_back(was, id);
+        unedited = try Model::message(id);
+    }
+    pub void not_deleted(Channel@ c, int was, long id) { if (alive(c) && try c.nmessages > 0) { try Model::put_back(was, id); } }
     int as_it_is(Message@ m) { int n = try Store::get(try m.raw, body, 0, len(body)); return try Store::put(body, 0, n); }
 
     pub void edit(Message@ m, const byte[] words, int n) {
@@ -311,6 +348,8 @@ module Discord {
         k = try Bytes::put(text, k, "\",\"content\":"); k = try Json::put(text, k, words, 0, n);
         try read_small(try Bytes::put(text, k, "}"));
         try Model::patch(small, text, 1);
+        int s = try Homes::service(try m.channel);
+        if (s >= 0) { try Services::edit(s, m, words, n, was); return; }
         int at = try Bytes::put(body, 0, "{\"content\":");
         at = try Json::put(body, at, words, 0, n);
         at = try Bytes::put(body, at, "}");
@@ -334,6 +373,8 @@ module Discord {
 
     pub void delete(Message@ m) {
         if (try m.state != MESSAGE_SENT) { try Model::drop_message(m); return; }
+        int s = try Homes::service(try m.channel);
+        if (s >= 0) { Channel@ c = try m.channel; long id = try m.id; int was = try as_it_is(m); try gone(id); try Services::delete(s, c, id, was); return; }
         try message_route(m);
         Call@ a = try Api::ask(CALL_DELETE, "DELETE", path, "", 0);
         try a.about = m.channel.id; try a.more = m.id; try a.was = try as_it_is(m);
@@ -355,6 +396,8 @@ module Discord {
         at = try Bytes::put(text, at, "}");
         try read_small(at);
         try Model::reacted(m, small, text, 1, on ? 1 : -1, true);
+        int s = try Homes::service(try m.channel);
+        if (s >= 0) { try Services::react(s, m, name, n, on); return; }
         at = try message_route(m);
         at = try Bytes::put(path, at, "/reactions/");
         for (int i = 0; i < n; i++) {
@@ -385,6 +428,8 @@ module Discord {
 
     void ack(Channel@ c) {
         if (try c.read == 0) { return; }
+        int s = try Homes::service(c);
+        if (s >= 0) { try Services::read(s, c); return; }
         int at = try route("/channels/", try c.id, "/messages/");
         at = try Bytes::put_number(path, at, try c.read);
         try Bytes::put(path, at, "/ack");
@@ -410,6 +455,8 @@ module Discord {
         int now = time_ms();
         if (typed_in == try c.id && now - typed_at < 8000) { return; }
         typed_in = try c.id; typed_at = now;
+        int s = try Homes::service(c);
+        if (s >= 0) { try Services::typing(s, c); return; }
         try route("/channels/", try c.id, "/typing");
         try Api::ask(CALL_TYPING, "POST", path, "", 0);
     }
@@ -426,10 +473,8 @@ module Discord {
         Message@ m = try Model::message(try a.more);
         if (k == CALL_NEWEST || k == CALL_OLDER || k == CALL_NEWER || k == CALL_AROUND) {
             if (!alive(c)) { return; }
-            try c.asking = false;
-            Model::changed++;
-            if (good) { try page(c, list, src, k, try a.more); return; }
-            if (k == CALL_NEWEST) { try c.held = true; try c.stale = false; }      // or it would be asked for forever
+            if (good) { try page(c, list, src, k, try a.more, try Json::count(list, 1) < PAGE); return; }
+            try no_page(c, k);
             try refused("Could not load messages", status, list, src);
         } else if (k == CALL_PINS) {
             if (!alive(c) || try c.id != pins_of) { return; }
@@ -450,20 +495,16 @@ module Discord {
             }
             if (!alive(m)) { try refused("Not sent", status, list, src); return; }
             if (k == CALL_SEND && try no_reply_to_it(m, status, list, src)) { try m.plain = true; try post_again(m, a); return; }
-            try m.state = MESSAGE_FAILED;
-            try Store::drop(try m.why);
-            try m.why = try Store::put(text, 0, try reason(text, 0, status, list, src));
-            unsent = m;
+            byte why[512];
+            try failed(m, why, try reason(why, 0, status, list, src));
         } else if (k == CALL_EDIT) {
             if (good) { try Model::message_from(list, src, 1); return; }
             try refused("Edit failed", status, list, src);
-            if (!alive(try Model::message(try a.more))) { return; }
-            try Model::put_back(try a.was, try a.more);
-            unedited = try Model::message(try a.more);
+            try not_edited(try a.was, try a.more);
         } else if (k == CALL_DELETE) {
             if (good || status == 404) { return; }
             try refused("Not deleted", status, list, src);
-            if (alive(c) && try c.nmessages > 0) { try Model::put_back(try a.was, try a.more); }
+            try not_deleted(c, try a.was, try a.more);
         } else if (k == CALL_REACT) {
             if (!good) { try refused("No reaction", status, list, src); if (alive(c)) { try c.stale = true; } }
         } else if (k == CALL_READ) { if (!good) { try ack_bulk(try a.about, try a.more); } }

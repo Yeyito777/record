@@ -241,7 +241,7 @@ module CallPeople {
         if (e.act == MOUSE_WHEEL && (e.button == 1 || e.button == -1)) { try Calls::louder(try v.user, false, e.button * -5); try App::redraw(); return; }
         if (e.act != MOUSE_PRESS) { return; }
         if (h.what == ON_LIVE && e.button == 0) { try Calls::watch(try v.user); try App::redraw(); return; }
-        Row r; r.kind = ROW_VOICE; r.id = try v.user.id; r.guild = try v.guild; r.channel = try v.channel; r.voice = v; r.place = r.guild == null ? SideRows::HOME : try r.guild.id;
+        Row r; r.kind = ROW_VOICE; r.id = try v.user.id; r.guild = try v.guild; r.channel = try v.channel; r.voice = v; r.place = r.guild == null ? 1L : try r.guild.id;
         try Actions::open_at(r, e.row);
         try App::redraw();
     }

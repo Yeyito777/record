@@ -1,0 +1,76 @@
+// A chat service that is not there: two chats with a few messages, and it does as it is told.
+module MadeUp : Services(10) {
+    pub byte did[4096]; pub bool refuses; pub int asked;
+    byte text[16384]; Json1 list[2048]; JsonReader@ reader;
+    pub Channel@ first; pub Channel@ other;
+    Message@ sending; bool answer; CallKind what; Channel@ of; long from;
+
+    Home which() { return HOME_WHATSAPP; }
+    void name(byte[] dst) { copy(dst, "WhatsApp"); }
+    void letters(byte[] dst) { copy(dst, "WA"); }
+    bool on() { return first != null; }
+    bool coming() { return false; }
+
+    void note(const byte[] what_of) { try Bytes::put(did, try Bytes::put(did, try Bytes::length(did), what_of), ";"); }
+    int parse(int n) {
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        if (!(try Json::parse(reader, text, list, len(list)))) { fail TooBig; }
+        return 1;
+    }
+
+    long person(int i) { return try Homes::id(HOME_WHATSAPP, 100L + i); }
+    Channel@ chat(int i, const byte[] called) {
+        int at = try Bytes::put(text, 0, "{\"id\":\""); at = try Bytes::put_number(text, at, try Homes::id(HOME_WHATSAPP, (long)i));
+        at = try Bytes::put(text, at, "\",\"type\":1,\"recipients\":[{\"id\":\""); at = try Bytes::put_number(text, at, try person(i));
+        at = try Bytes::put(text, at, "\",\"username\":\""); at = try Bytes::put(text, at, called);
+        at = try Bytes::put(text, at, "\"}],\"last_message_id\":\""); at = try Bytes::put_number(text, at, try Homes::when(1700000000000L + i, 1L)); at = try Bytes::put(text, at, "\"}");
+        return try Model::channel_from(null, list, text, try parse(at));
+    }
+    pub void open() { first = try chat(1, "Mika"); other = try chat(2, "Rosa"); try first.read = first.last; Model::changed++; }
+
+    int one(int at, Channel@ c, long id, long who, const byte[] words, int n, long nonce) {
+        at = try Bytes::put(text, at, "{\"type\":0,\"id\":\""); at = try Bytes::put_number(text, at, id);
+        at = try Bytes::put(text, at, "\",\"channel_id\":\""); at = try Bytes::put_number(text, at, try c.id);
+        at = try Bytes::put(text, at, "\",\"nonce\":\""); at = try Bytes::put_number(text, at, nonce);
+        at = try Bytes::put(text, at, "\",\"timestamp\":\"2023-11-14T22:13:20+00:00\",\"author\":{\"id\":\""); at = try Bytes::put_number(text, at, who);
+        if (who != try Model::me.id) { at = try Bytes::put(text, at, "\",\"username\":\"Mika"); }
+        at = try Bytes::put(text, at, "\"},\"content\":"); at = try Json::put(text, at, words, 0, n);
+        return try Bytes::put(text, at, "}");
+    }
+    pub void says(Channel@ c, const byte[] words, bool ours, long nonce) {
+        asked++;
+        int at = try one(try Bytes::put(text, 0, "[\"MESSAGE_CREATE\","), c, try Homes::when(utc_ms(), (long)asked), ours ? try Model::me.id : try person(1), words, try Bytes::length(words), nonce);
+        int all = try parse(try Bytes::put(text, at, "]"));
+        int t = try Json::first(list, all);
+        try Discord::news(list, text, t, try Json::next(list, t));
+    }
+
+    void step() {
+        if (answer) {
+            answer = false;
+            byte words[32]; int at = try Bytes::put(text, 0, "[");
+            int n = what == CALL_NEWEST ? 60 : 5;                   // what it has at a time is its own affair
+            for (int i = 0; i < n; i++) {
+                fill(words, 0); try Bytes::put_number(words, try Bytes::put(words, 0, what == CALL_NEWEST ? "word " : "old "), n - i);
+                if (i > 0) { at = try Bytes::put(text, at, ","); }
+                at = try one(at, of, try Homes::when(what == CALL_NEWEST ? 1700000000000L - i * 1000 : 1600000000000L - i * 1000, of == first ? 1L : 2L), try person(1), words, try Bytes::length(words), 0);
+            }
+            try parse(try Bytes::put(text, at, "]"));
+            try Discord::page(of, list, text, what, from, what == CALL_OLDER);
+        }
+        if (sending != null && alive(sending)) {
+            Message@ m = sending; sending = null;
+            if (refuses) { byte why[32]; try Discord::failed(m, why, try Bytes::put(why, 0, "not linked")); return; }
+            try says(try m.channel, "sent words", true, try m.id);
+        }
+    }
+
+    void ask(Channel@ c, CallKind how, Message@ m) { try note(how == CALL_NEWEST ? "newest" : how == CALL_OLDER ? "older" : "more"); answer = true; what = how; of = c; from = m == null ? 0L : try m.id; }
+    void post(Message@ m) { try note("post"); sending = m; }
+    void edit(Message@ m, const byte[] words, int n, int was) { try note("edit"); if (refuses) { try Discord::not_edited(was, try m.id); } try Store::drop(was); }
+    void delete(Channel@ c, long id, int was) { try note("delete"); if (refuses) { try Discord::not_deleted(c, was, id); } try Store::drop(was); }
+    void react(Message@ m, const byte[] emoji, int n, bool yes) { try note(yes ? "react" : "unreact"); }
+    void read(Channel@ c) { try note("read"); }
+    void typing(Channel@ c) { try note("typing"); }
+}

@@ -247,7 +247,7 @@ module Folders {
         s.pinned = !s.pinned; s.order = 0; s.recent = s.pinned ? 0 : utc_ms();
         if (s.pinned) {
             for (Channel@ c in Channel) {
-                if (try c.guild != null || try c.id == id) { continue; }
+                if (try c.guild != null || try c.id == id || try Homes::place(try c.id) != try Homes::place(id)) { continue; }
                 Seat o = try spot(try c.id);
                 if (o.pinned && o.order >= s.order) { s.order = o.order + 1.0d; }
             }
