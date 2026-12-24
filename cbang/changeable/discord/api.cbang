@@ -47,6 +47,12 @@ module Hosts {
         if (port != 0) { return try Ws::open_via(host, via, port, path, headers); }
         return try Ws::open_via(host, host, at, path, headers);
     }
+    // With the whole request given: see Ws::open_as.
+    pub Socket@ socket_as(const byte[] host, const byte[] before, const byte[] after) {
+        if (port < 0) { fail NotSaid; }
+        if (port != 0) { return try Ws::open_as(host, via, port, before, after); }
+        return try Ws::open_as(host, host, 443, before, after);
+    }
 }
 
 // What the desktop app says it is. Discord turns away clients that look like nothing it knows.

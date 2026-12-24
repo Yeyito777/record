@@ -9,6 +9,11 @@
 // w.whole is false. When it returns with w.whole set, the message is complete;
 // the next call begins the next one. WS_CLOSED: w.code is the reason the
 // server gave (Discord's own codes are 4000 and up), 0 if the line was cut.
+//
+// A message of any length goes out in pieces, and nothing else until it is over:
+//
+//     try Ws::begin_bytes(w, n);
+//     each tick, while w.owed > 0: at += try Ws::pour(w, src, at, end - at);
 
 enum SocketState { WS_ASKING, WS_OPEN, WS_CLOSED }
 
@@ -25,7 +30,10 @@ struct Socket {
     int kind; bool last;
     long left;
     byte note[126]; int note_n; // a ping or a goodbye
-    bool replied;
+    long owed; int turn; byte mask[4];  // of the message going out in pieces: what is missing, and its mask
+    byte pong[126]; int pong_n; // an answer that waits for its end; -1: none
+    bool packed;                // the message being read is deflated, without its last 4 bytes 0 0 255 255: only from servers it was offered to
+    bool offered;
 }
 
 module Base64 {
@@ -72,18 +80,36 @@ module Ws {
     pub Socket@ open(const byte[] host, const byte[] path, const byte[] headers) { return try open_via(host, host, 443, path, headers); }
 
     pub Socket@ open_via(const byte[] host, const byte[] via, int port, const byte[] path, const byte[] headers) {
-        byte raw_key[16]; byte all[4096];
-        Http@ h = try Web::open_via(host, via, port);
-        Socket@ w = try new Socket;
-        try w.h = h;
-        try w.why = NoError;
-        try System::random(raw_key, 0, 16);
-        try Base64::encode(raw_key, 0, 16, w.key, 0);
+        byte all[4096];
+        Socket@ w = try fresh(host, via, port); Http@ h = try w.h;
         int at = try Bytes::put(all, 0, headers);
         at = try Bytes::put(all, at, "Connection: Upgrade\nUpgrade: websocket\nSec-WebSocket-Version: 13\nSec-WebSocket-Key: ");
         at = try Bytes::put(all, at, w.key);
         at = try Bytes::put(all, at, "\n");
         try Web::start(h, "GET", path, all, -1);
+        return w;
+    }
+
+    // With all lines of the request given: those before the value of Sec-WebSocket-Key, and those from the end of its line.
+    pub Socket@ open_as(const byte[] host, const byte[] via, int port, const byte[] before, const byte[] after) {
+        byte all[4096];
+        Socket@ w = try fresh(host, via, port);
+        int at = try Bytes::put(all, 0, before);
+        at = try Bytes::put(all, at, w.key);
+        at = try Bytes::put(all, at, after);
+        try w.offered = try Bytes::has(all, at, "permessage-deflate");
+        try Web::start_as(try w.h, all);
+        return w;
+    }
+
+    Socket@ fresh(const byte[] host, const byte[] via, int port) {
+        byte raw_key[16];
+        Http@ h = try Web::open_via(host, via, port);
+        Socket@ w = try new Socket;
+        try w.h = h;
+        try w.why = NoError; try w.pong_n = -1;
+        try System::random(raw_key, 0, 16);
+        try Base64::encode(raw_key, 0, 16, w.key, 0);
         return w;
     }
 
@@ -100,6 +126,7 @@ module Ws {
     void dropped(Socket@ w, Error why) { if (try w.state != WS_CLOSED) { try w.why = why; } try w.state = WS_CLOSED; }
 
     void put(Socket@ w, int kind, const byte[] src, int from, int n) {
+        if (try w.owed > 0) { fail Busy; }
         byte mask[4];
         int at = 6;
         try System::random(mask, 0, 4);
@@ -126,6 +153,39 @@ module Ws {
     pub void send_bytes(Socket@ w, const byte[] src, int from, int n) {
         if (try w.state != WS_OPEN) { fail CutOff; }
         try put(w, 2, src, from, n);
+    }
+
+    // Begins one message of n bytes, which `pour` then takes as fast as they go out.
+    pub void begin_bytes(Socket@ w, int n) {
+        if (try w.state != WS_OPEN) { fail CutOff; }
+        Tls@ t = try w.h.t;
+        if (try w.owed > 0 || try Tlsc::unsent(t) + 200 > TLS_OUT) { fail Busy; }
+        try System::random(w.mask, 0, 4);
+        byte head[14]; int at = 2;
+        head[0] = 0x82;
+        if (n < 126) { head[1] = (byte)(0x80 | n); }
+        else if (n < 65536) { head[1] = 0xfe; try Bytes::put16(head, 2, n); at = 4; }
+        else { head[1] = 0xff; try Bytes::put16(head, 6, n >> 16); try Bytes::put16(head, 8, n); at = 10; }
+        try Bytes::move(head, at, w.mask, 0, 4);
+        if (try Tlsc::write(t, head, 0, at + 4) != at + 4) { try dropped(w, CutOff); return; }
+        try w.owed = n; try w.turn = 0;
+    }
+
+    // Takes some of it, and says how much.
+    pub int pour(Socket@ w, const byte[] src, int from, int n) {
+        int done = 0;
+        if (n > try w.owed) { n = (int)(try w.owed); }
+        while (done < n && try w.state == WS_OPEN) {
+            Tls@ t = try w.h.t;
+            int size = n - done < 16384 ? n - done : 16384;
+            if (try Tlsc::unsent(t) + size + 200 > TLS_OUT) { break; }
+            byte mask[4]; try Bytes::move(mask, 0, w.mask, 0, 4); int turn = try w.turn;
+            for (int i = 0; i < size; i++) { try frame[i] = (byte)(src[from + done + i] ^ mask[(turn + i) & 3]); }
+            if (try Tlsc::write(t, frame, 0, size) != size) { try dropped(w, CutOff); break; }
+            done += size; try w.turn = (turn + size) & 3; try w.owed -= size;
+        }
+        if (try w.owed == 0 && try w.pong_n >= 0) { put(w, 10, w.pong, 0, try w.pong_n) catch { } try w.pong_n = -1; }
+        return done;
     }
 
     void greeted(Socket@ w) {
@@ -163,14 +223,14 @@ module Ws {
                 int size = try w.head[1] & 127;
                 if (n == (size < 126 ? 2 : size == 126 ? 4 : 10)) {
                     int first = try w.head[0];
-                    if ((first & 0x70) != 0 || try w.head[1] > 127) { fail BadMessage; }
+                    if (((first & 0x70) != 0 && !(try w.offered && ((first & 0x7f) == 0x41 || (first & 0x7f) == 0x42))) || try w.head[1] > 127) { fail BadMessage; }
                     long left = size;
                     if (size == 126) { left = try Bytes::get16(w.head, 2); }
                     if (size == 127) { left = 0; for (int i = 2; i < 10; i++) { left = (left << 8) | try w.head[i]; } }
                     if (left < 0) { fail BadMessage; }
                     try w.left = left; try w.last = first > 127; try w.kind = first & 15;
                     if ((first & 15) >= 8 && (left > 125 || first < 128)) { fail BadMessage; }
-                    if ((first & 15) == 1 || (first & 15) == 2) { try w.text = (first & 15) == 1; }
+                    if ((first & 15) == 1 || (first & 15) == 2) { try w.text = (first & 15) == 1; try w.packed = (first & 0x40) != 0; }
                     try w.inside = true; try w.head_n = 0; try w.note_n = 0;
                     return;
                 }
@@ -185,7 +245,10 @@ module Ws {
     void noted(Socket@ w) {
         int kind = try w.kind; int n = try w.note_n;
         try w.inside = false;
-        if (kind == 9) { put(w, 10, w.note, 0, n) catch { } }
+        if (kind == 9) {
+            if (try w.owed > 0) { try Bytes::move(w.pong, 0, w.note, 0, n); try w.pong_n = n; }
+            else { put(w, 10, w.note, 0, n) catch { } }
+        }
         else if (kind == 8) {
             if (n >= 2) { try w.code = try Bytes::get16(w.note, 0); }
             put(w, 8, w.note, 0, n < 2 ? n : 2) catch { }

@@ -6,7 +6,7 @@
 //     try Keep::save();
 //
 // What was written and removed since the last `save` reaches the disk together or not at all: a session and
-// the prekey it has used up cannot come apart. Wire calls `save` before anything goes out, and lets it go once
+// the prekey it has used up cannot come apart. Cable calls `save` before anything goes out, and lets it go once
 // `saved` says that the disk has it, so nobody else needs to.
 //
 // Each save is a file of its own, wa/1, wa/2 and so on: what is in a later one goes before what is in an earlier.

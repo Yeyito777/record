@@ -12,7 +12,7 @@
 //
 // Said, in the order in which it is written:
 //
-//     try Out::open("iq"); try Out::attr("to", "s.whatsapp.net"); try Out::attr_of("id", src, at, n);
+//     try Out::open("iq"); try Out::attr("to", "@s.whatsapp.net"); try Out::attr_of("id", src, at, n);
 //         try Out::open("ping"); try Out::close();
 //         ... or, instead of nodes, Out::bytes(src, at, n) or Out::text("words") ...
 //     try Out::close();
@@ -236,7 +236,7 @@ module Nodes {
 
 module Out {
     // Frames one after the other, each with its length in front, then 3 bytes for the head it goes out with and
-    // room for 16 behind it. Wire encrypts them where they are.
+    // room for 16 behind it. Cable encrypts them where they are.
     pub byte b[16000000]; pub int n;
     int start; int level;                       // the frame being made, and how deep in it we are
     int lists[32]; int attrs[32]; int kinds[32]; int kids[32]; int kids_at[32];

@@ -61,8 +61,8 @@ module Web {
 
     // Begins a request. headers is any number of "Name: value\n"; size is of the body, -1 for a request without one.
     pub void start(Http@ h, const byte[] method, const byte[] path, const byte[] headers, long size) {
-        if (try h.state != HTTP_IDLE && !(try h.state == HTTP_DONE && try h.again)) { fail Busy; }
         if (try Bytes::length(path) + try Bytes::length(headers) > HTTP_HEAD_MAX - 2000) { fail TooBig; }
+        try may_ask(h);
         int at = try Bytes::put(h.ask, 0, method);
         at = try Bytes::put(h.ask, at, " ");
         at = try Bytes::put(h.ask, at, path);
@@ -76,9 +76,23 @@ module Web {
             at = try Bytes::put_lines(h.ask, at, "\n");
         }
         at = try Bytes::put_lines(h.ask, at, "\n");
-        try h.ask_at = 0; try h.ask_n = at;
+        try asked(h, at);
         try h.owed = size < 0 ? 0 : size;
         try h.no_body = try Bytes::is(method, 0, try Bytes::length(method), "HEAD");
+    }
+
+    // The same for a request without a body whose lines are all given, "GET /path HTTP/1.1\nHost: ...\n", where
+    // the server should not see who it is by the headers or their order.
+    pub void start_as(Http@ h, const byte[] lines) {
+        if (try Bytes::length(lines) > HTTP_HEAD_MAX - 2000) { fail TooBig; }
+        try may_ask(h);
+        try asked(h, try Bytes::put_lines(h.ask, try Bytes::put_lines(h.ask, 0, lines), "\n"));
+        try h.owed = 0; try h.no_body = false;
+    }
+
+    void may_ask(Http@ h) { if (try h.state != HTTP_IDLE && !(try h.state == HTTP_DONE && try h.again)) { fail Busy; } }
+    void asked(Http@ h, int n) {
+        try h.ask_at = 0; try h.ask_n = n;
         try h.state = HTTP_HEAD; try h.status = 0; try h.head_n = 0; try h.again = false;
     }
 
