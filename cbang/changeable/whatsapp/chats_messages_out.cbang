@@ -37,6 +37,7 @@ module Posts {
     int targets[*]; Seal seals[*]; byte sealed[4194304]; int nsealed; Seal common; Seal single;
     byte clear[262144]; int nclear; byte twin[262144]; int ntwin;        // the message, and as our own other devices get it
     long given[16384]; int ngiven;                  // the devices that have the group's key, by their hash
+    pub int patience = 60000;                       // so many ms WhatsApp has to confirm one
     Asking askers[*]; long tidied; bool begun; int looked;
     byte own[262144];
 
@@ -81,6 +82,7 @@ module Posts {
         try p.letter = try Pages::id(Mail::spot);
         try name("out.", id, called); try Keep::write(called, to, try Bytes::length(to));
         try Lists::came(c, try p.at * 1000, true, true);
+        try Keep::save();
     }
     Post@ change(Talk@ c, long target, int from) {
         byte to[128]; byte id[128];
@@ -147,8 +149,8 @@ module Posts {
         looked = now;
         for (int i = len(line) - 1; i >= 0; i--) {
             Post@ p = try line[i]; PostStep s = try p.step;
-            if (s == POST_SAID && now - try p.since > 60000) { try unsure(p, "WhatsApp has not confirmed it. Check your phone before resending."); }
-            else if ((int)s < (int)POST_SAID && !try Cable::joined() && now - lost > 30000) { try failed(p, "Connection Closed"); }
+            if (s == POST_SAID && now - try p.since > patience) { try unsure(p, "WhatsApp has not confirmed it. Check your phone before resending."); }
+            else if ((int)s < (int)POST_SAID && !try Cable::joined() && now - lost > patience / 2) { try failed(p, "Connection Closed"); }
         }
         if (utc_ms() - tidied > 3600000) { tidied = utc_ms(); try tidy(); }
     }
@@ -231,7 +233,7 @@ module Posts {
     }
     pub void grouped(long about, int node) {
         Post@ p = current;
-        if (p == null || try p.step != POST_MEMBERS || about != try p.letter) { return; }
+        if (p == null || try p.step != POST_MEMBERS || about != try p.letter || !try Cable::joined()) { return; }      // the connection has gone: closed() is next
         if (try Nodes::child(node, "group") == 0) { try failed(p, node == 0 ? "Timed Out" : "WhatsApp did not say who is in the group."); return; }
         try Lists::group(node, jid);
         for (int i = 0; i < len(Lists::members); i++) { try push(parts, try Lists::members[i]); }

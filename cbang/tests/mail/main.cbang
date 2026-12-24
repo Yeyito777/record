@@ -79,6 +79,7 @@ module Test {
         else if (try verb("delete")) { try Discord::delete(try message(c, 2)); }
         else if (try verb("react")) { try Discord::react(try message(c, 2), 0L, word[3], long_[3], long_[3] > 0); }
         else if (try verb("drop")) { Message@ m = try newest(MESSAGE_UNSURE); if (m == null) { m = try newest(MESSAGE_FAILED); } if (m != null) { try Discord::delete(m); } }
+        else if (try verb("patience")) { Posts::patience = 0; for (int i = 0; i < long_[1]; i++) { Posts::patience = Posts::patience * 10 + (int)(try word[1][i]) - '0'; } }
         else if (try verb("stop")) { try Cable::stop(); }
         else if (try verb("start")) { try Cable::join(); }
         else if (try verb("end")) { print(word[1]); over = true; quit(); }

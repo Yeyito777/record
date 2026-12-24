@@ -112,7 +112,7 @@ export class Line {
 export class WhatsApp {
   port = 0; readonly server: Server; readonly rootPair: Pair = Curve.generateKeyPair(); readonly between: Pair = Curve.generateKeyPair(); readonly long: Pair = Curve.generateKeyPair();
   lines: Line[] = []; wrongs: string[] = []; versions = 0; heads: string[] = []; revision = 1044000123;
-  packs = false; badChain = false;            // for the next connections
+  packs = false; badChain = false; deaf = false;                // for the next connections; deaf: there are none
   other: ((path: string, body: Buffer) => Promise<string | Buffer | undefined> | string | Buffer | undefined) | null = null;      // nothing: 404
   private raws = new Map<Socket, string>();
   constructor(tls: { key: Buffer; cert: Buffer }, script: (line: Line, number: number) => Promise<void>) {
@@ -127,6 +127,7 @@ export class WhatsApp {
     });
     this.server.on("upgrade", (req, socket, rest) => {
       if (req.url !== "/ws/chat") this.wrong(`path ${req.url}`);
+      if (this.deaf) { socket.destroy(); return; }
       const head = this.head(req);
       (this.packs ? packing : plain).handleUpgrade(req, socket, rest, (ws: any) => {
         const line = new Line(this, ws); this.lines.push(line); line.head = [head];

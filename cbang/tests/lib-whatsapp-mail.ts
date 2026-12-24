@@ -68,7 +68,7 @@ export class Post {
   keys: any = null; oneTime: Node[] = [];                               // what the client has given out of its own
   waiting = new Map<string, Node>();                                    // not acknowledged yet, by id
   came: Came[] = []; receipts: Node[] = []; acks: Node[] = []; said: Node[] = []; wrongs: string[] = []; asked: string[] = [];
-  refuse: (node: Node) => Node | "silence" | null = () => null;         // what a message of the client is answered with instead of its ack
+  refuse: (node: Node) => Node | "silence" | "lost" | null = () => null;         // what a message of the client is answered with instead of its ack; lost: nobody got it
   lids = true;                                                          // whether it says so when asked for devices. baileys begins all those sessions anew then, dc only what it lacks
   count = 0; known = new Set<string>();                                 // ids that are not the client's own
   constructor(phone: PhoneOf, account: Account) {
@@ -207,7 +207,8 @@ export class Post {
       else if (node.tag === "receipt") { this.receipts.push(node); if (node.attrs.type !== "retry" && node.attrs.type !== "hist_sync") for (const id of [node.attrs.id!, ...((child(node, "list")?.content ?? []) as Node[]).map((n) => n.attrs.id!)]) this.waiting.delete(id); line.send({ tag: "ack", attrs: { class: "receipt", id: node.attrs.id!, from: node.attrs.to!, ...(node.attrs.type ? { type: node.attrs.type } : {}) } }); }
       else if (node.tag === "message") {
         const no = this.refuse(node);
-        if (no !== "silence") await this.message(node);
+        if (no === "lost") continue;
+        if (no === null || no === "silence") await this.message(node);
         if (no === null) line.send({ tag: "ack", attrs: { class: "message", id: node.attrs.id!, from: node.attrs.to!, t: `${Math.floor(Date.now() / 1000)}` } }); else if (no !== "silence") line.send(no);
       }
     }

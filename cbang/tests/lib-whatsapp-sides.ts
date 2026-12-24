@@ -140,6 +140,8 @@ export class Dc extends Side {
   do(verb: string, ...args: string[]) { this.orders.push([verb, ...args].map((s) => s.replace(/\n/g, "\x01")).join("\t")); return new Promise<string>((done) => this.asked.push(done)); }
   async open(chat: string) { if (this.at !== chat) { this.at = chat; await this.do("open", chat); await wait(60); } }
   at = "";
+  // Another run of it: what the last one was told to do is not for this one.
+  reborn() { this.orders = []; this.told = []; this.asked = []; this.at = ""; }
   async send(chat: string, text: string, reply = "") {
     await this.open(chat); const n = this.post.came.length; const no = await this.do("send", chat, reply && this.id(reply), text); if (no) return no;
     for (let i = 0; i < 300 && this.post.came.length === n; i++) await wait(10);

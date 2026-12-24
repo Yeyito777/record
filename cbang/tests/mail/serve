@@ -1,6 +1,6 @@
 #!/bin/sh
 # The fake WhatsApp of ../lib-whatsapp.ts with people in it, for dc and for the current client. Usage: serve DIR
-here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); data="$1/../../data"
+here=$(cd "$(dirname "$0")" && pwd); data="$1/../../data"
 python3 "$here/../cert.py" "$1" web.whatsapp.com "*.whatsapp.net" || exit 1
 rm -rf "$data/wa" "$data/wa-chats" "$data/node_modules"
 ln -s "$(cd "$here" && node -p 'require.resolve("@whiskeysockets/baileys").split("/@whiskeysockets/")[0]')" "$data/node_modules"
