@@ -11,6 +11,23 @@ module System {
         fill(some, 0);
     }
 
+    // Writes a file without waiting for the disk, and gives the number to ask written() with. Looking whether it is
+    // there would wait: for all that is being written with file_size, and with disk_size too if just then the name
+    // of another changes beside it. They are written in the order they were asked for.
+    long asked;
+    pub long write(const byte[] name, const byte[] src, int n) { try file_write_later(name, src, n); asked++; return asked; }
+    pub bool written(long number) { return asked - try writing() >= number; }
+    pub long latest() { return asked; }
+
+    // How many files are still on their way, and how many never got there. The disk tells of those only once, so
+    // nobody but this asks it.
+    pub int unwritten;
+    pub int writing() {
+        int left = file_writes_left() catch -1;
+        if (left < 0) { unwritten++; left = file_writes_left() catch 1; }
+        return left;
+    }
+
     // Seconds since 1970, UTC.
     pub long now() { return utc_ms() / 1000; }
 }

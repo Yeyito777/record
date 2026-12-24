@@ -121,7 +121,7 @@ module Pages {
         try put_int(one, 0, MAGIC); try put_int(one, 4, n); try put_int(one, 8, try s.talk.no); try put_int(one, 12, stamp);
         try copy(one, HEAD, p.b, 0, try p.n);
         byte name[32]; try path(try s.file, name);
-        try file_write_later(name, one, n);
+        try System::write(name, one, n);
         try p.dirty = false; try p.past = false; try s.fresh = false;
         if (try p.count == 0) { return; }
         long from = try id_at(p, 0); long to = try id_at(p, try p.count - 1);
@@ -412,7 +412,7 @@ module Pages {
     // Everything that was put in as history is on the disk.
     pub bool settled() {
         for (Page@ p in Page) { if (try p.past) { return false; } }
-        return (file_writes_left() catch 1) == 0 && try Keep::saved();
+        return try System::writing() == 0 && try Keep::saved();
     }
     // Every page that differs from its file goes to the disk.
     pub void write_all() { for (Page@ p in Page) { try flush(p); } }
@@ -432,7 +432,7 @@ module Pages {
             byte called[48]; try title(try late[i].no, try late[i].id, called);
             try Keep::remove(called); try no_longer(i); news = true;
         }
-        if (len(gone) > 0 && time_ms() - try gone[0].at > sure && (file_writes_left() catch 1) == 0) {
+        if (len(gone) > 0 && time_ms() - try gone[0].at > sure && try System::writing() == 0) {
             int file = try gone[0].file;
             byte called[48]; try path(file, called); file_remove(called) catch { }
             fill(called, 0); try Bytes::put_number(called, try Bytes::put(called, 0, "drop."), file); try Keep::remove(called);

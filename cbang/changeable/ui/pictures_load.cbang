@@ -5,12 +5,15 @@ error TimedOut;
 
 // The files. Their names say nothing, so what they are is kept in data/pictures/index.
 struct PictureFile { long key; int w; int h; int size; int used; }     // used: the day it was last looked up
+struct Coming { Picture@ p; bool raw; int size; long number; int unwritten; }      // a file on its way to the disk; the last two are System's. raw: it is to be changed first
 
 module PictureFiles {
     const long MOST = 268435456L; const int MOST_FILES = 24000; const int SPOTS = 65536; const int VERSION = 1;
     PictureFile files[SPOTS];                   // by key
     int nfiles; long total; bool begun; bool changed; int saved;
-    byte table[MOST_FILES * 32 + 64]; byte path[32];
+    byte table[MOST_FILES * 32 + 64]; byte path[32]; pub byte full[1100];
+    pub Coming coming[*];
+    long thrown[*]; int thrown_at; byte names[4096];
     pub byte whole[16777216];                   // one file, on its way in or out
 
     int day() { return (int)(utc_ms() / 86400000L); }
@@ -27,6 +30,9 @@ module PictureFiles {
         return at;
     }
     void name(long key) { fill(path, 0); try put_name(path, 0, key); }
+
+    // Reads a file of ours as any program would: file_read and file_size would wait for all that is still being written.
+    pub int look(const byte[] file) { try Downloads::full_path(file, full); return disk_read(full, 0L, whole) catch 0; }
 
     void put_long(int at, long v) { try put_int(table, at, (int)v); try put_int(table, at + 4, (int)(v >> 32)); }
     long get_long(int at) { return ((long)(try get_int(table, at)) & 0xffffffffL) | (long)(try get_int(table, at + 4)) << 32; }
@@ -45,7 +51,51 @@ module PictureFiles {
         }
     }
 
+    // Has the first n bytes of `whole` written as the picture's file, or as what its file is to be made from.
+    // Nothing waits for the disk: the picture goes on when the file is there.
+    pub void keep(Picture@ p, int n, bool raw) {
+        try name(try p.key);
+        if (raw) { try Bytes::put(path, try Bytes::length(path), ".raw"); }
+        Coming c; c.number = try System::write(path, whole, n); c.p = p; c.raw = raw; c.size = n; c.unwritten = System::unwritten;
+        try push(coming, c);
+        try p.loading = true;
+    }
+
+    void arrived() {
+        if (len(coming) == 0) { return; }
+        int left = 0;
+        for (int i = 0; i < len(coming); i++) {
+            Coming c = try coming[i];
+            if (!alive(c.p)) { continue; }
+            if (!(try System::written(c.number))) { try coming[left] = c; left++; continue; }
+            try c.p.loading = false;
+            if (System::unwritten != c.unwritten) {                 // this one may be among them
+                try name(try c.p.key); if (c.raw) { try Bytes::put(path, try Bytes::length(path), ".raw"); }
+                if (try look(path) != c.size) { try PictureLoads::gave_up(c.p, false, "it could not be written"); continue; }
+            }
+            if (c.raw) { try PictureChanges::ask(c.p); } else { try add(c.p, c.size); try PictureLoads::ready(c.p); }
+        }
+        try resize(coming, left);
+    }
+
+    // Files are removed by a program, some at a time.
+    void sweep() {
+        if (len(thrown) == 0 || time_ms() - thrown_at < 300) { return; }
+        int at = 0;
+        fill(names, 0);
+        while (len(thrown) > 0 && at < len(names) - len(full)) {
+            long key = try thrown[len(thrown) - 1]; try resize(thrown, len(thrown) - 1);
+            if (try files[try spot(key)].key != 0) { continue; }    // it is here again
+            try name(key);
+            int n = try Downloads::full_path(path, full);
+            try Bytes::move(names, at, full, 0, n); at += n + 1;
+        }
+        if (at > 0) { try Run::off("rm -f \"$@\"", names, at - 1); }
+        thrown_at = time_ms();
+    }
+
     pub void step() {
+        try arrived(); try sweep();
         if (!changed || time_ms() - saved < 3000) { return; }
         changed = false; saved = time_ms();
         int at = 8;
@@ -56,7 +106,7 @@ module PictureFiles {
             at += 32;
         }
         try put_int(table, 0, VERSION); try put_int(table, 4, nfiles);
-        try file_write_later("pictures/index", table, at);
+        try System::write("pictures/index", table, at);
     }
 
     // If its file is here, the picture is ready.
@@ -69,13 +119,18 @@ module PictureFiles {
         if (f.used != try day()) { try files[s].used = try day(); changed = true; }
     }
 
-    // Reads its file into `whole` and returns how long it is.
-    pub int read(Picture@ p) { try name(try p.key); return try file_read(path, whole); }
-
-    // Keeps the first n bytes of `whole` as its file.
-    pub void write(Picture@ p, int n) {
+    // Reads its file into `whole` and returns how long it is; 0 if it is gone or not all there. Then it has to be got again.
+    pub int read(Picture@ p) {
         try name(try p.key);
-        try file_write(path, whole, n);
+        int n = try look(path);
+        if (n > 0 && n == try files[try spot(try p.key)].size) { return n; }
+        try lose(try p.key);
+        try p.state = PICTURE_LOADING; try p.tries = 0; try p.not_before = time_ms();
+        return 0;
+    }
+
+    // Its file is there, n bytes of it.
+    pub void add(Picture@ p, int n) {
         try lose(try p.key);
         if (total + n > MOST || nfiles >= MOST_FILES - 1) { try make_room(); }
         PictureFile f; f.key = try p.key; f.w = try p.w; f.h = try p.h; f.size = n; f.used = try day();
@@ -107,8 +162,7 @@ module PictureFiles {
             for (int i = 0; i < SPOTS; i++) {
                 while (try files[i].key != 0 && try files[i].used == oldest && (total > MOST / 10 * 9 || nfiles > MOST_FILES / 10 * 9)) {
                     long key = try files[i].key;
-                    try name(key);
-                    file_remove(path) catch { }
+                    try push(thrown, key);
                     try lose(key);
                 }
             }
@@ -127,7 +181,10 @@ module PictureLoads {
     int busy; bool more;                                            // more: some of what came waits for the next tick
     pub int done; pub int failed;
 
-    pub int due() { return more ? 0 : busy < LINES && alive(try next()) ? 0 : -1; }
+    pub int due() {
+        for (int i = 0; i < LINES; i++) { if (alive(try loads[i].f) && try loads[i].f.state == FETCH_THERE) { return 2; } }
+        return more ? 0 : len(PictureFiles::coming) > 0 ? 2 : busy < LINES && alive(try next()) ? 0 : -1;
+    }
 
     // Whether one that failed may be tried again.
     pub bool again(Picture@ p) {
@@ -268,16 +325,17 @@ module PictureLoads {
     void fetched(int i, Picture@ p, Fetch@ f) {
         FetchState s = try f.state;
         if (s == FETCH_WAITS && alive(p)) { return; }
-        fill(path, 0); int n = try Store::get(try f.what, path, 0, len(path) - 1); bool for_good = try f.for_good;
+        fill(path, 0); int n = try Store::get(try f.what, path, 0, len(path) - 1); bool for_good = try f.for_good; int m = 0;
+        if (s == FETCH_THERE) {
+            if (!(try System::written(try f.after))) { return; }
+            m = try PictureFiles::look(path);
+            try Run::off("rm -f \"$1\"", PictureFiles::full, try Bytes::length(PictureFiles::full));
+        }
         try Fetches::drop(f); try loads[i].f = null;
         if (s == FETCH_WAITS) { return; }
         if (alive(p)) { try p.loading = false; }
         try loads[i].p = null;
-        if (s == FETCH_THERE) {
-            int m = file_read(path, PictureFiles::whole) catch 0;
-            file_remove(path) catch { }
-            if (alive(p)) { try kept(p, m); }
-        } else if (!alive(p)) { return; }
+        if (s == FETCH_THERE) { if (alive(p)) { try kept(p, m); } } else if (!alive(p)) { return; }
         else if (s == FETCH_ELSEWHERE) { try Store::drop(try p.url); try p.url = try Store::put(path, 0, n); }
         else { try gave_up(p, for_good, path); }
     }
@@ -308,9 +366,9 @@ module PictureLoads {
     void kept(Picture@ p, int n) {
         if (!(try p.film) && try png(p, n)) {
             int most = try p.most_w > 0 ? try p.most_w + 2 : 4096;
-            if (try p.w <= most && try p.h <= 8192) { try made(p, n); return; }
+            if (try p.w <= most && try p.h <= 8192) { try PictureFiles::keep(p, n, false); return; }
         }
-        if (!(try PictureChanges::ask(p, n))) { try gave_up(p, true, "there is nothing in it"); }
+        if (!(try PictureChanges::takes(p, n))) { try gave_up(p, true, "there is nothing in it"); }
     }
 
     // Reads the size of a PNG.
@@ -322,10 +380,14 @@ module PictureLoads {
         return true;
     }
 
-    // It is there as it is to be kept.
+    // Its file has been made, the first n bytes of PictureFiles::whole.
     pub void made(Picture@ p, int n) {
         if (!(try p.film) && !(try png(p, n))) { try gave_up(p, true, "Image could not be converted to a terminal-compatible PNG."); return; }
-        try PictureFiles::write(p, n);
+        try PictureFiles::add(p, n);
+        try ready(p);
+    }
+
+    pub void ready(Picture@ p) {
         try p.state = PICTURE_READY; try p.tries = 0; try Store::drop(try p.why); try p.why = 0;
         done++;
         if (try Pictures::wanted(p)) { try App::redraw(); }

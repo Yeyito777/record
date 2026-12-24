@@ -17,27 +17,18 @@ module PictureChanges {
         return try Bytes::put(args, at, ending);
     }
 
-    void remove(Picture@ p, const byte[] ending) {
-        byte file[64];
-        int at = try PictureFiles::put_name(file, 0, try p.key);
-        try Bytes::put(file, at, ending);
-        file_remove(file) catch { }
-    }
-
     // The first n bytes of PictureFiles::whole are what came for the picture. False if nothing can be made of them.
-    pub bool ask(Picture@ p, int size) {
-        byte file[64];
+    pub bool takes(Picture@ p, int size) {
         if (size < 16) { return false; }
-        int at = try PictureFiles::put_name(file, 0, try p.key);
-        try Bytes::put(file, at, ".raw");
         try p.photo = (PictureFiles::whole[0] == 0xff && PictureFiles::whole[1] == 0xd8) || try Bytes::same(PictureFiles::whole, 8, "WEBPVP8 ", 0, 8);
         try p.apng = PictureFiles::whole[0] == 0x89 && try Bytes::has(PictureFiles::whole, size < 4096 ? size : 4096, "acTL");
         try p.strip = try Bytes::same(PictureFiles::whole, 8, "WEBPVP8X", 0, 8) && (PictureFiles::whole[20] & 2) != 0;
-        try file_write(file, PictureFiles::whole, size);
-        try p.loading = true;
-        try push(waiting, p);
+        try PictureFiles::keep(p, size, true);
         return true;
     }
+
+    // They are in its file.
+    pub void ask(Picture@ p) { try p.loading = true; try push(waiting, p); }
 
     void put(const byte[] words) { n = try Bytes::put(script, n, words); }
     void number(int v) { n = try Bytes::put_number(script, n, v); }
@@ -45,11 +36,12 @@ module PictureChanges {
     void start(int i, Picture@ p) {
         int w = try p.most_w > 0 ? try p.most_w : 2048; int h = try p.most_h > 0 ? try p.most_h : 2048;
         fill(script, 0); n = 0;
+        try put("trap 'rm -rf \"$1\" \"$1.d\" \"$1.png\" \"$2\"' EXIT; trap 'exit 1' HUP TERM; rm -f \"$3\"; ");
         try put("export AV_LOG_FORCE_NOCOLOR=1; i=$1 f=; ");
         if (try p.strip) {                          // ffmpeg reads no WebP that moves, but ImageMagick does
             try put("m='magick -limit memory 512MiB -limit map 1GiB'; ");
             if (try p.film) {
-                try put("i=$1.d; mkdir -p \"$i\"; trap 'rm -r \"$1.d\"' EXIT; $m \"webp:$1\" -coalesce -define png:compression-level=1 \"$i/%05d.png\"; ");
+                try put("i=$1.d; mkdir -p \"$i\"; $m \"webp:$1\" -coalesce -define png:compression-level=1 \"$i/%05d.png\"; ");
                 try put("f=$(magick identify -format '%T\\n' \"webp:$1\" | awk -v l=\"$i/list\" '{ t = $1 > 1 ? $1 : 10; s += t; printf \"file %05d.png\\nduration %.2f\\n\", NR - 1, t / 100 > l } END { print NR * 100 \"/\" s }'); i=$i/list; ");
             } else { try put("$m \"webp:$1[0]\" \"png:$1.png\" && mv \"$1.png\" \"$1\"; "); }
         }
@@ -71,9 +63,11 @@ module PictureChanges {
             if (try p.photo && h <= 16 * try Pictures::cell_h()) { try put(",split[a][b];[a]palettegen=max_colors=256[p];[b][p]paletteuse=dither=sierra2_4a"); }
             try put("\" -frames:v 1 -update 1 -f image2 -c:v png \"$2\"");
         }
+        try put(" && if [ -s \"$2\" ]; then mv \"$2\" \"$3\"; fi");
         fill(args, 0);
         int at = try path(0, p, ".raw");
         at = try path(at + 1, p, ".new");
+        at = try path(at + 1, p, "");
         try under_way[i].p = p;
         try under_way[i].r = try Run::start(script, args, at, "", 0, 60000);
     }
@@ -118,14 +112,10 @@ module PictureChanges {
     }
 
     void finish(Picture@ p, bool well) {
-        try remove(p, ".raw");
         try p.loading = false;
         byte file[64];
-        int at = try PictureFiles::put_name(file, 0, try p.key);
-        try Bytes::put(file, at, ".new");
-        int size = 0;
-        if (well) { size = file_read(file, PictureFiles::whole) catch 0; }
-        try remove(p, ".new");
+        try PictureFiles::put_name(file, 0, try p.key);
+        int size = well ? try PictureFiles::look(file) : 0;
         if (size == 0) { try PictureLoads::gave_up(p, true, why); } else { try PictureLoads::made(p, size); }
     }
 }

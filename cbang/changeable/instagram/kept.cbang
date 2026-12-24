@@ -74,7 +74,7 @@ module IgKept {
             i = stop + 2;
         }
         at = try Bytes::put(box, at, "}}");
-        try own("session.json"); try file_write_later(path, box, at);
+        try own("session.json"); try System::write(path, box, at);
     }
 
     // ---- what is muted here ----
@@ -107,7 +107,7 @@ module IgKept {
             at = try Bytes::put(box, at, i > 0 ? "," : ""); at = try Json::put(box, at, thread, 0, n); at = try Bytes::put(box, at, m.on ? ":true" : ":false");
         }
         at = try Bytes::put(box, at, "}}");
-        try ours("local-mutes.json"); try file_write_later(path, box, at);
+        try ours("local-mutes.json"); try System::write(path, box, at);
     }
 
     // ---- the chats ----
@@ -173,7 +173,7 @@ module IgKept {
             at = try Bytes::put(box, at, "}");
         }
         at = try Bytes::put(box, at, "]}");
-        try file_of(g); try file_write_later(path, box, at);
+        try file_of(g); try System::write(path, box, at);
     }
     int put(int at, const byte[] name, const byte[] what) { return try Json::put(box, try Bytes::put(box, at, name), what, 0, try Bytes::length(what)); }
     int figure(int at, const byte[] name, long x) { return try Bytes::put_number(box, try Bytes::put(box, at, name), x); }
@@ -188,7 +188,7 @@ module IgKept {
             at = try Bytes::put(box, at, try g.marked ? ",\"marked\":true}" : "}");
         }
         at = try Bytes::put(box, at, "]}");
-        try ours("chats.json"); try file_write_later(path, box, at);
+        try ours("chats.json"); try System::write(path, box, at);
     }
     int rank(IgChat@ g) { int n = 0; for (IgChat@ o in IgChat) { if (try o.active > try g.active) { n++; } } return n; }
 

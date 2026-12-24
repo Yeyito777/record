@@ -132,11 +132,23 @@ module Test {
             for (int i = 0; i < 3; i++) { if (try PictureFilms::films[i].phase != FILM_OPEN) { return; } }
             try Look::check(PictureLoads::failed == 1, "GIFs become pictures, though the server does not make them smaller");
             for (int i = 0; i < 3; i++) { try Look::check(try PictureFilms::films[i].npackets > 10 && try PictureFilms::films[i].lasts > 500000L, "a GIF that moves"); }
+            // files somebody removed, though the index still has them
+            came = PictureLoads::done; Picture@ film = try Gallery::film[0].moves;
+            try lose(Gallery::large); try lose(film);
+            try PictureSender::missing(try Gallery::large.id);
+            for (int i = 0; i < 3; i++) { if (try PictureFilms::films[i].still == Gallery::film[0]) { try PictureFilms::leave(i); } }
+            try Look::next();
+        } else if (Look::stage == 8) {
+            if (PictureLoads::done < came + 2 || !(try Gallery::large.there)) { return; }
+            for (int i = 0; i < 3; i++) { if (try PictureFilms::films[i].phase != FILM_OPEN) { return; } }
+            try Look::same(PictureLoads::done, came + 2, "a picture and a film whose files are gone are got again");
             Gallery::on = false; Gallery::films = false;
             try App::go(try Model::channel(try Look::known("direct")));
             try Look::next();
         } else { try files(); }
     }
+
+    void lose(Picture@ p) { byte file[64]; try PictureFiles::put_name(file, 0, try p.key); try file_remove(file); }
 
     // ---- files with messages ----
 
@@ -164,7 +176,7 @@ module Test {
     void offer(const byte[] kinds) { try clip("OK:pw=c2VjcmV0", "", 0, 0); try clip("DATA:mime=Lg==", kinds, 0, len(kinds)); try clip("DONE", "", 0, 0); }
 
     void files() {
-        if (Look::stage == 8) {
+        if (Look::stage == 9) {
             if (!(try App::chat.held) || !alive(try App::chat.newest)) { return; }
             sent_last = try App::chat.newest.id;
             size = try Downloads::full_path("sent/numbers.txt", path);
@@ -177,28 +189,28 @@ module Test {
             try Uploads::add(line, 0, n + 3);
             try Look::check(try App::chat.newest.state == MESSAGE_SENDING, "it is shown at once");
             try Look::next();
-        } else if (Look::stage == 9) {
+        } else if (Look::stage == 10) {
             if (!(try newest("a-picture.png"))) { return; }
             int n = try Bytes::put(line, 0, "\"size\":"); n = try Bytes::put_number(line, n, size); try line[n] = 0;
             try Look::check(try newest(line), "all of it arrived"); try Look::check(try newest("image/png"), "as what it is");
             sent_last = try App::chat.newest.id;
             try offer("text/plain image/png");
             try Look::next();
-        } else if (Look::stage == 10) {
+        } else if (Look::stage == 11) {
             try Look::same(Pasted::nwanted, 9, "a picture is asked for before text");
             try clip("OK", "", 0, 0);
             int n = try PictureFiles::read(Gallery::large);
             for (int at = 0; at < n; at += 4096) { try clip("DATA:mime=aW1hZ2UvcG5n", PictureFiles::whole, at, n - at < 4096 ? n - at : 4096); }
             try clip("DONE", "", 0, 0);
             try Look::next();
-        } else if (Look::stage == 11) {
+        } else if (Look::stage == 12) {
             if (Uploads::count == 0) { return; }
             if (try Look::first()) { try Look::press("look at this", 0); return; }
             if (!(try Look::shows("look at this"))) { return; }
             try Look::check(try Look::shows("📎 Image pasted (PNG, "), "the row above the prompt");
             try Look::trick("forbid");
             try Look::next();
-        } else if (Look::stage == 12) {
+        } else if (Look::stage == 13) {
             if (try Api::waiting() > 0) { return; }
             if (try Look::first()) { try Look::tap(Keys::ENTER, 0); return; }
             if (Uploads::count == 0 || Editor::n == 0) { return; }
@@ -206,7 +218,7 @@ module Test {
             try Look::check(try Look::shows("look at this") && try Look::shows("Image pasted"), "is in the prompt again");
             try Look::tap(Keys::ENTER, 0);
             try Look::next();
-        } else if (Look::stage == 13) {
+        } else if (Look::stage == 14) {
             Message@ m = try App::chat.newest;
             while (alive(m) && try m.state != MESSAGE_SENT) { m = try m.older; }
             if (!alive(m) || try m.id == sent_last) { return; }
@@ -219,7 +231,7 @@ module Test {
             try Uploads::add(path, 0, n);
             try Look::check(alive(Uploads::shrinking), "a large one is made smaller");
             try Look::next();
-        } else if (Look::stage == 14) {
+        } else if (Look::stage == 15) {
             Message@ m = try App::chat.newest;
             while (alive(m) && try m.state != MESSAGE_SENT) { m = try m.older; }
             if (!alive(m) || try m.id == sent_last) { return; }
@@ -235,14 +247,14 @@ module Test {
             file_remove("sent/opened") catch { }
             try Open::file(url, 0, len(url), named, 0, 5, 0, 0, 0);
             try Look::next();
-        } else if (Look::stage == 15) {
+        } else if (Look::stage == 16) {
             int n = file_read("sent/opened", raw) catch 0;
             if (n == 0) { return; }
             try Look::check(try Bytes::has(raw, n, "Record demo file n.txt"), "a file is fetched and opened");
             n = try Bytes::put(line, 0, "https:"); n = try Bytes::put(line, n, "//discord.gg/kiln");
             try Open::link(line, 0, n, true);
             try Look::next();
-        } else if (Look::stage == 16) {
+        } else if (Look::stage == 17) {
             if (try Api::waiting() > 0 || !(try Look::shows("Joined"))) { return; }
             try Look::check(try Look::shows("Joined Kiln Club."), "an invite is taken");
             // files that go with something else than a message, which is refused
@@ -254,7 +266,7 @@ module Test {
             try Uploads::post("/api/v9/interactions", old, n);
             try Look::check(Uploads::count == 0, "it is on its way");
             try Look::next();
-        } else if (Look::stage == 17) {
+        } else if (Look::stage == 18) {
             if (!(try Look::shows("Server command failed: Invalid Form Body"))) { return; }
             try Look::check(Uploads::count == 1, "refused, it waits again");
             try Look::done();

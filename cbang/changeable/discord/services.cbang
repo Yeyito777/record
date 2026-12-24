@@ -50,7 +50,7 @@ registry Services {
 // Something under an address of a service's own, for whoever asked for it. `what`: the file it is in now, below data/,
 // which is theirs to remove; the https address it is at; or why it cannot be had.
 enum FetchState { FETCH_WAITS, FETCH_THERE, FETCH_ELSEWHERE, FETCH_FAILED }
-struct Fetch { int url; FetchState state; int what; bool for_good; }
+struct Fetch { int url; FetchState state; int what; bool for_good; long after; }        // after: the file is on the disk when System::written(after)
 
 module Fetches {
     // Which service has such addresses, or -1.
@@ -79,7 +79,7 @@ module Fetches {
     pub void there(Fetch@ f, const byte[] path, int n) { try end(f, FETCH_THERE, path, n); }
     pub void elsewhere(Fetch@ f, const byte[] url, int n) { try end(f, FETCH_ELSEWHERE, url, n); }
     pub void failed(Fetch@ f, const byte[] why, bool for_good) { if (alive(f)) { try f.for_good = for_good; try end(f, FETCH_FAILED, why, try Bytes::length(why)); } }
-    void end(Fetch@ f, FetchState s, const byte[] what, int n) { if (alive(f)) { try f.state = s; try f.what = try Store::put(what, 0, n); Model::changed++; } }
+    void end(Fetch@ f, FetchState s, const byte[] what, int n) { if (alive(f)) { try f.state = s; try f.after = System::latest(); try f.what = try Store::put(what, 0, n); Model::changed++; } }
 }
 
 module Homes {

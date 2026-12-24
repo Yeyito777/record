@@ -125,7 +125,7 @@ module PictureFilms {
     }
 
     // Its still is put back first, so that its place is never empty.
-    void leave(int i) { if (try films[i].shown > 0) { try films[i].phase = FILM_CLOSING; try App::redraw(); } else { try close(i); } }
+    pub void leave(int i) { if (try films[i].shown > 0) { try films[i].phase = FILM_CLOSING; try App::redraw(); } else { try close(i); } }
 
     void close(int i) {
         if (try films[i].id != 0) {
@@ -154,7 +154,9 @@ module PictureFilms {
 
     void open(int i) {
         Picture@ still = try films[i].still; Picture@ stream = try still.moves;
-        try films[i].npackets = try MpegTs::read(try PictureFiles::read(stream), bytes[i], packets[i]);
+        int size = try PictureFiles::read(stream);
+        if (size == 0) { return; }                                  // it is got again
+        try films[i].npackets = try MpegTs::read(size, bytes[i], packets[i]);
         int many = try films[i].npackets;
         if (many < 2 || !(try packets[i][0].whole)) { fail BadMessage; }
         try films[i].lasts = try MpegTs::lasts(packets[i], many);

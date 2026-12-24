@@ -15,7 +15,7 @@ module Past {
 
     pub void begin(Talk@ c) { chat = c; sent = 0; news = 0; oldest_is_news = false; }
     pub void end() { try Pages::write_all(); chat = null; }
-    pub bool busy() { return (file_writes_left() catch 1) > 64; }
+    pub bool busy() { return (try System::writing()) > 64; }
     pub bool settled() { return try Pages::settled(); }
     pub int count(Talk@ c) { return try c.count; }
     pub bool key_at(Talk@ c, int i) {

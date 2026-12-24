@@ -175,8 +175,8 @@ module PictureSender {
     }
 
     void begin(Picture@ p) {
-        size = PictureFiles::read(p) catch 0;
-        if (size == 0) { try PictureFiles::lose(try p.key); try p.state = PICTURE_LOADING; return; }
+        size = try PictureFiles::read(p);
+        if (size == 0) { return; }
         try Bytes::move(body, 0, PictureFiles::whole, 0, size);
         at = 0; now = p;
         if (try p.id == 0) { Pictures::numbers++; try p.id = Pictures::numbers; }
