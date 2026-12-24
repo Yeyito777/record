@@ -1,3 +1,6 @@
 // dc: Discord in the terminal. Run by ./dc; see README.md.
-void init() { try App::begin(); }
+void init() {
+    audio_name("dc", "") catch { }           // its loudness is its own, not that of all calls or games
+    try App::begin();
+}
 void tick() { try App::step(); }

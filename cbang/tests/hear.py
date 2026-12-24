@@ -5,19 +5,22 @@ what comes out of the speakers is compared with it: how late it is, how even, an
 
     tests/hear.py [SECONDS]            needs pipewire, wireplumber, espeak-ng, ffmpeg, numpy; keeps its files in ~/.cache/dc-hear
     systemd-run --user --scope -q -p CPUWeight=10000 tests/hear.py      on a busy computer, where sound may still have gaps
+
+On a very busy computer (load 40 on 12 cores) this sound server itself loses time, also without dc: then only dc's own
+counters at the end of links.txt say something (lost, dry, skipped, late, gaps).
 """
 import fcntl, os, pty, re, select, shutil, signal, struct, subprocess, sys, termios, time
 import numpy as np
 
 here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-home = os.path.expanduser('~/.cache/dc-hear'); seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 30
-name = 'hear'; demo = os.path.expanduser(f'~/.cache/dc-cbang-demo/{name}')
+home = os.path.expanduser(os.environ.get('HEAR_HOME', '~/.cache/dc-hear')); seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 30
+name = os.path.basename(home); demo = os.path.expanduser(f'~/.cache/dc-cbang-demo/{name}')
 RATE = 48000; ECHO = 1500
 os.makedirs(home, exist_ok=True)
 env = dict(os.environ)
 for k in ('DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'PULSE_SERVER', 'PIPEWIRE_REMOTE'): env.pop(k, None)
 run = f'/tmp/dc-hear-{os.getpid()}'; os.mkdir(run, 0o700); conf = f'{home}/conf'; os.makedirs(conf, exist_ok=True)
-sound = dict(env, XDG_RUNTIME_DIR=run, PIPEWIRE_RUNTIME_DIR=run, XDG_STATE_HOME=conf, XDG_CONFIG_HOME=conf, SDL_AUDIODRIVER='pipewire', SDL_AUDIO_DRIVER='pipewire')
+sound = dict(env, XDG_RUNTIME_DIR=run, PIPEWIRE_RUNTIME_DIR=run, XDG_STATE_HOME=conf, XDG_CONFIG_HOME=conf, PULSE_SERVER=f'unix:{run}/pulse/native', SDL_AUDIO_DRIVER='pipewire')
 started = []
 def start(*args, **more): p = subprocess.Popen(args, stdout=open(f'{home}/{args[0]}.log', 'w'), stderr=subprocess.STDOUT, env=sound, **more); started.append(p); return p
 def ask(*args): return subprocess.run(args, capture_output=True, text=True, env=sound).stdout
@@ -50,7 +53,7 @@ def call(fd):
             for col in range(60, 112, 2): os.write(fd, b'\x1b[<0;%d;40M\x1b[<0;%d;40m' % (col, col)); time.sleep(0.02)
             done = 2
         if done == 2 and time.time() > on + 3 + seconds:
-            open(f'{home}/screen.txt', 'wb').write(seen); open(f'{home}/links.txt', 'w').write(ask('pw-link', '-l') + ask('pw-cli', 'ls', 'Node') + ask('pw-metadata') + ask(f'{here}/tools/cbang', 'audio', demo)); return
+            open(f'{home}/screen.txt', 'wb').write(seen); open(f'{home}/links.txt', 'w').write(ask('pw-link', '-l') + ask('pw-cli', 'ls', 'Node') + ask('pw-metadata') + ask(f'{here}/tools/cbang', 'audio', demo) + ask(f'{here}/tools/cbang', 'perf', demo) + ask(f'{here}/tools/cbang', 'dump', demo, *(f'Sound::{x}' for x in ('lost', 'dry', 'skipped', 'late', 'gaps', 'goal')))); return
     raise SystemExit('dc did not come up')
 
 def read(path): return np.frombuffer(open(path, 'rb').read()[: os.path.getsize(path) // 4 * 4], dtype='<f4')
@@ -63,6 +66,7 @@ def find(x, s):
 
 def compare():
     mic = read(f'{home}/mic.f32'); out = read(f'{home}/out.f32').reshape(-1, 2).mean(1)
+    n = min(len(mic), len(out)); print(f'recorded: {len(mic) / RATE:.2f} s of the microphone, {len(out) / RATE:.2f} s of the speakers'); mic, out = mic[-n:], out[-n:]       # they end together, but may not begin so
     piece = RATE * 3 // 10; found = []
     for at in range(0, min(len(mic), len(out)) - 4 * RATE, piece):
         s = mic[at: at + piece]
@@ -83,6 +87,7 @@ try:
     start('wireplumber', '-p', 'policy')
     ask('pw-cli', 'create-node', 'adapter', '{ factory.name=support.null-audio-sink node.name=speakers node.description=Speakers media.class=Audio/Sink object.linger=true audio.position=[FL FR] audio.rate=48000 }')
     until(lambda: 'speakers' in ask('pw-cli', 'ls', 'Node'), 'no speakers')
+    start('pipewire-pulse'); until(lambda: os.path.exists(f'{run}/pulse/native'), 'no PulseAudio')
     env2 = dict(sound, DC_DEMO_NAME=name, DC_DEMO_SOUND='1', DC_DEMO_ECHO=str(ECHO), DC_DEMO_ANSWER_MS='300', TERM='xterm-256color')
     pid, fd = pty.fork()
     if pid == 0: os.chdir(here); os.execvpe('./demo', ['./demo'], env2)
@@ -95,7 +100,8 @@ try:
     def record():
         recorders.append(start('pw-cat', '-r', '--target', 'voice', *raw, '--channels', '1', f'{home}/mic.f32')); recorders.append(start('pw-cat', '-r', '--target', 'speakers', '-P', '{ stream.capture.sink=true }', *raw, '--channels', '2', f'{home}/out.f32'))
     record(); call(fd)
-    for r in recorders: r.send_signal(signal.SIGINT); r.wait()
+    for r in recorders: r.send_signal(signal.SIGINT)
+    for r in recorders: r.wait()
     os.write(fd, b'\x03'); time.sleep(0.5)
     code = compare()
 finally:

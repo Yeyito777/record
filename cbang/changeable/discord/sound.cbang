@@ -64,7 +64,7 @@ module Sound {
     // Whether somebody on this line is heard now; `played`: the stamp of what comes out of the speakers.
     pub int played;
     pub bool plays(int line) {
-        for (Talker@ t in Talker) { if (try t.line == line && try t.playing) { played = try t.stamp + try t.at - audio_queued() - 512; return true; } }
+        for (Talker@ t in Talker) { if (try t.line == line && try t.playing) { played = try t.stamp + try t.at - audio_queued() - (int)((long)audio_delay_us() * 48L / 1000L); return true; } }
         return false;
     }
 
