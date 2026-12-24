@@ -114,6 +114,7 @@ export class VoiceServer {
 
   constructor(readonly me: string, readonly channel: string) {
     this.udp.on("message", (packet, from) => this.packet(packet, from));
+    this.udp.on("error", (e: Error & { code?: string }) => { if (e.code !== "ECONNREFUSED") throw e; });       // somebody has hung up
   }
   async listen(): Promise<void> { await new Promise<void>((done) => this.udp.bind(0, "127.0.0.1", done)); this.udp.setRecvBufferSize(4 << 20); this.port = this.udp.address().port; }
 

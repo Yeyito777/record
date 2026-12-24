@@ -1,0 +1,56 @@
+// Puts pictures together from packets that come late, twice or not at all.
+module Test {
+    pub int good; pub int bad; byte dst[2097152]; int now = 1000; int seq = 65530; int stamp = 5000;
+    void check(bool ok, const byte[] what) { if (ok) { good++; } else { bad++; print("WRONG:", what); } }
+
+    // One packet of the picture: `kind` 7 and 8 are settings, 5 and 1 the beginning of a picture, 0 more of it. Its number is `seq`.
+    void packet(int number, int kind, bool last) {
+        byte p[40];
+        for (int i = 0; i < 40; i++) { try p[i] = (byte)(number + i); }
+        if (kind == 7 || kind == 8) { try p[0] = (byte)(0x60 | kind); }
+        else { try p[0] = (byte)(0x60 | 28); try p[1] = (byte)(kind == 0 ? (last ? 0x45 : 5) : 0x80 | kind); }
+        try Frames::arrive(number & 0xffff, stamp, last, p, 0, 40, now);
+    }
+    // The key picture of five packets that begins with number `at`, without those in `but` (a bit for each).
+    void key(int at, int but) {
+        for (int i = 0; i < 5; i++) { if ((but >> i & 1) == 0) { try packet(at + i, i == 0 ? 7 : i == 1 ? 8 : i == 2 ? 5 : 0, i == 4); } }
+    }
+    void small(int at) { try packet(at, 1, false); try packet(at + 1, 0, true); }
+    bool take() { return try Frames::take(dst, now); }
+
+    int whole = 5 + 39 + 5 + 39 + 5 + 38 + 38 + 38;         // bytes of a key picture with nothing missing
+    void begin() { try Frames::begin(); seq = 65530; stamp = 5000; now += 5000; try key(seq, 0); try check(take() && Frames::key && Frames::n == whole, "a key picture"); seq += 5; stamp += 3000; }
+
+    pub void all() {
+        int asked[16];
+        try begin(); try small(seq); try check(take() && !Frames::key && !Frames::gap, "one that goes on from it");
+
+        for (int lost = 0; lost < 3; lost++) {              // the first, the second, or both of the settings
+            try begin(); try packet(seq, 1, false);         // the end of this one is lost
+            try check(!(take()), "half a picture is none");
+            int at = seq + 2; stamp += 3000;
+            int but = lost == 2 ? 3 : 1 << lost;
+            try key(at, but);
+            try check(!(take()), "a key picture is not taken without its beginning");
+            now += 20;
+            try check(try Frames::missing(asked, now, 50) == (lost == 2 ? 3 : 2), "what is missing is asked for");
+            if (lost != 0) { try packet(at + 1, 8, false); }
+            if (lost == 2) { try check(!(take()), "nor with a part of it"); }
+            if (lost != 1) { try packet(at, 7, false); }
+            try check(take() && Frames::key && Frames::gap && Frames::n == whole, "when that has come, all of it is");
+        }
+
+        try begin(); try packet(seq, 1, false); stamp += 3000; try key(seq + 2, 1); now += 800;
+        try check(take() && Frames::key && Frames::n == whole - 44, "what never comes is not waited for");
+
+        try begin(); try packet(seq, 1, false); try packet(seq + 2, 0, true); stamp += 3000; try key(seq + 3, 0);
+        try check(take() && Frames::key && Frames::gap && Frames::n == whole, "a whole key picture is not held up by one before it");
+    }
+}
+
+void init() { }
+void tick() {
+    Test::all() catch (e) { Test::bad++; print("it ended with", e); }
+    print("frames:", Test::good, "right,", Test::bad, "wrong");
+    quit();
+}

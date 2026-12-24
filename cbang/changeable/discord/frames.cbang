@@ -52,7 +52,9 @@ module Frames {
         try Bytes::move(body[slot], 0, src, at, many);
         try size[slot] = many; try stamps[slot] = when; try marks[slot] = marked; try there[slot] = true;
         came++;
-        if (try begins_key(slot) && (!some_key || try apart(seq, key_first) < 0)) {
+        if (some_key && try apart(key_first, next) < 0) { some_key = false; }
+        bool sooner = !some_key || try apart(seq, key_first) < 0;
+        if (sooner && (try begins_key(slot) || some_key && try after(seq) == key_first && when == try stamps[key_first & (SLOTS - 1)])) {
             while (try apart(seq, next) > 0) {              // it may begin with units that say little
                 int before = (seq - 1) & 0xffff; int k = before & (SLOTS - 1);
                 if (!(try there[k]) || try stamps[k] != when) { break; }
@@ -78,6 +80,11 @@ module Frames {
         return false;
     }
 
+    bool has_settings(int slot) {
+        int kind = try body[slot][0] & 31;
+        return kind == 7 || kind == 24 && try size[slot] > 3 && (try body[slot][3] & 31) == 7;
+    }
+
     // Looks from `at` on for the end of the picture that begins at `first`. What it returns is the number after its
     // last packet if it is whole, else that of the first one that is missing, with `whole` false.
     bool whole;
@@ -94,6 +101,9 @@ module Frames {
         return at;
     }
 
+    // Whether a packet is there, or will not come any more.
+    bool settled(int seq, int now) { int slot = seq & (SLOTS - 1); return try there[slot] || now - try since[slot] >= GIVEN_UP; }
+
     // The next picture into dst, if there is one that can be shown.
     pub bool take(byte[] dst, int now) {
         while (going && try apart(next, newest) <= 0) {
@@ -109,13 +119,14 @@ module Frames {
                 } else if (good && n > 0) { waiting = true; skipped++; }
                 continue;
             }
-            // held up. If a key picture lies whole further on, everything before it is not needed any more
-            if (some_key && key_first != next) {
+            // held up. If a key picture lies whole further on, everything before it is not needed any more. One without
+            // settings may have them in the packet before, if that is missing: without them it cannot be decrypted
+            if (some_key && key_first != next && (try has_settings(key_first & (SLOTS - 1)) || try settled((key_first - 1) & 0xffff, now))) {
                 key_seen = try look(key_first, key_seen);
                 if (whole) { skipped++; next = key_first; seen = key_first; broken = false; waiting = true; some_key = false; continue; }
             }
             if (try apart(seen, newest) > 0) { return false; }
-            if (now - try since[seen & (SLOTS - 1)] < GIVEN_UP) { return false; }
+            if (!(try settled(seen, now))) { return false; }
             lost++;
             next = try after(seen); seen = next; broken = true; waiting = true;
         }
