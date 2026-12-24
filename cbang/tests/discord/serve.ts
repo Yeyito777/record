@@ -57,6 +57,7 @@ const interact = (payload: any, files?: FormData) => {
   else server.dispatch("MESSAGE_CREATE", message({ id: payload.channel_id }, `${data.name} ${typed(data.options)}`));
 };
 const calls: Calls = new Calls(world.self.id, (type, data) => server.dispatch(type, data), (channel) => world.guilds.flatMap((guild: any) => guild.voiceStates).filter((v: any) => v.channelId === channel).map((v: any) => v.userId));
+let held_back: Promise<void> | undefined, let_go = () => {};         // the commands of a server's apps
 const tricks: Record<string, () => Response | Promise<Response> | void> = {
   rings: () => calls.rings(dm.id, other.id),          // somebody calls us, gives up, comes, goes, ...
   over: () => calls.over(dm.id),
@@ -98,6 +99,8 @@ const tricks: Record<string, () => Response | Promise<Response> | void> = {
   broken: () => { refuse = [1, 2].map(() => () => new Response("<html>bad gateway</html>", { status: 502 })); },
   logout: () => line?.serverClose(4004, "Authentication failed."),
   acks: () => json({ message: `acks ${server.requests.filter((r) => r.endsWith("/ack")).length}, lines ${connections}` }, 400),
+  holds: () => { held_back = new Promise((done) => { let_go = done; }); },
+  lets: () => { let_go(); },
   nomute: () => { firm = true; },
   shapes: () => {                              // one message of each kind the histories lack
     const base = (content: string, more: object) => ({ ...message(dm, content), ...more });
@@ -209,7 +212,7 @@ const web = Bun.serve({
       if (request.method === "PATCH") settings = Buffer.concat([settings.subarray(0, 4), Buffer.from(JSON.parse(body as string).settings, "base64")]);     // what is not named stays
       return json({ settings: settings.toString("base64") });
     }
-    if (path.endsWith("/application-command-index")) return json(apps);
+    if (path.endsWith("/application-command-index")) { await held_back; return json(apps); }
     if (path === "/api/v9/interactions") return interact(JSON.parse(String(body instanceof FormData ? body.get("payload_json") : body)), body instanceof FormData ? body : undefined) ?? new Response(null, { status: 204 });
     return server.fetch(`https://${request.headers.get("host")}${path}${url.search}`, { method: request.method, body, headers: { "content-type": request.headers.get("content-type") ?? "", authorization: request.headers.get("authorization") ?? "" } });
   },

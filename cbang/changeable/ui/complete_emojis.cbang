@@ -40,8 +40,8 @@ module EmojiNames : Sources(20) {
     bool look() {
         int a = try Complete::word_after(':', "+-");
         if (a < 0) { return false; }
-        try find(Editor::words, a, Editor::at);
         try Complete::over(a - 1, Editor::at);
+        try find(Editor::words, a, Editor::at);
         return true;
     }
 
@@ -131,7 +131,6 @@ module EmojiNames : Sources(20) {
         try dst[n] = ':';
         return n + 1;
     }
-    int insert(int which, byte[] dst) { return try name(which, dst); }
     int color(int which) { return Theme::text; }
     bool hit(int which, int at) { return false; }
 }

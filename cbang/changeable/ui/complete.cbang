@@ -2,24 +2,28 @@
 //
 // Each kind is a module that joins Sources. While text is typed the first of them that has
 // something for the word before the cursor fills the list; Tab, Shift+Tab and the arrows
-// go through it and put what is chosen in place of the word.
+// go through it and put what is chosen in place of the word. The list keeps all it shows
+// and puts in, so a source may look for something else while it is open.
 registry Sources {
     // Whether it has something for what stands before the cursor. It says what is to be replaced with
-    // Complete::over, and adds a number of its own for each row with Complete::add.
+    // Complete::over, then adds a number of its own for each row with Complete::add, which asks the rest at once.
     bool look();
-    int name(int which, byte[] dst);            // what a row shows; these return the length
+    int name(int which, byte[] dst);            // what a row shows and puts in; these return the length
     int about(int which, byte[] dst);
-    int insert(int which, byte[] dst);          // what is put in
     int color(int which);                       // of the name
     bool hit(int which, int at);                // whether this byte of the name is what was looked for
 }
 
+struct Suggestion { int at; int name; int about; int from; int color; }      // in Complete::text: its name, and what it is; from: where in the prompt it goes
+
 module Complete {
     const int MOST = 4096;
-    int rows[MOST]; pub int count; int source; int chosen; int from; int to;
-    pub int looks;                              // goes up with each list
+    Suggestion rows[MOST]; pub int count; int source; int chosen;
+    byte text[524288]; bool lit[524288]; int ntext;         // lit: this byte of a name is what was looked for
+    int from; int to;                           // what the next rows replace
+    int first; byte typed[4096];                // the prompt from `first` on, as it was typed: rows begin at different places in it
     int name_wide; int about_wide;
-    byte words[1024]; byte put[4096];
+    byte words[2048]; byte put[8192];
     bool tabbed;                                // it came up by Tab: the next key that types takes it away
 
     pub bool shown() { return count > 0 && App::focus == FOCUS_PROMPT; }
@@ -27,8 +31,34 @@ module Complete {
 
     // ---- for the sources ----
 
-    pub void over(int a, int b) { from = a; to = b; }
-    pub void add(int which) { if (count < MOST) { try rows[count] = which; count++; } }
+    // The rows added after this take the place of a..b in the prompt.
+    pub void over(int a, int b) {
+        if (count == 0 || a < first) { first = a; }
+        from = a; to = b;
+    }
+    pub void add(int which) {
+        Suggestion s; s.at = ntext; s.from = from;
+        s.name = try Sources::name(source, which, words);
+        if (count == MOST || ntext + s.name + 1024 > len(text)) { return; }
+        try Bytes::move(text, ntext, words, 0, s.name);
+        for (int i = 0; i < s.name; i++) { try lit[ntext + i] = try Sources::hit(source, which, i); }
+        s.color = try Sources::color(source, which);
+        s.about = try Sources::about(source, which, words);
+        try Bytes::move(text, ntext + s.name, words, 0, s.about);
+        ntext += s.name + s.about;
+        int w = try Width::of(text, s.at, s.at + s.name);
+        if (w > name_wide) { name_wide = w; }
+        w = try Width::of(text, s.at + s.name, ntext);
+        if (w > about_wide) { about_wide = w; }
+        try rows[count] = s; count++;
+    }
+    void begin(int which) { source = which; count = 0; chosen = -1; ntext = 0; name_wide = 0; about_wide = 0; tabbed = false; }
+    // Keeps what was typed where the rows go.
+    void keep() {
+        if (count == 0) { return; }
+        if (to - first > len(typed)) { count = 0; return; }
+        try Bytes::move(typed, 0, Editor::words, first, to - first);
+    }
 
     // Where the word before the cursor begins that starts with this sign and is made of letters, digits and those of `more`; or -1.
     pub int word_after(int sign, const byte[] more) {
@@ -53,33 +83,27 @@ module Complete {
 
     // The text or the cursor changed.
     pub void look() {
-        count = 0; chosen = -1; looks++;
+        count = 0; chosen = -1;
         if (App::focus != FOCUS_PROMPT || Prompt::mode != MODE_INSERT || Editor::at > Editor::n) { return; }
         for (int i = 0; i < Sources::count; i++) {
-            count = 0;
-            if (try Sources::look(i) && count > 0) { source = i; tabbed = false; try measure(); return; }
+            try begin(i);
+            if (try Sources::look(i) && count > 0) { try keep(); return; }
         }
         count = 0;
     }
+    // What a source can offer changed. One who goes through the list goes on with the one they see.
+    pub void again() { if (count == 0 || chosen < 0) { try look(); } }
 
     // Files found for Tab, which is pressed already: the first is put in, and with more than one there is a list. Files is the last source.
     pub void files(int a, int b, int n) {
-        count = 0; chosen = -1; source = Sources::count - 1; tabbed = true;
-        for (int i = 0; i < n; i++) { try add(i); }
+        try begin(Sources::count - 1);
+        tabbed = true;
         try over(a, b);
-        try measure();
+        for (int i = 0; i < n; i++) { try add(i); }
+        try keep();
+        if (count == 0) { return; }
         try choose(1);
         if (n == 1) { count = 0; }
-    }
-
-    void measure() {
-        name_wide = 0; about_wide = 0;
-        for (int i = 0; i < count; i++) {
-            int n = try Sources::name(source, try rows[i], words); int w = try Width::of(words, 0, n);
-            if (w > name_wide) { name_wide = w; }
-            n = try Sources::about(source, try rows[i], words); w = try Width::of(words, 0, n);
-            if (w > about_wide) { about_wide = w; }
-        }
     }
 
     // Whether the key was for the list.
@@ -94,11 +118,23 @@ module Complete {
         return false;
     }
 
+    // Enter, where one emoji is wanted: the first is taken if it is called just what was typed, :+1 being :+1: then.
+    pub void settle() {
+        if (count == 0 || chosen >= 0 || Editor::at != to) { return; }
+        Suggestion s = try rows[0]; int n = to - s.from; int at = s.at + s.name;
+        if (s.about <= n || try text[at] != ':' || try text[at + n] != ':') { return; }
+        for (int i = 1; i < n; i++) { if (try Bytes::lower(try text[at + i]) != try Bytes::lower(try typed[s.from - first + i])) { return; } }
+        try choose(1);
+    }
+
     void choose(int by) {
         if (by > 0) { chosen = chosen + 1 < count ? chosen + 1 : 0; } else { chosen = (chosen <= 0 ? count : chosen) - 1; }
-        int n = try Sources::insert(source, try rows[chosen], put);
-        try Editor::complete(from, to, put, 0, n);
-        to = from + n;
+        Suggestion s = try rows[chosen];
+        int n = s.from - first;
+        try Bytes::move(put, 0, typed, 0, n);
+        try Bytes::move(put, n, text, s.at, s.name);
+        try Editor::complete(first, to, put, 0, n + s.name);
+        to = first + n + s.name;
     }
 
     // ---- drawing ----
@@ -110,28 +146,27 @@ module Complete {
         if (name_w <= 0) { return; }
         int seen = line - 2 < 1 ? 1 : line - 2;
         if (seen > count) { seen = count; }
-        int first = chosen < 0 ? 0 : chosen - seen / 2;
-        if (first > count - seen) { first = count - seen; }
-        if (first < 0) { first = 0; }
+        int top = chosen < 0 ? 0 : chosen - seen / 2;
+        if (top > count - seen) { top = count - seen; }
+        if (top < 0) { top = 0; }
         Hit h; h.kind = HIT_OVERLAY; int tag = try Hits::tag(h);
         for (int i = 0; i < seen; i++) {
-            int which = try rows[first + i]; int row = line - seen + i; int col = chat.col;
-            Pen p = try Theme::on(Theme::accent, first + i == chosen ? Theme::side_selected : Theme::side); p.tag = tag;
+            Suggestion s = try rows[top + i]; int row = line - seen + i; int col = chat.col;
+            Pen p = try Theme::on(Theme::accent, top + i == chosen ? Theme::side_selected : Theme::side); p.tag = tag;
             try Screen::block(row, col, 1, w - 2, p);
-            if (first + i == chosen) { try Screen::cell(row, col, 0x25b8, 1, p); }
+            if (top + i == chosen) { try Screen::cell(row, col, 0x25b8, 1, p); }
             p.fg = Theme::muted;
-            int n = try Sources::about(source, which, words);
-            try Screen::short_text(row, col + 2 + name_w, words, 0, n, w - 4 - name_w, p);
-            n = try Sources::name(source, which, words);
-            p.fg = try Sources::color(source, which);
-            bool cut = try Width::of(words, 0, n) > name_w;
-            int end = cut ? try Width::fit(words, 0, n, name_w - 1) : n;
+            int end = s.at + s.name;
+            try Screen::short_text(row, col + 2 + name_w, text, end, end + s.about, w - 4 - name_w, p);
+            p.fg = s.color;
+            bool cut = try Width::of(text, s.at, end) > name_w;
+            if (cut) { end = try Width::fit(text, s.at, end, name_w - 1); }
             col += 2;
-            for (int at = 0; at < end; ) {
-                Glyph g = try Width::next(words, at, end);
+            for (int at = s.at; at < end; ) {
+                Glyph g = try Width::next(text, at, end);
                 Pen q = p;
-                if (try Sources::hit(source, which, at)) { q.fg = Theme::accent; q.attr = Screen::BOLD; }
-                col = try Screen::text(row, col, words, at, at + g.n, q);
+                if (try lit[at]) { q.fg = Theme::accent; q.attr = Screen::BOLD; }
+                col = try Screen::text(row, col, text, at, at + g.n, q);
                 at += g.n;
             }
             if (cut) { try Screen::cell(row, col, 0x2026, 1, p); }
@@ -211,7 +246,6 @@ module Files : Sources(90) {
         return folder + end - at;
     }
     int about(int which, byte[] dst) { byte whole[1024]; int n = try name(which, whole); return try Bytes::put(dst, 0, n > 0 && try whole[n - 1] == '/' ? "dir" : "file"); }
-    int insert(int which, byte[] dst) { return try name(which, dst); }
     int color(int which) { return Theme::text; }
     bool hit(int which, int at) { return false; }
 }

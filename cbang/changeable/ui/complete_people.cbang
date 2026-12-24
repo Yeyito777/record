@@ -190,8 +190,8 @@ module Mentions : Sources(10) {
         int n = Editor::at - a;
         if (n > 46) { return false; }
         for (int i = 0; i < n; i++) { try key[i] = (byte)(try Bytes::lower(try Editor::words[a + i])); }
-        for (int i = 0; i < len(sorted); i++) { int which = try sorted[i]; if (try is(which, n, false)) { try Complete::add(which); } }
         try Complete::over(a - 1, Editor::at);
+        for (int i = 0; i < len(sorted); i++) { int which = try sorted[i]; if (try is(which, n, false)) { try Complete::add(which); } }
         return true;
     }
     int name(int which, byte[] dst) { try dst[0] = '@'; int n = try list[which].ntoken; try Bytes::move(dst, 1, list[which].token, 0, n); return n + 1; }
@@ -200,7 +200,6 @@ module Mentions : Sources(10) {
         if (kind == 0 && text != 0) { return try Store::get(text, dst, 0, 200); }
         return try Bytes::put(dst, 0, kind == 0 ? "user" : kind == 1 ? "broadcast" : "role");
     }
-    int insert(int which, byte[] dst) { return try name(which, dst); }
     int color(int which) { return try list[which].color; }
     bool hit(int which, int at) { return false; }
 }
@@ -243,13 +242,12 @@ module ChannelNames : Sources(15) {
             while (k > 0 && try c.position < try rows[k - 1].position) { try rows[k] = try rows[k - 1]; k--; }
             try rows[k] = c;
         }
-        for (int i = 0; i < len(rows); i++) { try Complete::add(i); }
         try Complete::over(a - 1, Editor::at);
+        for (int i = 0; i < len(rows); i++) { try Complete::add(i); }
         return len(rows) > 0;
     }
     int name(int which, byte[] dst) { try dst[0] = '#'; Channel@ c = try rows[which]; return alive(c) ? try Store::get(try c.name, dst, 1, 200) : 1; }
     int about(int which, byte[] dst) { Channel@ c = try rows[which]; return try Bytes::put(dst, 0, alive(c) && try c.sort == SORT_THREAD ? "thread" : alive(c) && try c.sort == SORT_FORUM ? "forum" : "channel"); }
-    int insert(int which, byte[] dst) { return try name(which, dst); }
     int color(int which) { return Theme::text; }
     bool hit(int which, int at) { return false; }
 }

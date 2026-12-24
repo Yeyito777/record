@@ -8,7 +8,7 @@ struct AppCommand { int value; int app; long id; }
 struct Offer { byte name[256]; int nname; byte about[128]; int color; }
 
 module ServerCommands : Answers(30) {
-    CommandList lists[*]; CommandApp apps[*]; AppCommand commands[*]; pub Offer offers[*];
+    CommandList lists[*]; CommandApp apps[*]; AppCommand commands[*]; Offer offers[*];
     byte src[4194304]; int nsrc; Json1 list[400000]; JsonReader@ reader; long parsed;       // of which server
     Channel@ here; bool mighty; long may;           // where we are, whether we may do anything there, and what we may do
 
@@ -213,10 +213,10 @@ module ServerCommands : Answers(30) {
         try offer(other, m, about, Theme::text);
     }
 
-    int replaced;                                           // where the word begins that is offered something for
+    pub int replaced;                                       // where the word begins that is offered something for
 
-    // `first` is where the slash is; `some`: there are commands of our own that fit.
-    pub int look(int first, bool some) {
+    // `first` is where the slash is.
+    pub int look(int first) {
         try resize(offers, 0);
         choices_wanted = false;
         if (!(try ready())) { return 0; }
@@ -398,15 +398,6 @@ module ServerCommands : Answers(30) {
     pub int name(int which, byte[] dst) { Offer o = try offers[which]; try Bytes::move(dst, 0, o.name, 0, o.nname); return o.nname; }
     pub int about(int which, byte[] dst) { Offer o = try offers[which]; return try Bytes::put(dst, 0, o.about); }
     pub int color(int which) { return try offers[which].color; }
-    // The whole line with it. What was typed is kept, as the prompt has another text once one was put in.
-    pub int insert(int which, byte[] dst) {
-        Offer o = try offers[which];
-        if (kept_for != Complete::looks) { kept_for = Complete::looks; nkept = replaced < len(kept) ? replaced : len(kept); try Bytes::move(kept, 0, Editor::words, 0, nkept); }
-        try Bytes::move(dst, 0, kept, 0, nkept);
-        try Bytes::move(dst, nkept, o.name, 0, o.nname);
-        return nkept + o.nname;
-    }
-    byte kept[3500]; int nkept; int kept_for;
 
     // How far the text from the slash at a on is an app, a command and its groups.
     pub int known(const byte[] text, int a, int b) {
@@ -685,7 +676,7 @@ module ServerCommands : Answers(30) {
         if (ngot > len(got)) { return; }
         try Bytes::move(got, 0, text, from, ngot);
         got_n = asked_n; got_text = asked_text; asked_nonce = 0;
-        if (got_n == Editor::n && got_text == try sum()) { try Complete::look(); try App::redraw(); }
+        if (got_n == Editor::n && got_text == try sum()) { try Complete::again(); try App::redraw(); }
     }
 
     // How the one that was run went; Uploads says so of one with files.
@@ -718,7 +709,7 @@ module ServerCommands : Answers(30) {
                 try Discord::reason(note, try Bytes::put(note, 0, "Could not load server commands: "), status, its, text);
                 try warn(note);
             }
-            if (Editor::n > 0) { try Complete::look(); try Paint::again(); }
+            if (Editor::n > 0) { try Complete::again(); try Paint::again(); }
             try App::redraw();
             return true;
         }

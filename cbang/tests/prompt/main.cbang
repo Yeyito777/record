@@ -93,11 +93,15 @@ module Saved : Answers(99) {
 }
 
 module Test {
+
     byte words[65536]; byte secret[256]; Message@ mine; Channel@ was;
 
     bool prompt_is(const byte[] what) { return Editor::n == len(what) && try Bytes::same(Editor::words, 0, what, 0, len(what)); }
     int attr(const byte[] what) { int at = try Look::find(what); if (at < 0) { return -1; } Cell c = try Screen::look(at / 1000, at % 1000); return c.attr; }
     void enter(const byte[] what) { try Look::press(what, 0); try Look::tap(Keys::ENTER, 0); }
+    bool reacted(const byte[] emoji) { int n = try Store::get(try mine.raw, words, 0, len(words)); int at = 0; while (at < n && !(try Bytes::same(words, at, "\"reactions\"", 0, 11))) { at++; } while (at + len(emoji) <= n) { if (try Bytes::same(words, at, emoji, 0, len(emoji))) { return true; } at++; } return false; }
+    // Types one letter more of it; whether all of it is there.
+    bool typed(const byte[] what) { if (Editor::n == len(what)) { return true; } byte one[1]; one[0] = try what[Editor::n]; try Look::press(one, 0); return false; }
     Message@ newest() { return try App::chat.newest; }
     bool said(Message@ m, const byte[] what) { if (!alive(m)) { return false; } int n = try Chat::content(m, words); return try Bytes::is(words, 0, n, what); }
 
@@ -115,7 +119,7 @@ module Test {
                 if (try (try newest()).state != MESSAGE_SENT || !(try said((try newest()), "one :smile: two"))) { return; }
                 try Look::check(Editor::n == 0, "nothing left in the prompt");
                 mine = try newest();
-                try Look::trick("incoming");
+                try Look::trick("incoming"); try Look::trick("holds");
                 try Look::next();
             case 3:                                                 // answering
                 if (!(try said((try newest()), "are you there?"))) { return; }
@@ -279,93 +283,138 @@ module Test {
                 if (!(try prompt_is("see /etc/hostname"))) { return; }
                 try Look::check(true, "a file's name");
                 try Editor::clear();
+                try Look::next();
+            case 30:                                                // the commands of the server come while the list is open
+                if (try Look::first()) { try Look::press("/t", 0); return; }
+                try Look::check(Complete::count > 0 && !(try Look::shows("Tune Box app")), "our own are offered before");
+                try Look::trick("lets");
+                try Look::next();
+            case 31:
+                if (!(try Look::shows("Tune Box app"))) { return; }
+                try Editor::clear();
+                try Look::next();
+            case 32:                                                // drawn after each key, as somebody types
+                if (Editor::n == 9) { try Look::check(try Look::shows("Kaomoji"), "what a slash later in the line can be"); }
+                if (!(try typed("/upload /usr/share/x.png"))) { return; }
+                try Look::check(!(try Look::shows("went wrong")), "the list goes with the text");
+                try Editor::clear();
+                try Look::press("/theme ", 0);
+                try Look::next();
+            case 33:
+                if (try Look::first()) { return; }
+                try Look::tap(Keys::TAB, 0);
+                try Look::next();
+            case 34:
+                if (try Look::first()) { try Look::check(try prompt_is("/theme whale"), "the first theme"); try Look::tap(Keys::TAB, 0); return; }
+                try Look::check(try prompt_is("/theme cerberus"), "and the second, though the first was drawn");
+                try Editor::clear();
+                try Look::next();
+            case 35:                                                // Enter takes the emoji that is called just so
+                mine = try (try newest()).older;
+                try Look::check(!(try reacted("👍")) && !(try reacted("❤")), "nobody reacted so far");
+                try Prompt::react(mine); try enter("+1");
+                try Look::next();
+            case 36:
+                if (!(try reacted("👍"))) { return; }
+                Prompt::reacting = mine;
+                try enter("/react :Heart");
+                try Look::next();
+            case 37:
+                if (!(try reacted("❤"))) { return; }
+                try Prompt::react(mine); try enter("hear");
+                try Look::check(true, "with the command too");
+                try Look::next();
+            case 38:
+                if (!(try Look::shows("Choose one emoji"))) { return; }
+                try Look::check(try prompt_is(":hear"), "but none that is only like it");
+                try Prompt::cancel();
                 try Look::press("/@tu", 0);
                 try Look::next();
-            case 30:                                                // commands of a server
+            case 39:                                                // commands of a server
                 if (!(try Look::shows("Tune Box app"))) { return; }
                 try Look::tap(Keys::TAB, 0);
                 try Look::press(" qu", 0); try Look::tap(Keys::TAB, 0); try Look::press(" so", 0); try Look::tap(Keys::TAB, 0); try Look::press(" b", 0); try Look::tap(Keys::TAB, 0);
                 try Look::press(" ", 0); try Look::tap(Keys::TAB, 0);
                 try Look::next();
-            case 31:
+            case 40:
                 if (try Look::first()) { return; }
                 try Look::check(try prompt_is("/@tune_box queue sort by --what="), "its command, group and option");
                 try Look::press("l", 0);
                 try Look::next();
-            case 32:
+            case 41:
                 if (!(try Look::shows("--what=length"))) { return; }
                 try Look::tap(Keys::TAB, 0); try Look::tap(Keys::ENTER, 0);
                 try Look::next();
-            case 33:
+            case 42:
                 if (!(try said((try newest()), "queue sort by what=\"length\""))) { return; }
                 try Look::check(Editor::n == 0, "it was run");
                 try enter("/tune_box play --volume=11 --song=x");
                 try Look::next();
-            case 34:
+            case 43:
                 if (!(try Look::shows("--volume can be at most 10."))) { return; }
                 try Editor::clear();
                 try enter("/tune_box play --volume=3");
                 try Look::next();
-            case 35:
+            case 44:
                 if (!(try Look::shows("Missing required option --song."))) { return; }
                 try Editor::clear();
                 try enter("/tune_box play --song='a \"b\" c' --loop=on --volume=3");
                 try Look::next();
-            case 36:
+            case 45:
                 if (!(try said((try newest()), "play song=\"a \\\"b\\\" c\" loop=true volume=3"))) { return; }
                 try Look::check(true, "options as they are meant");
                 try Uploads::pasted_one("/etc/hostname", "cover.png", "png");
                 try enter("/tune_box play --song=y");
                 try Look::next();
-            case 37:                                                 // and with a picture
+            case 46:                                                 // and with a picture
                 if (!(try Look::shows("no option for one or more attached images."))) { return; }
                 try Prompt::clear();
                 try enter("/tune_box play --song=y --cover");
                 try Look::next();
-            case 38:
+            case 47:
                 if (!(try said((try newest()), "play song=\"y\" cover=0"))) { return; }
                 try Look::check(Uploads::count == 0 && Editor::n == 0, "a picture for an option");
                 try enter("/tune_box play --song=nothing");
                 try Look::next();
-            case 39:
+            case 48:
                 if (!(try Look::shows("Server command failed: "))) { return; }
                 try Look::check(try prompt_is("/tune_box play --song=nothing"), "it can be tried again");
                 try Editor::clear();
                 try Look::press("/tune_box find --title=singing", 0);
                 try Look::next();
-            case 40:                                                // what the app itself offers
+            case 49:                                                // what the app itself offers
                 if (!(try Look::shows("singing in the rain"))) { return; }
                 try Look::tap(Keys::TAB, 0); try Look::tap(Keys::TAB, 0);
                 try Look::next();
-            case 41:
+            case 50:
                 if (try Look::first()) { return; }
                 try Look::check(try prompt_is("/tune_box find --title=singing-2"), "one of them");
                 try Editor::clear();
                 was = App::chat;
                 try enter("/thread plans for it");
                 try Look::next();
-            case 42:
+            case 51:
                 if (App::chat == was) { return; }
                 try Look::check(try App::chat.sort == SORT_THREAD && try App::chat.parent == was.id, "a new thread is open");
                 try Look::tap(Keys::ESCAPE, 0);
                 try Look::press("K", 0);
                 try Look::next();
-            case 43:                                                // the keyboard goes around
+            case 52:                                                // the keyboard goes around
                 if (App::focus != FOCUS_HISTORY) { return; }
                 try Look::press("n", Keys::CTRL);
                 try Look::press("m", Keys::CTRL);
                 try Look::next();
-            case 44:
+            case 53:
                 if (App::side_open) { return; }
                 try Look::check(App::focus == FOCUS_PROMPT && Prompt::mode == MODE_INSERT, "back in the prompt");
                 try Look::press("m", Keys::CTRL);
                 try Look::next();
-            case 45:
+            case 54:
                 if (App::focus != FOCUS_SIDE) { return; }
                 try Look::check(Prompt::mode == MODE_NORMAL, "no typing in the sidebar");
                 try Look::press("j", Keys::CTRL);
                 try Look::next();
-            case 46:                                                // out, and in again
+            case 55:                                                // out, and in again
                 if (App::focus != FOCUS_PROMPT) { return; }
                 copy(secret, Hosts::token);
                 try Look::press("i/logout", 0); try Look::tap(Keys::ENTER, 0);
@@ -376,17 +425,17 @@ module Test {
     // While nobody is logged in.
     pub void out() {
         switch (Look::stage) {
-            case 47:
+            case 56:
                 if (!(try Look::shows("Logged out."))) { return; }
                 try Look::check(Hosts::token[0] == 0 && !alive(App::chat) && count(Channel) == 0 && count(Message) == 0, "nothing stays");
                 try Look::press("/login not-a-token", 0); try Look::tap(Keys::ENTER, 0);
                 try Look::next();
-            case 48:
+            case 57:
                 if (!(try Look::shows("Discord rejected the token"))) { return; }
                 try Look::check(!(try Look::shows("not-a-token")), "it is not shown");
                 try Look::press("/login ", 0); try Look::press(secret, 0); try Look::tap(Keys::ENTER, 0);
                 try Look::next();
-            case 49:
+            case 58:
                 if (Live::state != LIVE_ON || Ready::busy || count(Channel) == 0) { return; }
                 try Look::check(try Look::shows("Logged In As: Demo User"), "in again");
                 try Look::check(len(Account::logins) == 1, "the login is remembered");
@@ -398,6 +447,6 @@ module Test {
 void init() { try Look::begin("prompt:", 120, 40); }
 void tick() {
     try App::step();
-    if (Look::stage > 46) { if (try Look::in_time()) { try Test::out(); } }
+    if (Look::stage > 55) { if (try Look::in_time()) { try Test::out(); } }
     else if (try Look::ready()) { try Test::step(); }
 }

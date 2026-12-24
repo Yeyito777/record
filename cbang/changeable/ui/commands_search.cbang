@@ -16,7 +16,7 @@ module Slash {
     Path paths[*]; pub Way ways[*];
     byte raw[4096]; int nraw;               // what is searched for, in small letters
     byte said[4096];                        // the same as it was typed
-    int typed;                              // how much of it stands before what the ways replace
+    pub int typed;                          // how much of it stands before what the ways replace
     int wa[4]; int wb[4]; int nwords; bool blank_end;       // its words
     byte lines[8192];
 
@@ -260,15 +260,15 @@ module CommandNames : Sources(30) {
             try Slash::search(Editor::words, first, Editor::n, false);
             ours = len(Slash::ways);
         }
+        try Complete::over(Slash::typed == 0 ? 0 : first + Slash::typed, Editor::n);
         for (int i = 0; i < ours; i++) { try Complete::add(i); }
-        int others = try ServerCommands::look(first, ours > 0);
+        int others = try ServerCommands::look(first);
+        try Complete::over(ServerCommands::replaced == first ? 0 : ServerCommands::replaced, Editor::n);
         for (int i = 0; i < others; i++) { try Complete::add(ours + i); }
-        try Complete::over(0, Editor::n);
         return true;
     }
     int name(int which, byte[] dst) { return which < ours ? try Slash::shown(which, dst) : try ServerCommands::name(which - ours, dst); }
     int about(int which, byte[] dst) { return which < ours ? try Slash::about(which, dst) : try ServerCommands::about(which - ours, dst); }
-    int insert(int which, byte[] dst) { return which < ours ? try Slash::full(which, dst) : try ServerCommands::insert(which - ours, dst); }
     int color(int which) { return which < ours ? Theme::text : try ServerCommands::color(which - ours); }
     bool hit(int which, int at) { return which < ours && try Slash::hit(which, at); }
 }
@@ -281,13 +281,12 @@ module MacroNames : Sources(40) {
         while (first >= 0 && try Editor::words[first] != '\n' && !(try Editor::words[first] == '/' && (first == 0 || try Slash::blank(try Editor::words[first - 1])))) { first--; }
         if (first < 0 || try Editor::words[first] != '/') { return false; }
         try Slash::search(Editor::words, first, Editor::at, true);
+        try Complete::over(first + Slash::typed, Editor::at);
         for (int i = 0; i < len(Slash::ways); i++) { try Complete::add(i); }
-        try Complete::over(first, Editor::at);
         return true;
     }
     int name(int which, byte[] dst) { return try Slash::shown(which, dst); }
     int about(int which, byte[] dst) { return try Slash::about(which, dst); }
-    int insert(int which, byte[] dst) { return try Slash::full(which, dst); }
     int color(int which) { return Theme::text; }
     bool hit(int which, int at) { return try Slash::hit(which, at); }
 }

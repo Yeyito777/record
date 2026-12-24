@@ -234,6 +234,7 @@ module Prompt {
     pub void clear() { try Editor::clear(); try Complete::close(); }
 
     void send() {
+        if (composing || try Typed::now("react") || try Typed::now("unreact")) { try Complete::settle(); }
         try Complete::close();
         int n = try EmojiText::written(Editor::words, 0, Editor::n, out);
         int from = 0;
