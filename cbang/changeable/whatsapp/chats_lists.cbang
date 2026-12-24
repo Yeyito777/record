@@ -158,6 +158,13 @@ module Lists : Hears(20) {
     // Whether something is on its way that will change them.
     pub bool busy() { return stale > 0 || !try History::idle() || try Syncs::busy(); }
 
+    // In how many ms `step` goes on with what nothing from the network will wake us for; -1 if with nothing.
+    pub int due() {
+        if (!try Cable::joined() && stale == 0) { return -1; }
+        int a = try History::due(); int b = try Syncs::due();
+        return stale > 0 || len(wanted) > 0 && (try air[0].number == 0 || try air[1].number == 0) || a == 0 || b == 0 ? 0 : a > b ? a : b;
+    }
+
     // At logging out, before the chats are forgotten.
     pub void forget() {
         for (Talk@ c in Talk) { if (alive(try c.channel)) { try Model::drop_channel(try c.channel); } try c.channel = null; }

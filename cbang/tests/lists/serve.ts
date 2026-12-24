@@ -217,6 +217,12 @@ const story: Step[] = [
   } },
   { what: "logged out", does: async () => { chats.clear(); people.clear(); return "logout"; }, until: () => true },
 ];
+// With LISTS_BIG=CHATS only a lot of history comes, to see with `tools/cbang perf` how long ticks take then.
+if (process.env.LISTS_BIG) story.splice(0, story.length, { what: "a lot of history", does: async () => {
+  tell(it.share());
+  const list = Array.from({ length: Number(process.env.LISTS_BIG) }, (_, i) => conversation(i % 5 ? `4915${1000000 + i * 7919 % 900000}@s.whatsapp.net` : `12036${10000000000 + i}@g.us`, many(100, NOW - (i * 7 % 300) * DAY - 9000 - i, 60, (k) => i % 5 ? { mine: k % 3 === 0 } : { from: `4915${1000000 + k}@s.whatsapp.net` }).reverse(), { name: `Friend ${i}`, unreadCount: i % 3 }));
+  for (let i = 0; i < list.length; i += 200) await piece({ syncType: i ? 3 : 0, conversations: list.slice(i, i + 200) });
+} });
 const mutes: Array<{ action: any; index: string[] }> = []; it.changed = (action, index) => { mutes.push({ action, index }); };
 
 // ---- the server ----
@@ -250,7 +256,7 @@ async function look(body: Buffer): Promise<string> {
     const got = body.toString().split("\n").filter(Boolean); const rows = got.filter((x) => !x.startsWith("chat ")); const shown = [...rows.filter((x) => x.startsWith("row ")), ...got.filter((x) => x.startsWith("chat ")).sort(), ...rows.filter((x) => !x.startsWith("row "))];
     const want = lists(); const same = shown.join("\n") === want.join("\n") && (step.until?.() ?? true);
     if (same) calm++; else calm = 0;                                  // and it stays so
-    if (calm < 3 && Date.now() - since < 7000) return "wait";
+    if (calm < 3 && Date.now() - since < (process.env.LISTS_BIG ? 9000 : 7000)) return "wait";
     check(same, `${step.what}:${want.filter((x) => !shown.includes(x)).slice(0, 6).map((x) => `\n  not there: ${x}`).join("")}${shown.filter((x) => !want.includes(x)).slice(0, 6).map((x) => `\n  but:       ${x}`).join("")}${same || shown.join() !== want.join() ? shown.slice().sort().join() === want.slice().sort().join() ? `\n  another order: ${shown.filter((x) => x.startsWith("row ")).slice(0, 12).join(", ")}` : "" : `\n  ${step.until}`}`);
     try { step.then?.(); } catch (e: any) { wrongs.push(`${step.what}: ${e.message}`); }
     process.stderr.write(`${Date.now() - since} ms  ${step.what}\n${same ? "" : `wanted\n${want.join("\n")}\ngot\n${shown.join("\n")}\nheard\n${line.all.slice(-12).map((x) => `${x.tag} ${JSON.stringify(x.attrs)}`).join("\n")}\n`}`);

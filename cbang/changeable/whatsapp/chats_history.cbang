@@ -59,6 +59,15 @@ module History {
     }
     pub bool idle() { return step_ == PAST_IDLE && first == top && len(pages) == 0; }
 
+    pub int due() {
+        switch (step_) {
+            case PAST_IDLE: return first < top && time_ms() - not_before >= 0 ? 0 : -1;
+            case PAST_GET: return -1;
+            case PAST_WAIT: return 4;
+            default: return try Past::busy() ? 4 : 0;
+        }
+    }
+
     pub void step() {
         try begin();
         try asking();

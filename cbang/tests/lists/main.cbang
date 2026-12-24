@@ -87,6 +87,7 @@ module Test {
             if (try told()) { try Look::next(); }
             return;
         }
+        try Look::more();                                   // how long it may take is up to serve.ts
         if (h == null) { if (time_ms() - asked > 60 || time_ms() < asked) { try dump(); try ask("/test/look"); } return; }
         if (!try told()) { return; }
         try Look::more();

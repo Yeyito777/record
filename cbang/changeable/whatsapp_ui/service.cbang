@@ -83,7 +83,7 @@ module WhatsApp : Services(10) {
 module WhatsAppWork : Works(60) {
     void begin() { }
     void step() { }
-    int due() { return try Cable::due(); }
+    int due() { int a = try Cable::due(); int b = try Lists::due(); return a < 0 ? b : b < 0 || a < b ? a : b; }
 }
 
 // That it is connecting is said wherever one is.

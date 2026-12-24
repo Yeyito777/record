@@ -63,6 +63,8 @@ module Syncs {
 
     // ---- each tick ----
 
+    pub int due() { return step_ == SYNC_NEXT || step_ == SYNC_WORK || step_ == SYNC_IDLE && len(runs) > 0 ? 0 : -1; }
+
     pub void step() {
         if (!try Cable::joined()) { return; }
         if (waiting) { try first(); }
