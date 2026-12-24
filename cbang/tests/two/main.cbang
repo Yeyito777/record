@@ -37,7 +37,7 @@ module Test {
         if (try begins("join")) { try Phone::join(try Model::channel(try Look::known("place"))); }
         if (try begins("reset")) { try reset(); }
         if (try begins("count")) { try afresh(); }
-        if (try begins("cut")) { try cut(); }
+        if (try begins("cut")) { try cut(); try file_write("cut", "", 0); }          // which waits for all that is still being written
         if (try begins("print ")) { try Bytes::move(order, 0, order, 6, norder - 6); try order[norder - 6] = 0; print(" ", order); }
         if (try begins("right ")) { Look::good++; }
         if (try begins("wrong ")) { Look::bad++; try Bytes::move(order, 0, order, 6, norder - 6); try order[norder - 6] = 0; print("WRONG:", order); }

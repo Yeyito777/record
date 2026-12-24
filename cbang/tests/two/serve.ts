@@ -138,7 +138,7 @@ const joined = () => a.says.phone === 3 && b.says.phone === 3 && a.says.epoch ==
 /** What `x` watched since it last began anew, as ffmpeg sees it. */
 async function decoded(x: Account): Promise<void> {
   const { series } = x.says; await tell(x, "cut"); const data = x === a ? `${base}/data` : `${cwd}/data`; const many = x.says.cut;
-  const names = readdirSync(data).filter((n) => n.startsWith(`film-${series}-`)).sort(); const film = Buffer.concat(names.map((n) => readFileSync(`${data}/${n}`)));
+  const names = readdirSync(data).filter((n) => n.startsWith(`film-${series}-`) && !n.endsWith(".tmp")).sort(); const film = Buffer.concat(names.map((n) => readFileSync(`${data}/${n}`)));
   const run = spawn("ffmpeg", ["-v", "error", "-xerror", "-f", "h264", "-i", "-", "-fps_mode", "passthrough", "-f", "framemd5", "-"]); let out = "", err = "";
   run.stdout.on("data", (d) => { out += d; }); run.stderr.on("data", (d) => { err += d; }); run.stdin.on("error", () => {}); run.stdin.end(film); await new Promise((done) => run.on("close", done));
   const lines = out.split("\n").filter((l) => l && !l.startsWith("#")); const seen = new Set(lines.map((l) => l.split(",").pop())).size;
