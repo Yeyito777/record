@@ -2,7 +2,8 @@
 // back after it was cut. What the news says goes to Ready and Discord.
 //
 // Coming back means resuming: Discord then sends what was missed. Only if it
-// will not is the whole account asked for again, which is what READY holds.
+// will not is the whole account asked for again, which is what READY holds:
+// megabytes, so we ask for all of it to come deflated.
 
 enum LiveState { LIVE_OFF, LIVE_FINDING, LIVE_JOINING, LIVE_ON, LIVE_REFUSED }
 
@@ -23,6 +24,8 @@ module Live {
     bool counted; long seq;                     // of the last piece of news
     int beat_every; int beat_at; bool unanswered; int answered_at;
     int attempt; int not_before;
+    byte packed[65536]; int packed_at; int packed_n; bool ended; int tail;     // what came, how far it is unpacked, whether a message ends with it, and its last bytes
+    Inflater@ z;                                // one stream for as long as the connection lasts
     byte inbox[LIVE_IN]; int got;
     Json1 list[2000000];
     JsonReader@ reader;
@@ -62,7 +65,7 @@ module Live {
     void cut(int code) {
         if (alive(w)) { try Ws::close(w, code); }
         w = null;
-        got = 0; parsing = false; beat_every = 0; unanswered = false;
+        got = 0; packed_at = 0; packed_n = 0; ended = false; parsing = false; beat_every = 0; unanswered = false;
         try Ready::drop();
         for (Want@ x in Want) { try free x; }
         if (state == LIVE_ON) { state = LIVE_JOINING; }
@@ -108,7 +111,9 @@ module Live {
         byte there[256];
         try Bytes::put(there, 0, place);
         if (back) { fill(there, 0); try Bytes::put(there, 0, resume_place); }
-        w = Hosts::socket(there, 443, "/?v=9&encoding=json") catch (e) {
+        if (z == null) { z = try new Inflater; }
+        try Inflate::begin(z, INFLATE_ZLIB);
+        w = Hosts::socket(there, 443, "/?v=9&encoding=json&compress=zlib-stream") catch (e) {
             if (e == OutOfBudget) { fail e; }
             why = e;
             try again(0, false);
@@ -137,12 +142,7 @@ module Live {
         for (int i = 0; i < 200 && alive(w); i++) {
             if (Ready::busy) { if (!(try Ready::step(list, inbox))) { break; } got = 0; continue; }
             if (!parsing) {
-                got += try Ws::read(w, inbox, got, LIVE_IN);
-                if (!(try w.whole)) {
-                    if (try w.state == WS_CLOSED) { try closed(try w.code, try w.why); }
-                    else if (got == LIVE_IN) { why = TooBig; try forget(); try again(4000, false); }
-                    break;
-                }
+                if (!(try hear())) { break; }
                 parsing = true;
                 try Json::begin(reader, 0, got);
             }
@@ -160,6 +160,33 @@ module Live {
             if (size > 200000) { break; }
         }
     }
+
+    // Whether inbox[0..got) is a whole message. One ends with 00 00 ff ff, not always where the WebSocket's does.
+    bool hear() {
+        for (int before = got; got - before < 1500000;) {
+            if (packed_at == packed_n && !ended) {
+                packed_at = 0;
+                packed_n = try Ws::read(w, packed, 0, len(packed));
+                for (int i = packed_n > 4 ? packed_n - 4 : 0; i < packed_n; i++) { tail = tail << 8 | try packed[i]; }
+                ended = try w.whole && tail == 0xffff;
+                if (packed_n == 0 && !ended) {
+                    if (try w.state == WS_CLOSED) { try closed(try w.code, try w.why); }
+                    return false;
+                }
+            }
+            InflateState s = Inflate::run(z, packed, packed_at, packed_n, inbox, got, LIVE_IN) catch (e) {
+                if (e == OutOfBudget) { fail e; }
+                why = e; try again(4000, false);
+                return false;
+            }
+            packed_at = try z.read; got = try z.wrote;
+            if (s == INFLATE_FULL) { why = TooBig; try forget(); try again(4000, false); return false; }
+            if (ended) { ended = false; return true; }
+        }
+        return false;
+    }
+
+    pub bool busy() { return parsing || ended || packed_at < packed_n; }        // there is more to do at once
 
     void closed(int code, Error reason) {
         why = reason;

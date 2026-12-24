@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { DEMO_TOKEN } from "../../../src/demo/env";
 import { DemoDiscordServer, type FakeGatewaySocket } from "../../../src/demo/server";
+import { packed } from "../lib-gateway";
 import { Room, type Member } from "../lib-room";
 import type { VoiceServer } from "../lib-voice";
 
@@ -76,8 +77,9 @@ const ended: Room[] = [];
 
 class Line extends EventTarget {
   identified = false; readyState = 1;
-  constructor(readonly ws: any) { super(); }
-  deliver(payload: any): void { if (this.readyState === 1) this.ws.send(JSON.stringify(payload)); }
+  private send: (payload: unknown) => void;
+  constructor(readonly ws: any) { super(); this.send = packed(ws); }
+  deliver(payload: any): void { if (this.readyState === 1) this.send(payload); }
   serverClose(code: number, reason: string): void { this.ws.close(code, reason); }
   close(): void { this.ws.close(); }
 }

@@ -5,6 +5,7 @@ import { DEMO_TOKEN } from "../../../src/demo/env";
 import { imageVariant, snowflake } from "../../../src/demo/data";
 import { DemoDiscordServer, type FakeGatewaySocket } from "../../../src/demo/server";
 import { Calls } from "../lib-call";
+import { packed } from "../lib-gateway";
 import { FakeInstagram } from "../lib-instagram";
 
 const dir = process.argv[2]!;
@@ -241,10 +242,11 @@ function held(user: string, change: any): void {
 class Line extends EventTarget {
   identified = false;
   readyState = 1;
-  constructor(readonly ws: any) { super(); }
+  private send: (payload: unknown) => void;
+  constructor(readonly ws: any) { super(); this.send = packed(ws); }
   deliver(payload: any): void {
     if (payload.t === "GUILD_MEMBER_LIST_UPDATE" && !this.lists(payload.d)) return;
-    if (this.readyState === 1) this.ws.send(JSON.stringify(payload));
+    if (this.readyState === 1) this.send(payload);
   }
   // Member lists have the names Discord gives them, and none is sent a second time.
   private listed = new Set<string>();
@@ -279,6 +281,7 @@ const web = Bun.serve({
     const host = request.headers.get("host") ?? "";
     if (host === "latency.discord.media") return json([{ region: "toronto", ips: ["127.0.0.1"] }, { region: "newark", ips: ["127.0.0.1"] }]);
     if (/^demo-\d+\./.test(host) && !/^\/\d+$/.test(path)) return new Response("", { status: 404 });         // a call's address has the channel in it
+    if (host === "gateway.discord.gg" && url.search !== "?v=9&encoding=json&compress=zlib-stream") return new Response("", { status: 400 });
     if (request.headers.get("upgrade")) return bun.upgrade(request, { data: { voice: /^demo-/.test(host) ? calls.socket(host) : undefined } }) ? undefined : new Response("", { status: 400 });
     const [, called, how] = /\/channels\/(\d+)\/call\/(ring|stop-ringing)$/.exec(path) ?? [];
     if (called) { const { recipients } = JSON.parse(await request.text()); if (how === "ring") calls.ring(called, recipients); else { calls.stopped = recipients; calls.update(called, []); } return new Response(null, { status: 204 }); }

@@ -125,7 +125,7 @@ module App {
             draw() catch (wrong) { try failed("drawing", wrong); }
             frames++;
         }
-        if (Ready::busy || dirty) { return; }
+        if (Ready::busy || try Live::busy() || dirty) { return; }
         int wait = 250;                                 // Discord has clocks of its own to look at
         if (drawing_later && draw_at - now < wait) { wait = draw_at - now; }
         int due = try Keys::due();
