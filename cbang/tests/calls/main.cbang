@@ -139,5 +139,5 @@ module Test {
     }
 }
 
-void init() { try Look::begin("calls", 130, 40); }
+void init() { try file_write("settings.json", "{}", 2); try Look::begin("calls:", 130, 40); }
 void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

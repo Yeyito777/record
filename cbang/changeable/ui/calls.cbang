@@ -135,7 +135,7 @@ module RingBlock : Blocks(31) {
 // ---- who is in the call: the lowest rows of the sidebar ----
 
 module CallPeople {
-    Voice@ list[*]; int hidden; int top;
+    pub Voice@ list[*]; int hidden; int top;
     byte words[1024];
 
     void find() {
