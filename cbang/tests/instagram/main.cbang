@@ -32,10 +32,19 @@ module Test {
         return false;
     }
 
+    // The lines of a request's head stand as Bun has them: what is its own after what it was given.
+    int odd; int heads;
+    void head(Http@ h) {
+        if (try h.ask_n == 0) { return; }
+        heads++; bool post = try Bytes::is(h.ask, 0, 5, "POST ");
+        bool right = try Bytes::has(h.ask, h.ask_n, post ? ".com\r\nAccept-Encoding: gzip\r\nContent-Length: " : ".com\r\nAccept-Encoding: gzip\r\n\r\n");
+        if (!right || !(try Bytes::has(h.ask, h.ask_n, "\r\nConnection: keep-alive\r\nHost: www.instagram.com\r\n") || try Bytes::has(h.ask, h.ask_n, "\r\nConnection: keep-alive\r\nAccept: */*\r\nHost: static.cdninstagram.com\r\n"))) { odd++; }
+    }
+
     Download@ film; int sent_at; int closest = 1000000;
     pub void step() {
         int s = Look::stage;
-        if (IgWire::last != sent_at) { if (sent_at != 0 && IgWire::last - sent_at < closest) { closest = IgWire::last - sent_at; } sent_at = IgWire::last; }
+        if (IgWire::last != sent_at) { if (sent_at != 0 && IgWire::last - sent_at < closest) { closest = IgWire::last - sent_at; } sent_at = IgWire::last; for (int i = 0; i < len(IgWire::lines); i++) { Http@ h = try IgWire::lines[i].h; if (alive(h)) { try head(h); } } }
         if (s == 0) {
             if (try Look::first()) { Look::patience = 25000; Side::touched++; App::members_open = false; }
             if (!(try quiet()) || try chat("Request · Sam Rivera") == null) { return; }
@@ -247,6 +256,7 @@ module Test {
             try file_remove(film.path);
             try Look::check(try album(), "two pictures of an album side by side");
             try Look::check(closest >= 250, "never two questions at once");
+            try Look::check(heads > 20 && odd == 0, "the lines of every head in their order");
             try Look::done();
         }
     }

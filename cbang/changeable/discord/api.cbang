@@ -71,7 +71,10 @@ module Agent {
     // The headers to get a picture or a file with, for who its server is to take us for. Returns where they end.
     pub int for_file(byte[] dst, const byte[] host, const byte[] accept) {
         int n = try Bytes::length(host);
-        if (try ends(host, n, ".cdninstagram.com") || try ends(host, n, ".fbcdn.net")) { return try Bytes::put(dst, 0, "User-Agent: Bun/1.4.4\nAccept: */*\n"); }       // as the client before this one
+        if (try ends(host, n, ".cdninstagram.com") || try ends(host, n, ".fbcdn.net")) {       // as the client before this one
+            n = try Bytes::put(dst, 0, "Connection: keep-alive\nUser-Agent: Bun/1.4.4\nAccept: */*\nHost: "); n = try Bytes::put(dst, n, host);
+            return try Bytes::put(dst, n, "\nAccept-Encoding: gzip\n");
+        }
         int at = 0;
         if (len(accept) > 0) { at = try Bytes::put(dst, 0, "Accept: "); at = try Bytes::put(dst, at, accept); at = try Bytes::put(dst, at, "\n"); }
         at = try Bytes::put(dst, at, "User-Agent: ");

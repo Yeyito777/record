@@ -24,7 +24,7 @@ struct IgLine { Http@ h; int host; IgCall@ call; int got; int sent; int size; in
 
 module IgWire {
     const int LINES = 3;
-    IgLine lines[LINES]; pub byte bodies[LINES][4194304]; byte asks[LINES][262144];
+    pub IgLine lines[LINES]; pub byte bodies[LINES][4194304]; byte asks[LINES][262144];
     pub Json1 list[400000]; JsonReader@ reader;
     byte headers[24576]; byte path[2048]; byte host[64]; byte raw[131072]; byte why[256];
     long asked; pub int last; bool begun;       // last: when the last one was sent
@@ -185,7 +185,6 @@ module IgWire {
             while (from < m && try raw[from] != '/') { from++; }
             try Bytes::move(path, 0, raw, from, m - from);
             to = try Bytes::put(headers, 0, "User-Agent: "); to = try agent(to);
-            to = try Bytes::put(headers, to, "Accept: */*\n");
         } else {
             to = try Bytes::put(headers, to, k == IG_PAGE ? "Accept: text/html,application/xhtml+xml\n" : k == IG_SCRIPTS ? "Accept: text/html\n" : "Accept: */*\n");
             if (try question(k)) { to = try Bytes::put(headers, to, "Content-Type: application/x-www-form-urlencoded\n"); }
@@ -208,8 +207,10 @@ module IgWire {
                 }
             }
         }
-        try Bytes::put(headers, to, "Connection: keep-alive\n");
-        if (!alive(try lines[i].h)) { try lines[i].h = try Hosts::open(k == IG_SCRIPT ? "static.cdninstagram.com" : "www.instagram.com"); try lines[i].host = k == IG_SCRIPT ? 1 : 0; try lines[i].used = false; }
+        fill(host, 0); copy(host, k == IG_SCRIPT ? "static.cdninstagram.com" : "www.instagram.com");
+        to = try Bytes::put(headers, to, k == IG_SCRIPT ? "Connection: keep-alive\nAccept: */*\nHost: " : "Connection: keep-alive\nHost: ");
+        to = try Bytes::put(headers, to, host); try Bytes::put(headers, to, "\nAccept-Encoding: gzip\n");
+        if (!alive(try lines[i].h)) { try lines[i].h = try Hosts::open(host); try lines[i].host = k == IG_SCRIPT ? 1 : 0; try lines[i].used = false; }
         try Web::start(try lines[i].h, n >= 0 ? "POST" : "GET", path, headers, n);
         IgLine l = try lines[i];
         l.call = c; l.got = 0; l.sent = 0; l.size = n; l.since = time_ms(); l.here = false;
@@ -538,7 +539,7 @@ module IgDocs {
             at = try Bytes::put(text, at, more ? ",\"" : "\""); at = try name(try one(k), text, at); at = try Bytes::put(text, at, "\":\""); at = try Bytes::put_number(text, at, try numbers[k]); at = try Bytes::put(text, at, "\"");
             more = true;
         }
-        try file_write_later("instagram/doc-ids.json", text, try Bytes::put(text, at, "}}"));
+        try System::write("instagram/doc-ids.json", text, try Bytes::put(text, at, "}}"));
     }
     void learn(const byte[] src, int at, int n, long number_of) {
         byte called[64];

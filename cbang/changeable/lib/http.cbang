@@ -60,15 +60,18 @@ module Web {
     void failed(Http@ h, Error why) { try h.state = HTTP_FAILED; try h.why = why; try h.again = false; }
 
     // Begins a request. headers is any number of "Name: value\n"; size is of the body, -1 for a request without one.
+    // Host and Accept-Encoding come first, unless Host is among them: then they are all there is, in their order.
     pub void start(Http@ h, const byte[] method, const byte[] path, const byte[] headers, long size) {
         if (try Bytes::length(path) + try Bytes::length(headers) > HTTP_HEAD_MAX - 2000) { fail TooBig; }
         try may_ask(h);
         int at = try Bytes::put(h.ask, 0, method);
         at = try Bytes::put(h.ask, at, " ");
         at = try Bytes::put(h.ask, at, path);
-        at = try Bytes::put_lines(h.ask, at, " HTTP/1.1\nHost: ");
-        at = try Bytes::put(h.ask, at, h.host);
-        at = try Bytes::put_lines(h.ask, at, "\nAccept-Encoding: gzip\n");
+        at = try Bytes::put_lines(h.ask, at, " HTTP/1.1\n");
+        if (!(try Bytes::has(headers, try Bytes::length(headers), "\nHost: "))) {
+            at = try Bytes::put(h.ask, at, "Host: "); at = try Bytes::put(h.ask, at, h.host);
+            at = try Bytes::put_lines(h.ask, at, "\nAccept-Encoding: gzip\n");
+        }
         at = try Bytes::put_lines(h.ask, at, headers);
         if (size >= 0) {
             at = try Bytes::put(h.ask, at, "Content-Length: ");
