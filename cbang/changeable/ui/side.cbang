@@ -191,7 +191,8 @@ module Side {
     void voice(int y, int col, int end, Row r, int n, Pen p) {
         Voice@ v = r.voice;
         if (try v.streaming) {
-            Pen badge = try Theme::on(Theme::badge_text, Theme::badge); badge.attr = Screen::BOLD; badge.tag = p.tag;
+            Hit live; live.kind = HIT_SIDE; live.what = ON_LIVE; live.hand = true;
+            Pen badge = try Theme::on(Theme::badge_text, Theme::badge); badge.attr = Screen::BOLD; badge.tag = try Hits::tag(live);
             end -= 4; try Screen::say(y, end, "LIVE", badge); end--;
         }
         if (try v.video) { end -= 2; try Screen::say(y, end, "📷", p); end--; }
@@ -712,8 +713,8 @@ module Side {
             case 'p': Row r = try SideRows::here(); if (r.kind == ROW_CHANNEL && r.place == SideRows::HOME) { try Folders::pin(r.id); }
             case 'm': try Actions::mute(try SideRows::here());
             case ';': marking = false; try Actions::open_for(try SideRows::here());
-            case '+', '=': Row r = try SideRows::here(); if (r.kind == ROW_VOICE) { try Calls::louder(try r.voice.user, 10); }
-            case '-': Row r = try SideRows::here(); if (r.kind == ROW_VOICE) { try Calls::louder(try r.voice.user, -10); }
+            case '+', '=': Row r = try SideRows::here(); if (r.kind == ROW_VOICE) { try Calls::louder(try r.voice.user, false, 10); }
+            case '-': Row r = try SideRows::here(); if (r.kind == ROW_VOICE) { try Calls::louder(try r.voice.user, false, -10); }
             case 'i': try Prompt::focus(false);
             case 'a': try Prompt::focus(true);
         }
@@ -733,6 +734,9 @@ module Side {
         if (e.row < 2 || e.row >= 2 + tall || !(try SideRows::stop(i))) { try App::redraw(); return; }
         if (e.act == MOUSE_RELEASE) { return; }
         if (i != SideRows::at || e.act == MOUSE_WHEEL) { try SideRows::pick(i); try App::redraw(); }
-        if (e.act == MOUSE_PRESS && e.button == 0) { try act(); try App::redraw(); }
+        if (e.act != MOUSE_PRESS || e.button != 0) { return; }
+        Row r = try SideRows::here();
+        if (h.what == ON_LIVE && r.kind == ROW_VOICE) { try Calls::watch(try r.voice.user); } else { try act(); }
+        try App::redraw();
     }
 }

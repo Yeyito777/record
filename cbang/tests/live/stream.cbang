@@ -1,5 +1,7 @@
 // What stands for discord/stream.cbang here: it has the same shape, and gives a file as if it came live.
+enum StreamState { STREAM_OFF, STREAM_ON }
 module Stream {
+    pub StreamState state = STREAM_ON;
     pub bool on; pub User@ who; pub int width; pub int height;
     pub byte unit[2097152]; pub int n; pub bool key; pub bool gap; pub long at;
     pub bool paused; pub bool joining;

@@ -1,7 +1,8 @@
 // The call on screen: a block in the status line, who is in it below the sidebar, the
 // commands, and what is set for how loud everybody is. What goes on is in Phone and Sound.
 
-const int ON_CALL_PLACE = 0; const int ON_CALL_MUTE = 1; const int ON_CALL_DEAF = 2; const int ON_CALL_LEAVE = 3; const int ON_CALL_ANSWER = 4; const int ON_CALL_DECLINE = 5;
+const int ON_CALL_PLACE = 0; const int ON_CALL_MUTE = 1; const int ON_CALL_DEAF = 2; const int ON_CALL_LEAVE = 3; const int ON_CALL_ANSWER = 4; const int ON_CALL_DECLINE = 5; const int ON_CALL_STREAM = 6; const int ON_CALL_CLOSE = 7;
+const int ON_LIVE = -2;            // the mark beside somebody who shows their screen, in the sidebar and among those in the call
 
 module Calls {
     // Starts what is meant by a channel that was chosen for a call: a direct message is opened too.
@@ -32,12 +33,17 @@ module Calls {
         try Phone::set_muted(!Sound::muted);
     }
 
-    pub void louder(User@ u, int by) {
+    // stream: the sound of what they show, which has a loudness of its own.
+    pub void louder(User@ u, bool stream, int by) {
         if (u == Model::me) { return; }
-        int p = try Sound::percent(try u.id) + by;
-        try Sound::set_percent(try u.id, p < 0 ? 0 : p > 200 ? 200 : p);
+        long id = stream ? -try u.id : try u.id;
+        int p = try Sound::percent(id) + by;
+        try Sound::set_percent(id, p < 0 ? 0 : p > 200 ? 200 : p);
         try CallSettings::stir();
     }
+
+    // Shows somebody's stream, or no more if it is the one we watch.
+    pub void watch(User@ u) { if (Stream::on && Stream::who == u) { try Stream::stop(); } else { try Stream::watch(u); } }
 
     pub void clicked(Input e, Hit h) {
         if (e.act != MOUSE_PRESS || e.button != 0) { return; }
@@ -49,6 +55,8 @@ module Calls {
             case ON_CALL_LEAVE: try Phone::leave();
             case ON_CALL_ANSWER: if (rings != null) { try start(rings); }
             case ON_CALL_DECLINE: if (rings != null) { try Phone::decline(rings); }
+            case ON_CALL_STREAM: if (try LiveView::shown()) { try LiveView::leave(); } else { try LiveView::back(); }
+            case ON_CALL_CLOSE: try Stream::stop();
         }
         try App::redraw();
     }
@@ -126,6 +134,28 @@ module RingBlock : Blocks(31) {
     }
 }
 
+// The stream that we watch: choosing it shows it in the chat's place, and the messages again.
+module StreamBlock : Blocks(32) {
+    byte words[512];
+    int text() {
+        int n = try Bytes::put(words, 0, Stream::paused ? "❚❚ " : "▶ "); int from = n;
+        n = try Model::name_in(Phone::guild, Stream::who, words, n, 200);
+        return try Width::fit(words, from, n, 28);
+    }
+    bool slow() { return Stream::joining || Stream::state != STREAM_ON; }
+    int width() { return !Stream::on || !alive(Stream::who) ? 0 : 2 + try Width::of(words, 0, try text()) + (try slow() ? 2 : 0) + 6; }
+    int weight() { return 25; }
+    void draw(int row, int col, int w) {
+        int n = try text();
+        Hit h; h.kind = HIT_STATUS; h.hand = true; h.what = ON_CALL_STREAM;
+        Pen p = try Theme::ink(try LiveView::shown() ? Theme::accent : Theme::text); p.tag = try Hits::tag(h);
+        col = try Screen::text(row, col + 2, words, 0, n, p);
+        if (try slow()) { try App::spinner(row, col + 1, try Theme::ink(Theme::muted)); col += 2; }
+        p = try Theme::ink(Theme::wrong); h.what = ON_CALL_CLOSE; p.tag = try Hits::tag(h);
+        try Screen::say(row, col + 2, "Stop", p);
+    }
+}
+
 // ---- who is in the call: the lowest rows of the sidebar ----
 
 module CallPeople {
@@ -191,7 +221,8 @@ module CallPeople {
         if (alive(q)) { try Pictures::place(q, y, x + 1, 1, 2, false); }
         int end = x + w;
         if (try v.streaming) {
-            Pen badge = try Theme::on(Theme::badge_text, Theme::badge); badge.attr = Screen::BOLD; badge.tag = p.tag;
+            Hit live = h; live.what = ON_LIVE;
+            Pen badge = try Theme::on(Theme::badge_text, Theme::badge); badge.attr = Screen::BOLD; badge.tag = try Hits::tag(live);
             end -= 4; try Screen::say(y, end, "LIVE", badge); end--;
         }
         if (try v.video) { end -= 2; try Screen::say(y, end, "📷", p); end--; }
@@ -204,10 +235,11 @@ module CallPeople {
     }
 
     pub void mouse(Input e, Hit h) {
-        if (h.kind != HIT_SIDE || h.what != -1 || h.n < 0 || h.n >= len(list) || !alive(try list[h.n])) { return; }
+        if (h.kind != HIT_SIDE || (h.what != -1 && h.what != ON_LIVE) || h.n < 0 || h.n >= len(list) || !alive(try list[h.n])) { return; }
         Voice@ v = try list[h.n];
-        if (e.act == MOUSE_WHEEL && (e.button == 1 || e.button == -1)) { try Calls::louder(try v.user, e.button * -5); try App::redraw(); return; }
+        if (e.act == MOUSE_WHEEL && (e.button == 1 || e.button == -1)) { try Calls::louder(try v.user, false, e.button * -5); try App::redraw(); return; }
         if (e.act != MOUSE_PRESS) { return; }
+        if (h.what == ON_LIVE && e.button == 0) { try Calls::watch(try v.user); try App::redraw(); return; }
         Row r; r.kind = ROW_VOICE; r.id = try v.user.id; r.guild = try v.guild; r.channel = try v.channel; r.voice = v; r.place = r.guild == null ? SideRows::HOME : try r.guild.id;
         try Actions::open_at(r, e.row);
         try App::redraw();
@@ -281,7 +313,9 @@ module CallSettings {
             int one = try Json::first(list, 1);
             while (one != 0) {
                 Json1 j = try list[one]; long id = 0;
-                for (int i = 0; i < j.key_n; i++) { id = id * 10 + try text[j.key_at + i] - '0'; }
+                bool less = j.key_n > 0 && try text[j.key_at] == '-';               // of a stream
+                for (int i = less ? 1 : 0; i < j.key_n; i++) { id = id * 10 + try text[j.key_at + i] - '0'; }
+                if (less) { id = -id; }
                 if (j.kind == JSON_NUMBER) { try Sound::set_percent(id, try Json::number(list, text, one)); }
                 one = j.next;
             }
@@ -356,6 +390,45 @@ module HangupCommand : Commands(103) {
         if (n > 0) { try Typed::usage("Usage: /hangup"); return; }
         if (Phone::state == PHONE_OFF) { try App::tell("No active call.", TONE_MUTED); return; }
         try Phone::leave();
+    }
+}
+
+module WatchCommand : Commands(102) {
+    byte some[512];
+    void name(byte[] dst) { copy(dst, "watch"); }
+    void about(byte[] dst) { copy(dst, "Watch another user's stream in the current call"); }
+
+    bool here(Voice@ v) { return try v.streaming && try v.user != Model::me && Phone::state != PHONE_OFF && try v.channel == Phone::channel; }
+    int words(byte[] dst) {
+        int n = 0;
+        for (Voice@ v in Voice) { if (try here(v) && n + 400 < len(dst)) { n = try Model::name_in(Phone::guild, try v.user, dst, n, 300); n = try Bytes::put(dst, n, "\t\n"); } }
+        return n;
+    }
+
+    // Whether somebody is meant by it: their number, a mention of them, or some of their name.
+    bool meant(User@ u, const byte[] rest, int n) {
+        long id = 0; bool digits = n > 0;
+        for (int i = 0; i < n && digits; i++) {
+            int c = try rest[i];
+            if (c >= '0' && c <= '9') { id = id * 10 + c - '0'; } else if (c != '<' && c != '>' && c != '@' && c != '!') { digits = false; }
+        }
+        if (digits && id == try u.id) { return true; }
+        int k = try Model::name_in(Phone::guild, u, some, 0, 400);
+        try Bytes::move(some, k, rest, 0, n);
+        try Names::small(some, k + n);
+        for (int i = 0; i + n <= k; i++) { if (try Bytes::same(some, i, some, k, n)) { return true; } }
+        return false;
+    }
+
+    void run(const byte[] rest, int n) {
+        if (n > 100) { try Typed::usage("Usage: /watch [user]"); return; }
+        if (Phone::state == PHONE_OFF) { try App::tell("Join a call before using /watch.", TONE_WARNING); return; }
+        if (n == 0 && Stream::on) { try Stream::stop(); return; }
+        User@ one = null; int many = 0;
+        for (Voice@ v in Voice) { if (try here(v) && (n == 0 || try meant(try v.user, rest, n))) { one = try v.user; many++; } }
+        if (many > 1) { try App::tell("Several people are streaming: say whom to watch.", TONE_WARNING); return; }
+        if (many == 0) { try App::tell(n == 0 ? "No active streams found in this call yet." : "Nobody of that name is streaming in this call.", TONE_WARNING); return; }
+        try Calls::watch(one);
     }
 }
 

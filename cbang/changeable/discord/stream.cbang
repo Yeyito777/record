@@ -123,23 +123,29 @@ module Stream {
 
     int sound_stamp; long sound_time; bool has_sound;       // of the newest sound, by its own clock, in µs
     int film_stamp; long film_time; bool has_film;
-    long sound_base; long film_base;                        // how much later than by that clock the quickest packets came
-    int based_at;
+    // How much later than by that clock the quickest packets came: of those since a moment ago, and of those before,
+    // so that a wrong one does not count for long.
+    long sound_base; long film_base; long sound_new; long film_new; int based_at;
 
     void sound_came(int stamp, int now) {
-        if (!has_sound) { has_sound = true; sound_time = 0; sound_base = (long)now * 1000L; }
+        if (!has_sound) { has_sound = true; sound_time = 0; sound_base = (long)now * 1000L; sound_new = sound_base; }
         else { sound_time += (long)(stamp - sound_stamp) * 1000L / 48; }
         sound_stamp = stamp;
         long late = (long)now * 1000L - sound_time;
         if (late < sound_base) { sound_base = late; }
+        if (late < sound_new) { sound_new = late; }
     }
     void film_came(int stamp, int now) {
-        if (!has_film) { has_film = true; film_time = 0; film_base = (long)now * 1000L; }
+        if (!has_film) { has_film = true; film_time = 0; film_base = (long)now * 1000L; film_new = film_base; based_at = now; }
         else { film_time += (long)(stamp - film_stamp) * 100L / 9; }
         film_stamp = stamp;
         long late = (long)now * 1000L - film_time;
         if (late < film_base) { film_base = late; }
-        if (now - based_at >= 1000) { based_at = now; sound_base += 100; film_base += 100; }        // no two clocks agree
+        if (late < film_new) { film_new = late; }
+        if (now - based_at < 5000) { return; }
+        based_at = now;
+        film_base = film_new; film_new = late;
+        if (has_sound) { sound_base = sound_new; sound_new = (long)now * 1000L - sound_time; }
     }
 
     // Which moment the speakers play, as `at` counts; -1 if there is no sound.
@@ -159,7 +165,7 @@ module Stream {
 
     // The next picture. Only those are given that can be decoded after the ones before: after a loss, the next is a key picture.
     pub bool next() {
-        if (!on || state != STREAM_ON) { return false; }
+        if (!on || state != STREAM_ON || !(try Dave::opens(STREAM_LINE, try who.id))) { return false; }
         while (try Frames::take(unit, time_ms())) {
             n = try Dave::open(STREAM_LINE, try who.id, unit, 0, Frames::n);
             if (n <= 0) { bad++; try Frames::renew(); continue; }

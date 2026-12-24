@@ -74,6 +74,13 @@ module Dave {
         }
     }
 
+    // Whether what this user sends can be opened. While we are being let into the group it cannot.
+    pub bool opens(int k, long user) {
+        if (try line[k].plain) { return true; }
+        for (Ratchet@ r in Ratchet) { if (try r.line == k && try r.user == user) { return true; } }
+        return false;
+    }
+
     // From now on we send with the newest secrets.
     void ours(int k) {
         try line[k].ready = false;

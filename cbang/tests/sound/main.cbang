@@ -8,11 +8,11 @@ module Test {
     void check(bool ok, const byte[] what) { if (ok) { good++; } else { bad++; print("WRONG:", what); } }
 
     // The line's properties, and what came of it.
-    int delay; int uneven; int loses; int stall; bool still; int skew; bool restarts; int speakers;
+    int delay; int uneven; int loses; int stall; int stalls_to; bool still; int skew; bool restarts; int speakers;
     int heard; int gaps; float jump; int first; int spurts; float loudest; int calls;
     int lost; int dry; int skipped; int late;
 
-    void line() { delay = 30; uneven = 0; loses = 0; stall = 0; still = false; skew = 0; restarts = false; speakers = 1; }
+    void line() { delay = 30; uneven = 0; loses = 0; stall = 0; stalls_to = 1000000; still = false; skew = 0; restarts = false; speakers = 1; }
 
     // Speaks for `talk` ms, is silent for `rest` ms, and so on, for so many seconds.
     int talk; int rest; int seq; int stamp; float before; int began; bool sounding; int ssrc; int next_us; int now; int until;
@@ -48,7 +48,7 @@ module Test {
                         if (try random(100) >= loses) {
                             Sent@ s = try new Sent;
                             try s.at = 1000 + at + delay + (uneven > 0 ? try random(uneven) : 0); try s.seq = seq & 0xffff; try s.stamp = stamp; try s.n = n; try s.ssrc = ssrc + who;
-                            if (stall > 0 && at % 3000 > 2600 && at % 3000 < 2600 + stall) { try s.at = 1000 + at - at % 3000 + 2600 + stall + delay; }
+                            if (stall > 0 && at < stalls_to && at % 3000 > 2600 && at % 3000 < 2600 + stall) { try s.at = 1000 + at - at % 3000 + 2600 + stall + delay; }
                             try Bytes::move(s.data, 0, opus, 0, n);
                         }
                     }
@@ -99,7 +99,8 @@ module Test {
             case 5: restarts = true; try run(1500, 1000, 20);
             case 6: skew = 20; try run(100000, 0, 60);
             case 7: skew = -20; try run(100000, 0, 60);
-            case 8: speakers = 3; try Sound::ignore(101, true); try Sound::set_percent(102, 50); try run(2000, 500, 10);
+            case 8: stall = 300; stalls_to = 12000; try run(100000, 0, 40);
+            case 9: speakers = 3; try Sound::ignore(101, true); try Sound::set_percent(102, 50); try run(2000, 500, 10);
             default: print("sound:", good, "right,", bad, "wrong"); quit();
         }
     }
@@ -114,12 +115,13 @@ module Test {
             case 0: try must("a good line", 15900, 0, 60); try check(lost + dry + skipped + late == 0, "a good line needs no help");
             case 1: try must("an uneven one", 31800, 0, 140);
             case 2: try must("one that loses packets", 31800, 0, 100); try check(lost > 50, "what was lost");
-            case 3: try must("one that stalls", 39500, 1, 0); try check(skipped > 0, "waiting less again afterwards");
+            case 3: try must("one that stalls", 39500, 1, 0);
             case 4: try must("stamps that stand still", 11900, 0, 60);
             case 5: try must("one who begins anew", 11900, 0, 60);
             case 6: try must("a clock that is fast", 59900, 0, 0);
             case 7: try must("a clock that is slow", 59900, 0, 0);
-            case 8: jump = 0; try must("three at once", 7900, 0, 60); try check(loudest > 0.38 && loudest < 0.46, "one is not heard, and one half as loud");
+            case 8: try must("one that stalled", 39500, 1, 0); try check(skipped >= 10, "waiting less again afterwards");
+            case 9: jump = 0; try must("three at once", 7900, 0, 60); try check(loudest > 0.38 && loudest < 0.46, "one is not heard, and one half as loud");
         }
     }
 }

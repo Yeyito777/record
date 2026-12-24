@@ -51,7 +51,7 @@ export class Stream {
   loses = 0; swaps = 0; paused = false;
   /** What was asked of us; pictures sent. */
   keys = 0; repeats = 0; reports = 0; pictures = 0; lost = 0; wrong: string[] = [];
-  private seq = 65400; private seq2 = 100; private at = 0; private begun = 0; private wantKey = true; private ready = false; private readonly base = 0xfffff000;
+  private seq = 65400; private seq2 = 100; private at = 0; private place = 0; private begun = 0; private wantKey = true; private ready = false; private readonly base = 0xfffff000;
   private readonly kept = new Map<number, { body: Buffer; stamp: number; end: boolean }>();
   private queue: Buffer[] = []; private late: Buffer[] = [];
   private timers: Array<ReturnType<typeof setInterval>> = [];
@@ -91,11 +91,11 @@ export class Stream {
   private step(): void {
     if (!this.ready || this.paused || !this.server.back) return;
     const due = Math.floor((performance.now() - this.begun) * this.clip.rate / 1000);
-    if (due - this.at > this.clip.rate) { this.at = due - 1; this.wantKey = true; }           // this computer was busy
+    if (due - this.at > this.clip.rate) { this.place = (this.place + due - 1 - this.at) % this.clip.units.length; this.at = due - 1; this.wantKey = true; }           // this computer was busy
     while (this.at < due) {
-      let i = this.at % this.clip.units.length;
-      if (this.wantKey) { while (!this.clip.units[i]!.key) { this.at++; i = this.at % this.clip.units.length; } this.wantKey = false; }
-      const { data } = this.clip.units[i]!;
+      const { units } = this.clip;
+      if (this.wantKey) { while (!units[this.place]!.key) this.place = (this.place + 1) % units.length; this.wantKey = false; }
+      const { data } = units[this.place]!; this.place = (this.place + 1) % units.length;
       const stamp = (this.base + Math.round(this.at * 90000 / this.clip.rate)) >>> 0;
       this.at++; this.pictures++;
       const frame: Buffer = this.server.version ? this.owner.dave.encrypt(davey.MediaType.VIDEO, davey.Codec.H264, data) : data;

@@ -375,6 +375,7 @@ module Rtc {
         while (true) {
             int size = udp_recv(try line[k].sock, part) catch { return false; }
             if (size < 0) { return false; }
+            if (udp_from(try line[k].sock) != try line[k].there) { continue; }         // a stranger
             if (size == 74 && try Bytes::get16(part, 0) == 2) { if (try line[k].state == RTC_FINDING) { try found(k); } continue; }
             if (size < 32 || !(try line[k].keyed) || (try part[0] >> 6) != 2) { continue; }
             int second = try part[1];

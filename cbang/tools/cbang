@@ -1,6 +1,3 @@
 #!/bin/sh
-# C! as dc needs it. Calls need floor level 28 (Opus, the microphone), which until it is on main
-# is built in the checkout cbang-dc. CBANG names another.
-d="$HOME/Workspace/active-development"
-[ -n "$CBANG" ] || for CBANG in "$d/cbang-dc/cbang" "$d/cbang/cbang"; do [ ! -x "$CBANG" ] || break; done
-exec "$CBANG" "$@"
+# C! as dc needs it: floor level 29 (Opus, the microphone). CBANG names another.
+exec "${CBANG:-$HOME/Workspace/active-development/cbang/cbang}" "$@"

@@ -16,7 +16,8 @@ struct Talker {
     byte held[HELD][1400]; int size[HELD]; int seqs[HELD]; int stamps[HELD];        // size 0: none
     bool playing; int next; int newest; int stamp;      // next: the number whose turn it is; stamp: of the last one played
     bool some; int first_at;                            // the packets that wait since then are to be played
-    int count; int base; float late;                    // how late packets are, in samples; base is of the quickest
+    int count; int base; int late;                      // how late packets are, in samples; base is of the quickest
+    int tops[4]; int tops_at;                           // the latest one of these 4 s, of the 4 s before, ...
     int missing; bool ended;                            // in a row; the last one said that it is silent from now on
     int least; int looked;                              // the fewest that waited over the last packets
     float pcm[11520]; int at; int n;                    // decoded pairs that are still to be mixed
@@ -87,7 +88,11 @@ module Sound {
         if (try t.size[slot] > 0 && try t.seqs[slot] == seq) { return; }        // came twice
         if (!(try t.some)) {
             try t.some = true; try t.first_at = now;
-            if (!(try t.playing)) { try t.newest = seq; try t.base = now * 48 - stamp; }
+            if (!(try t.playing)) {
+                int over = now * 48 - stamp - try t.base;   // if they had not said that they are done, the line was held up for so long
+                try t.newest = seq;
+                if (try t.ended || over < 0 || over > 19200) { try t.base = now * 48 - stamp; }
+            }
         }
         try Bytes::move(t.held[slot], 0, opus, 0, n);
         try t.size[slot] = n; try t.seqs[slot] = seq; try t.stamps[slot] = stamp;
@@ -95,18 +100,29 @@ module Sound {
         try later(t, stamp, now);
     }
 
-    // Learns how late packets can be. It forgets slowly: in 14 s half of it.
+    // Learns how late packets can be: as late as in the last 4 to 8 s, or as in two of the last four times 4 s. So a line
+    // that stalls again and again is waited for, and what held it up once is soon forgotten.
     void later(Talker@ t, int stamp, int now) {
         int over = now * 48 - stamp - try t.base;
         try t.count += 1;
         if (over < 0) { try t.base += over; over = 0; }
         else if ((try t.count & 7) == 0) { try t.base += 1; }                   // no two clocks agree
         if (over > 48000) { return; }                                           // a pause, not lateness
-        float was = try t.late * 0.999;
-        try t.late = over > was ? over : was;
+        if (now - try t.tops_at > 4000) {
+            for (int i = 3; i > 0; i--) { try t.tops[i] = try t.tops[i - 1]; }
+            try t.tops[0] = 0; try t.tops_at = now;
+        }
+        if (over > try t.tops[0]) { try t.tops[0] = over; }
+        int most = 0; int second = 0;
+        for (int i = 0; i < 4; i++) {
+            int top = try t.tops[i];
+            if (top > most) { second = most; most = top; } else if (top > second) { second = top; }
+        }
+        for (int i = 0; i < 2; i++) { if (try t.tops[i] > second) { second = try t.tops[i]; } }
+        try t.late = second;
     }
 
-    int wait(Talker@ t) { int w = (int)(try t.late) + 960; return w < 1920 ? 1920 : w > 11520 ? 11520 : w; }     // samples
+    int wait(Talker@ t) { int w = try t.late + 960; return w < 1920 ? 1920 : w > 11520 ? 11520 : w; }     // samples
 
     int waiting(Talker@ t) { int n = 0; for (int i = 0; i < HELD; i++) { if (try t.size[i] > 0) { n++; } } return n; }
 
@@ -159,7 +175,6 @@ module Sound {
                 try t.playing = false; try t.some = false;
                 return false;
             }
-            try t.late += 960;                          // next time we wait longer
         } else {
             lost++;
             try t.next = (next + 1) & 0xffff; try t.stamp += 960;
@@ -170,13 +185,16 @@ module Sound {
         return true;
     }
 
-    // If for two seconds more was waiting than need be, leaves 20 ms out, so that what is said is heard sooner.
+    // If for two seconds more was waiting than need be, leaves 20 ms out, so that what is said is heard sooner; if it
+    // is much more, after 200 ms already: a tenth faster until it has caught up.
     void hurry(Talker@ t) {
         int there = try waiting(t);
         if (there < try t.least) { try t.least = there; }
         try t.looked += 1;
-        if (try t.looked < 100) { return; }
-        bool much = try t.least * 960 > try wait(t) + 960;
+        int need = try t.late + 960;                         // on a line that stalls, more than a first word may wait
+        int over = try t.least * 960 - (need < 1920 ? 1920 : need > 19200 ? 19200 : need);
+        if (try t.looked < (over > 4800 ? 10 : 100)) { return; }
+        bool much = over > 960;
         try t.least = HELD; try t.looked = 0;
         int next = try t.next; int slot = next & (HELD - 1);
         if (!much || try t.size[slot] == 0 || try t.seqs[slot] != next) { return; }

@@ -6,6 +6,7 @@ module Test {
     int which; long was_at; int got; int gaps; int wrong; int behind; bool synced;     // which: the unit of the clip that came last
 
     void type(const byte[] what) { try Prompt::focus(false); try Look::press(what, 0); try Look::tap(Keys::ENTER, 0); }
+    void click(const byte[] what) { int at = try Look::find(what); if (at < 0) { print("nothing to click:", what); fail NotFound; } try Look::click(at / 1000, at % 1000); }
     int start_of(int i) { return 4 + many * 4 + (i == 0 ? 0 : try get_int(clip, i * 4)); }
     int size_of(int i) { return try get_int(clip, 4 + i * 4) - (i == 0 ? 0 : try get_int(clip, i * 4)); }
     bool is_unit(int i) { return Stream::n == try size_of(i) && try Bytes::same(Stream::unit, 0, clip, try start_of(i), Stream::n); }
@@ -13,7 +14,7 @@ module Test {
     pub void look() {
         while (try Stream::next()) {
             int step = (int)((Stream::at - was_at + 16666) / 33333);
-            if (step < 0) { synced = false; }              // another server, where time begins anew
+            if (step < 0 || Stream::key) { synced = false; }              // another server, where time begins anew; or they went to a key picture for us
             if (Stream::gap) { gaps++; if (!Stream::key) { wrong++; print("WRONG: a gap without a key picture"); } }
             else if (step != 1 && !Stream::key) { wrong++; print("WRONG:", step, "pictures on, and no gap"); }
             if (!synced) { which = -1; for (int i = 0; i < many && which < 0; i++) { if (try is_unit(i)) { which = i; } } synced = which >= 0; }
@@ -41,7 +42,7 @@ module Test {
         got = 0; gaps = 0; if (s < 3) { behind = 1000; }
         if (s == 0) { many = 0; size = try asset_read("clip.bin", clip); many = try get_int(clip, 0); try Shortcuts::to(FOCUS_SIDE); try Look::press("gg/lounge", 0); try Look::tap(Keys::ENTER, 0); try Look::tap(Keys::ENTER, 0); }
         if (s == 1) { try Look::trick("shows"); }
-        if (s == 2) { them = try theirs.user; try Stream::watch(them); }
+        if (s == 2) { them = try theirs.user; try type("/watch"); }
         if (s == 3) { try ask(); }
         if (s == 4) { try Look::trick("leaky"); }
         if (s == 5) { try ask(); }
@@ -52,9 +53,10 @@ module Test {
         if (s == 10) { try Stream::want_key(); }
         if (s == 11) { try Look::trick("shuts"); }
         if (s == 12) { try Look::trick("shows"); }
-        if (s == 13) { try Stream::watch(them); }
-        if (s == 14) { try Stream::stop(); }
+        if (s == 13) { try Look::click(Screen::rows - 1, 8); }          // the last of those in the call
+        if (s == 14) { try click("Stop"); }
         if (s == 15) { try ask(); }
+        if (s == 16) { try click("LIVE"); }
     }
 
     bool right(int s) {
@@ -69,6 +71,7 @@ module Test {
             if (got < 100) { return false; }
             if (behind == 1000 && time_ms() - Look::since < 7000) { return false; }          // they are silent for a moment
             try Look::check(gaps == 1 && !Stream::joining && Stream::on, "it is shown from a key picture on");
+            try Look::check(try Look::shows("▶ Tobias") && try Look::shows("Stop"), "the stream in the status line");
             try Look::check(Stream::width == 640 && Stream::height == 360, "its size");
             try Look::check(behind > -40 && behind < 400, "sound and pictures are of the same time"); print("  the sound is", behind, "ms behind");
         }
@@ -92,11 +95,17 @@ module Test {
         if (s == 10) { if (got < 10 || gaps == 0) { return false; } try Look::check(true, "a key picture for whoever shows them anew"); }
         if (s == 11) { if (Stream::on) { return false; } try Look::check(try Look::shows(" stopped streaming.") && try Rtc::state(STREAM_LINE) == RTC_OFF && Phone::state == PHONE_ON, "it is over"); }
         if (s == 12) { return try theirs.streaming; }
-        if (s == 13) { if (got < 10) { return false; } try Look::check(gaps == 1, "watched again"); }
+        if (s == 13) {
+            if (try Look::shows("▸ Mute")) { try Look::check(try Look::shows("Watch Stream"), "the menu of whoever shows their screen"); try Look::press("jj", 0); try Look::tap(Keys::ENTER, 0); }
+            if (got < 10) { return false; } try Look::check(gaps == 1, "watched again"); }
         if (s == 14) { try Look::check(!Stream::on && try Rtc::state(STREAM_LINE) == RTC_OFF, "stopped"); }
         if (s == 15) {
             if (!(try Bytes::has(Discord::notice, len(Discord::notice), "no stream"))) { if (time_ms() - Look::since > 5000) { return true; } if (turns % 200 == 0) { try ask(); } return false; }
             try Look::check(true, "and Discord knows that we do not watch any more");
+        }
+        if (s == 16) {
+            if (got < 10) { return false; }
+            try Look::check(gaps == 1 && Stream::who == them, "watched by a click on LIVE");
             try Look::check(wrong == 0 && Rtc::bad == 0 && Stream::bad == 0, "every picture was what they sent"); print("  could not be decrypted:", Stream::bad, "packets", Rtc::bad, "skipped", Frames::skipped);
             try Look::done();
             return false;
@@ -107,10 +116,10 @@ module Test {
     pub void step() {
         if (try Look::first()) { turns = 0; try act(Look::stage); return; }
         turns++;
-        if (time_ms() - Look::since > 7800) { print("stream", (int)Stream::state, "tries", Stream::tries, "line", (int)(try Rtc::state(STREAM_LINE)), try Rtc::code(STREAM_LINE), "got", got, "gaps", gaps, "came", Frames::came, "lost", Frames::lost, "waiting", Frames::waiting, "bad", Stream::bad, Discord::notice); }
+        if (time_ms() - Look::since > 7800) { print("stream", (int)Stream::state, "phone", (int)Phone::state, Phone::tries, "logins", Live::joins, "since", Look::since, "tries", Stream::tries, "line", (int)(try Rtc::state(STREAM_LINE)), try Rtc::code(STREAM_LINE), "got", got, "gaps", gaps, "came", Frames::came, "lost", Frames::lost, "waiting", Frames::waiting, "bad", Stream::bad, Discord::notice); }
         if (turns > 3 && try right(Look::stage)) { try Look::next(); }
     }
 }
 module Eyes : Works(15) { void begin() { } void step() { if (Look::stage > 1) { try Test::look(); } } int due() { return -1; } }       // before LiveView takes them
-void init() { try Look::begin("stream:", 120, 40); }
+void init() { try file_write("settings.json", "{}", 2); try Look::begin("stream:", 120, 40); }
 void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

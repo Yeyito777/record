@@ -7,8 +7,9 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 - `changeable/lib/`: what Discord's protocols and the terminal need and C! does not have. Each file starts with how to use it.
   Network: `inflate hash aead x25519 signature certificate tls http websocket json`. Calls: `gcm wire hpke mls`, and `quiet` against noise. Terminal: `width screen keys`. Local time: `zone`.
 - `changeable/discord/`: Discord without a screen. `model` is what we know, `discord` what can be asked for.
+  Calls: `phone` is the call we are in, `rtc` the lines to voice servers, `dave` the encryption between callers, `sound` what is heard and said, `tunes` the sounds of a call. Streams: `stream` is the one we watch, `frames` puts its pictures together.
 - `changeable/ui/`: the screen. `app` puts the parts together and starts with how they meet.
-- `changeable/assets/roots.bin`: the trusted roots, written by `tools/roots`. `quiet.bin`: the weights of RNNoise, from the crate nnnoiseless, under the licence in `quiet-licence.txt`. `lib/widthtable.cbang` is written by `tools/widths`.
+- `changeable/assets/roots.bin`: the trusted roots, written by `tools/roots`. `quiet.bin`: the weights of RNNoise, from the crate nnnoiseless, under the licence in `quiet-licence.txt`. `lib/widthtable.cbang` is written by `tools/widths`, `sounds.bin` by `tools/sounds.ts` from `../assets/sounds`.
 
 ## The parts of the screen
 
@@ -17,9 +18,14 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 | Messages | `chat*`, `rich*` | `timeline embeds embedlayout markdown/ messageparts history* linkhint typing`, polls, stickers, threads, pins |
 | Sides | `side*`, `members*`, `actions*` | `sidebar memberlist notifications serveractions channels startingstate`, voice members, folders, pins, mutes |
 | Prompt | `prompt*`, `editor*`, `commands*`, `complete*`, `shortcuts` | `editor* autocomplete commands servercommands actions prompt* reactionprompt quickreactions emojis keybinds` |
+| Calls | `calls` | `voice/`, `watchstream/`: the call and the stream in the status line, who is there, volumes, commands |
 | Pictures | `pictures*`, `viewer*`, `open*`, `uploads*` | `terminalimage inlineimage* customemoji sidebaricons gifplayer video* imagemodal imageclipboard terminalclipboard openable discordmedia` |
 
 `app`, `theme`, `config`, `status`, `lib/` and `discord/` belong to everyone: keep changes there small and to the point, and push them early.
+
+## Trying calls and streams
+
+In the demo, `curl -sk -X POST -H "authorization: $(cat DIR/changeable/assets/token.txt)" https://127.0.0.1:PORT/api/v9/test/TRICK` has the fake Discord do something; `tricks` in `tests/discord/serve.ts` lists what: `rings`, `comes`, `goes`, `moves`, `shows` (somebody shows their screen), `leaky` (packets get lost), ... `DC_DEMO_CLIP=1920x1080,60,8000,8` says what is shown (size, pictures a second, kbit/s, seconds). Calls in it are silent, and `DC_DEMO_SOUND=1` uses this computer's speakers and microphone: only for a sound server of its own, as `tests/hear.py` starts one, which listens to a whole call.
 
 ## Things to know about C!
 
@@ -33,5 +39,5 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 - A tick may take about 20 million loop steps. What can be long is spread over ticks (see `ready.cbang`).
 - Without a terminal or window `time_ms()` counts ticks; `./test` runs those that have a server with `--fps 1000`, which keeps real time.
 - `print` goes to `binary/terminal.log` when dc runs in a terminal. An Error in a part shows there and at the bottom of the screen.
-- Every build goes through `tools/build` (`./test` and `./demo` do it themselves): the computer is shared, so only two run at once.
+- Every build goes through `tools/build` (`./test` and `./demo` do it themselves): the computer is shared, so only four run at once.
 - `tools/build tools/cbang apply DIR` puts changed code into a running dc without losing anything. `cbang errors DIR` and `cbang perf DIR` tell how it is doing.
