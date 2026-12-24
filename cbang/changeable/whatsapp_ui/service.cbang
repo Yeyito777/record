@@ -6,11 +6,9 @@ module WhatsApp : Services(10) {
     void letters(byte[] dst) { copy(dst, "WA"); }
     bool on() { return try Config::yes("providers.whatsapp", true); }
     bool coming() { return try Cable::busy(); }
-    pub bool state(byte[] dst) {
+    pub bool state(byte[] dst) {                    // WhatsAppLine says when it is connecting
+        if (LinkWindow::shown) { return false; }
         switch (Cable::state) {
-            case CABLE_VERSION: copy(dst, "Connecting WhatsApp…");
-            case CABLE_JOINING: copy(dst, "Connecting WhatsApp…");
-            case CABLE_WAITING: copy(dst, "Reconnecting WhatsApp…");
             case CABLE_LOGGED_OUT: { copy(dst, "WhatsApp logged out · /logout whatsapp, then /login whatsapp"); return true; }
             case CABLE_REPLACED: { copy(dst, "WhatsApp session replaced · /logout whatsapp, then /login whatsapp"); return true; }
             default: { }
@@ -70,4 +68,22 @@ module WhatsAppWork : Works(60) {
     void begin() { }
     void step() { }
     int due() { return try Cable::due(); }
+}
+
+// That it is connecting is said wherever one is.
+module WhatsAppLine : Blocks(56) {
+    byte words[64]; int n;
+    int width() {
+        if (LinkWindow::shown || !try Cable::busy()) { return 0; }
+        fill(words, 0); n = try Bytes::put(words, 0, Cable::state == CABLE_WAITING ? "WhatsApp reconnecting" : "WhatsApp connecting");
+        int left = Cable::state == CABLE_WAITING ? (Cable::next - time_ms() + 999) / 1000 : 0;
+        if (left > 0) { n = try Bytes::put(words, try Bytes::put_number(words, try Bytes::put(words, n, " in "), left), "s"); }
+        n = try Bytes::put(words, n, "…");
+        return 4 + try Width::of(words, 0, n);
+    }
+    int weight() { return 10; }
+    void draw(int row, int col, int w) {
+        Pen p = try Theme::ink(Theme::muted);
+        try App::spinner(row, col + 2, p); try Screen::text(row, col + 4, words, 0, n, p);
+    }
 }

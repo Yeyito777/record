@@ -58,7 +58,8 @@ module Bytes {
         return try has_in(a, 0, n, text);
     }
     pub bool has_in(const byte[] a, int at, int end, const byte[] text) {
-        for (int i = at; i + len(text) <= end; i++) { if (try same(a, i, text, 0, len(text))) { return true; } }
+        int n = try length(text);
+        for (int i = at; i + n <= end; i++) { if (try same(a, i, text, 0, n)) { return true; } }
         return false;
     }
 

@@ -26,8 +26,8 @@ module Test {
             case 4: { if (!try Look::shows("QR code scanned")) { return; } try Look::check(true, "scanned"); try Look::next(); }
             case 5: { if (!try Look::shows("WhatsApp connected")) { return; } try Look::check(Cable::state == CABLE_ON, "linked"); try Look::next(); }
             case 6: { if (LinkWindow::shown || try Look::shows("WhatsApp connected")) { return; } try Look::check(true, "the window goes"); try ask("/test/cut", ""); try Look::next(); }
-            case 7: { if (Cable::state != CABLE_WAITING) { return; } byte says[100]; try Look::check(!try WhatsApp::state(says) && try Bytes::has(says, 100, "Reconnecting WhatsApp…"), "coming back"); try Look::next(); }
-            case 8: { if (Cable::state != CABLE_ON) { return; } try Look::check(!LinkWindow::shown, "without the window"); try ask("/test/replace", ""); try Look::next(); }
+            case 7: { if (!try Look::shows("WhatsApp reconnecting in 1s…")) { return; } try Look::check(Cable::state == CABLE_WAITING, "coming back"); try Look::next(); }
+            case 8: { if (Cable::state != CABLE_ON) { return; } if (try Look::shows("WhatsApp reconnecting") || try Look::shows("WhatsApp connecting")) { return; } try Look::check(!LinkWindow::shown, "without the window"); try ask("/test/replace", ""); try Look::next(); }
             case 9: { if (!try Look::shows("WhatsApp was opened by another client")) { return; } try Look::check(true, "replaced"); try command("/login whatsapp"); }
             case 10: { if (!try Look::shows("Scan QR code")) { return; } try Look::check(Linked::jid[0] == 0, "from the beginning"); try Look::tap(Keys::ESCAPE, 0); try Look::next(); }
             case 11: { if (try Look::shows("Scan QR code")) { return; } try Look::check(Cable::state == CABLE_OFF, "given up"); try command("/login whatsapp"); }
