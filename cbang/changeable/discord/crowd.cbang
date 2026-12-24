@@ -1,27 +1,97 @@
 // The member lists Discord sends of the channel on screen: who is there, in groups by role,
-// a hundred at a time. Channels that the same people can see share a list.
+// a hundred at a time. Channels that the same people can see share a list, and it is sent
+// only once: so its name is worked out for a channel, as Discord does it.
 
 const int CROWDS = 12; const int CROWD_MOST = 3000;     // lists kept, and places in one
 
 struct Slot { User@ user; bool group; }                 // user null: not known (yet)
 struct Crowd { Guild@ guild; int name; int place; int size; int groups; int used; int edits; }
-struct Listed { long channel; Crowd@ crowd; }           // which list a channel has
+struct Rule { bool yes; long who; }                     // who may see a channel, or may not
 
 module Crowds {
     pub Slot slots[CROWDS][CROWD_MOST];
-    Listed known[*];
     int turn;
 
     // The list of a channel, or null while we have none.
     pub Crowd@ of(Channel@ c) {
-        for (int i = 0; i < len(known); i++) { if (try known[i].channel == try c.id) { Crowd@ o = try known[i].crowd; if (alive(o)) { turn++; try o.used = turn; return o; } } }
+        Channel@ from = try c.sort == SORT_THREAD ? try Model::channel(try c.parent) : c;
+        if (!alive(from) || !alive(try from.guild)) { return null; }
+        byte name[32]; byte other[128];
+        int n = try name_of(from, name);
+        for (Crowd@ o in Crowd) {
+            if (try o.guild != try from.guild || try Store::get(try o.name, other, 0, 120) != n || !(try Bytes::same(name, 0, other, 0, n))) { continue; }
+            turn++; try o.used = turn;
+            return o;
+        }
         return null;
     }
 
-    void belongs(Channel@ c, Crowd@ o) {
-        Listed l; l.channel = try c.id; l.crowd = o;
-        for (int i = 0; i < len(known); i++) { if (try known[i].channel == l.channel) { try known[i] = l; return; } }
-        try push(known, l);
+    // ---- what the list of a channel is called ----
+
+    Rule rules[*]; byte text[65536]; Json1 parts[8192]; JsonReader@ reader;
+    long last; int last_rules; long last_bits; byte last_name[32]; int last_n;      // what was worked out last
+
+    // "everyone", if everyone can see it; else a number made of the rules about who can.
+    int name_of(Channel@ c, byte[] dst) {
+        long all = try c.guild.id; long bits = 0;
+        for (Role@ r in Role) { if (try r.id == all) { bits = try r.allows; } }
+        if (try c.id != last || try c.overwrites != last_rules || bits != last_bits) {
+            last = try c.id; last_rules = try c.overwrites; last_bits = bits;
+            last_n = try work_out(all, last_rules, bits);
+        }
+        try Bytes::move(dst, 0, last_name, 0, last_n);
+        return last_n;
+    }
+
+    int work_out(long all, int kept, long bits) {
+        try resize(rules, 0);
+        int n = kept == 0 ? 0 : try Store::get(kept, text, 0, len(text));
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        if (n > 0 && try Json::parse(reader, text, parts, len(parts))) {
+            for (int each = try Json::first(parts, 1); each != 0; each = try Json::next(parts, each)) {
+                Rule r; r.who = try Json::id(parts, text, try Json::get(parts, text, each, "id"));
+                long yes = try Json::id(parts, text, try Json::get(parts, text, each, "allow")); long no = try Json::id(parts, text, try Json::get(parts, text, each, "deny"));
+                if (r.who == all) { bits = (bits & ~no) | yes; }
+                r.yes = (yes & 1024) != 0;
+                if (r.yes || (no & 1024) != 0) { try push(rules, r); }
+            }
+        }
+        if ((bits & 1024) != 0 || (bits & 8) != 0) { return try Bytes::put(last_name, 0, "everyone"); }
+        // in the order of their words
+        for (int i = 1; i < len(rules); i++) {
+            Rule r = try rules[i]; int k = i;
+            while (k > 0 && try before(r, try rules[k - 1])) { try rules[k] = try rules[k - 1]; k--; }
+            try rules[k] = r;
+        }
+        n = 0;
+        for (int i = 0; i < len(rules) && n < len(text) - 64; i++) { if (i > 0) { try text[n] = ','; n++; } n = try put(text, n, try rules[i]); }
+        return try Bytes::put_number(last_name, 0, (long)(try murmur(text, n)) & 0xffffffffL);
+    }
+
+    int put(byte[] dst, int at, Rule r) { return try Bytes::put_number(dst, try Bytes::put(dst, at, r.yes ? "allow:" : "deny:"), r.who); }
+    bool before(Rule a, Rule b) {
+        byte one[32]; byte two[32];
+        try put(one, 0, a); try put(two, 0, b);
+        for (int i = 0; i < 32; i++) { int d = try one[i] - try two[i]; if (d != 0) { return d < 0; } }
+        return false;
+    }
+
+    // MurmurHash3, that of 32 bits, begun with 0.
+    int turned_by(int v, int by) { return (v << by) | ((v >> (32 - by)) & ((1 << by) - 1)); }
+    int less(int v, int by) { return v ^ ((v >> by) & ((1 << (32 - by)) - 1)); }
+    int murmur(const byte[] src, int n) {
+        int h = 0; int k = 0;
+        for (int i = 0; i < n; i++) {
+            k |= try src[i] << (8 * (i & 3));
+            if ((i & 3) != 3 && i != n - 1) { continue; }
+            k *= 0xcc9e2d51; k = try turned_by(k, 15); k *= 0x1b873593;
+            h = h ^ k; k = 0;
+            if ((i & 3) == 3) { h = try turned_by(h, 13); h = h * 5 + 0xe6546b64; }
+        }
+        h = try less(h ^ n, 16); h *= 0x85ebca6b;
+        h = try less(h, 13); h *= 0xc2b2ae35;
+        return try less(h, 16);
     }
 
     Crowd@ named(Guild@ g, const Json1[] list, const byte[] src, int v) {
@@ -71,7 +141,6 @@ module Crowds {
                     try slots[p][i] = try slot(g, list, src, one);
                     one = try Json::next(list, one);
                 }
-                if (from == 0 && alive(Live::shown) && try Live::shown.guild == g) { try belongs(Live::shown, o); }
             } else if (at >= 0 && at < CROWD_MOST) {
                 int item = try Json::get(list, src, op, "item");
                 if (try Json::is(list, src, kind, "INSERT")) { for (int i = CROWD_MOST - 1; i > at; i--) { try slots[p][i] = try slots[p][i - 1]; } }

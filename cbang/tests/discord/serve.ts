@@ -138,7 +138,28 @@ class Line extends EventTarget {
   identified = false;
   readyState = 1;
   constructor(readonly ws: any) { super(); }
-  deliver(payload: unknown): void { if (this.readyState === 1) this.ws.send(JSON.stringify(payload)); }
+  deliver(payload: any): void {
+    if (payload.t === "GUILD_MEMBER_LIST_UPDATE" && !this.lists(payload.d)) return;
+    if (this.readyState === 1) this.ws.send(JSON.stringify(payload));
+  }
+  // Member lists have the names Discord gives them, and none is sent a second time.
+  private listed = new Set<string>();
+  private lists(d: any): boolean {
+    const guild = world.guilds.find((g: any) => g.id === d.guild_id)!;
+    const open = [...guild.channels, ...guild.threads].find((c: any) => c.id === (server as any).openChannelId) as any;
+    const channel = open?.parent_id && guild.threads.includes(open) ? guild.channels.find((c: any) => c.id === open.parent_id) as any : open;
+    const rules = (channel?.permission_overwrites ?? []) as Array<{ id: string; allow?: string; deny?: string }>;
+    const sees = (bits?: string) => (BigInt(bits ?? 0) & 1024n) !== 0n;
+    const ours = rules.find((r) => r.id === guild.id);
+    const everyone = guild.roles.find((r: any) => r.id === guild.id) as any;
+    const all = sees(ours?.allow) || (!sees(ours?.deny) && sees(everyone?.permissions ?? "1024"));
+    const words = rules.filter((r) => sees(r.allow) || sees(r.deny)).map((r) => (sees(r.allow) ? "allow:" : "deny:") + r.id).sort().join(",");
+    d.id = all ? "everyone" : String(Bun.hash.murmur32v3(words, 0));
+    const key = d.guild_id + d.id + JSON.stringify(d.ops[0]?.range);
+    if (this.listed.has(key)) return false;
+    this.listed.add(key);
+    return true;
+  }
   serverClose(code: number, reason: string): void { this.ws.close(code, reason); }
   close(): void { this.ws.close(); }
 }
