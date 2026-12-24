@@ -42,6 +42,37 @@ module Folders {
         return i < len(spots) && try spots[i].id == id ? try spots[i] : none;
     }
 
+    // Where a chat is. One that was never put anywhere is pinned if its service has it so, above those pinned here.
+    pub Seat seat(Channel@ c) {
+        Seat s = try spot(try c.id);
+        if (try c.pinned && !try placed(s.id)) { s.pinned = true; s.order = -1000000000.0d; }
+        return s;
+    }
+    bool placed(long id) { int i = try find(id); return i < len(spots) && try spots[i].id == id; }
+
+    // From now on the chats that a service has pinned are where the user sees them, as they are being arranged.
+    void seat_all(long place) {
+        while (true) {
+            Channel@ next; double first = 0;                    // the oldest of them goes above the rest first
+            for (Channel@ c in Channel) {
+                if (try c.guild != null || try Homes::place(try c.id) != place) { continue; }
+                Seat s = try seat(c);
+                if (!s.pinned) { continue; }
+                if (try placed(s.id)) { if (s.order <= first) { first = s.order - 1.0d; } }
+                else if (next == null || try c.last < try next.last) { next = c; }
+            }
+            if (next == null) { return; }
+            Seat s = try seat(next); s.order = first; try put(s);
+        }
+    }
+
+    // A chat has another id now.
+    pub void moved(long from, long to) {
+        if (!try placed(from) || try placed(to)) { return; }
+        Seat s = try spot(from); s.id = to;
+        try put(s); try save(); try SideRows::stir();
+    }
+
     pub void put(Seat s) {
         int i = try find(s.id);
         if (i == len(spots) || try spots[i].id != s.id) {
@@ -243,6 +274,7 @@ module Folders {
 
     // Pins a chat, last of the pinned ones; or takes the pin off, which counts as activity in it.
     pub void pin(long id) {
+        try seat_all(try Homes::place(id));
         Seat s = try spot(id);
         s.pinned = !s.pinned; s.order = 0; s.recent = s.pinned ? 0 : utc_ms();
         if (s.pinned) {
@@ -259,6 +291,7 @@ module Folders {
 
     // Has two chats change places.
     pub void swap(long a, long b) {
+        try seat_all(try Homes::place(a));
         Seat x = try spot(a); Seat y = try spot(b);
         double was = x.order; x.order = y.order; y.order = was;
         try put(x); try put(y);

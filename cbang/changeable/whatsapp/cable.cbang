@@ -19,7 +19,8 @@ enum CableState { CABLE_OFF,
     CABLE_LOGGED_OUT, CABLE_REPLACED }          // the account has thrown us out; another client uses this link. Both only end with `leave`
 
 enum Asked { ASKED_COUNT, ASKED_UPLOAD, ASKED_ACTIVE, ASKED_DIGEST, ASKED_PING,
-    ASKED_OTHER }
+    ASKED_OTHER,                                // the answers to what follows go to Hears
+    ASKED_PROPS, ASKED_BLOCKED, ASKED_PRIVACY, ASKED_GROUPS, ASKED_PICTURE, ASKED_SYNC, ASKED_PATCH }
 
 registry Hears {
     bool heard(int node);                       // true: nobody else needs to see it

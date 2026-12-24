@@ -29,7 +29,7 @@ struct Channel {
     int overwrites;                 // who may do what here, as the JSON it came in
     bool hidden;                    // we may not see it
     bool nsfw;
-    bool muted;
+    bool muted; bool pinned;        // pinned: with its service, which counts as long as the user has not put it anywhere here
     bool joined; bool archived;     // threads
     long owner;                     // who began a thread or a group
     bool seen;

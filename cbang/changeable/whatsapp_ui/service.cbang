@@ -5,7 +5,7 @@ module WhatsApp : Services(10) {
     void name(byte[] dst) { copy(dst, "WhatsApp"); }
     void letters(byte[] dst) { copy(dst, "WA"); }
     bool on() { return try Config::yes("providers.whatsapp", true); }
-    bool coming() { return try Cable::busy(); }
+    bool coming() { return try Cable::busy() || try Cable::joined() && try Syncs::coming(); }
     pub bool state(byte[] dst) {                    // WhatsAppLine says when it is connecting
         if (LinkWindow::shown) { return false; }
         switch (Cable::state) {
@@ -15,9 +15,14 @@ module WhatsApp : Services(10) {
         }
         return false;
     }
-    long me() { return 0; }
+    long me() {
+        byte who[128];
+        if (Linked::jid[0] == 0) { return 0; }
+        int n = try Known::name_of(Linked::jid, who);
+        return try Homes::id(HOME_WHATSAPP, try Homes::hash(who, 0, n));
+    }
 
-    bool begun; CableState was;
+    bool begun; CableState was; long looked; int told;
     void step() {
         if (!begun) {
             if (Hosts::port < 0 || !try on()) { return; }
@@ -28,7 +33,15 @@ module WhatsApp : Services(10) {
             }
             try Cable::join();
         }
-        try Cable::step();
+        try Lists::watch(alive(App::chat) && try Homes::of(try App::chat.id) == HOME_WHATSAPP ? try App::chat.id : 0L);
+        try Cable::step(); try Lists::step();
+        for (int i = 0; i < len(Lists::moves); i++) {               // two chats became one
+            Move m = try Lists::moves[i]; try Folders::moved(m.from, m.to);
+            if (looked == m.from) { try App::go(try Model::channel(m.to)); }
+        }
+        try resize(Lists::moves, 0);
+        looked = alive(App::chat) ? try App::chat.id : 0L;
+        if (told != Lists::notices) { told = Lists::notices; try App::tell(Lists::notice, TONE_WARNING); }
         if (Cable::state == was) { return; }
         was = Cable::state; try App::redraw();
         if (LinkWindow::shown) { return; }
@@ -60,7 +73,7 @@ module WhatsApp : Services(10) {
     void react(Message@ m, const byte[] emoji, int n, bool yes) { }
     void read(Channel@ c) { }
     void typing(Channel@ c) { }
-    void mute(Channel@ c, bool yes) { }
+    void mute(Channel@ c, bool yes) { Talk@ t = try Chats::of(try c.id); if (t != null) { try Lists::mute(t, yes); } }
     void fetch(Fetch@ f) { try Fetches::failed(f, "WhatsApp is not connected.", false); }
 }
 

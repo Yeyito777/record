@@ -126,7 +126,7 @@ class Story {
     for (const node of line.all) {
       const w = word(node);
       if (child(node, "unified_session") && !line.payload.devicePairingData) opened = true;
-      if (node.tag === "presence" || node.tag.startsWith("x-") || node.attrs.xmlns === "x" || (node.tag === "ack" && node.attrs.class !== "status") || ["w", "abt", "blocklist", "privacy"].includes(node.attrs.xmlns!)) { if (this.name !== "dc") process.stderr.write(`${this.ended + 1} left out: ${w.slice(0, 200)}\n`); continue; }
+      if (node.tag === "presence" || node.tag.startsWith("x-") || node.attrs.xmlns === "x" || (node.tag === "ack" && node.attrs.class !== "status") || ["w"].includes(node.attrs.xmlns!)) { if (this.name !== "dc") process.stderr.write(`${this.ended + 1} left out: ${w.slice(0, 200)}\n`); continue; }
       if (child(node, "ping")) pings.add(w.replace(/#\d*/, "#")); else out.push(w);      // these come by the clock
     }
     return this.ended === 1 ? [...out, ...pings] : out;

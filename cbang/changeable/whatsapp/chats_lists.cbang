@@ -1,28 +1,444 @@
 // Which WhatsApp chats and people there are, and how they stand: names, groups, pictures, unread, pinned, muted, archived.
-// What is in the chats is Mail's and Past's.
+// What is in the chats is Mail's and Past's, what the phone sends of them History's and Syncs's.
 //
+//     try Lists::step();                   each tick
 //     Lists::came(c, at, mine, live)       a message of `at` (ms) is there; live: it has just come, and is not from history
 //     Lists::changed(c)                    name, timer or anything else of it is another
+//     Lists::person(jid)                   somebody has another name
 //     Lists::seen(c)                       it was read, here or on another device
 //     Lists::protocol(src, m, id)          a ProtocolMessage our own phone has sent us
-//     Lists::group(node, jid)              takes the <group> of an answer
+//     Lists::group(node, jid)              takes the <group> of an answer: `members`, `by_lid`, and its name and timer
 //     Lists::older(c)                      asks the phone for what was before all we have: ends in Mail::older_came
-//     Lists::picture(f)                    for "whatsapp:picture/JID"
+//     Lists::mute(c, on)
+//     int n = Lists::face(jid, dst)        the address of somebody's picture, for the `avatar` or `icon` of what is shown
+//     Lists::picture(f)                    gets what stands there
+//
+// A Talk has a Channel as long as it is to be listed: it is not archived, and something was written there.
+struct Owed { int id; int from; int part; int recipient; int type; }        // an <ack> that is said later
+struct Move { long from; long to; }
+struct Flight { Fetch@ f; long number; int until; }                         // a question for a picture
+
 module Lists : Hears(20) {
-    pub bool privacy_on_1to1 = true; pub bool issue_to_lid; pub bool receipts_all = true;
+    pub bool privacy_on_1to1 = true; pub bool privacy_on_pictures = true; pub bool issue_to_lid;       // what WhatsApp wants of its clients
+    pub bool receipts_all = true;                       // we tell others that we have read
+    pub bool unarchives;                                // a new message brings an archived chat back
+    pub byte who[131072]; pub Part members[*]; pub bool by_lid;     // of the group taken last
+    pub long open;                                      // the chat that is looked at
+    pub Move moves[*];                                  // chats that go on under another id, for whoever shows them
+    pub byte notice[512]; pub int notices;              // to be told to the user
+    bool begun; int stale; int minute;
+    byte words[8192]; byte name[2048]; Json1 parts[64]; JsonReader@ reader; int n;
 
-    pub void came(Talk@ c, long at, bool mine, bool live) { }
-    pub void changed(Talk@ c) { }
-    pub void renamed(Talk@ c) { }                       // it goes on under another jid, and so with another id
-    pub void joined(Talk@ from, Talk@ into) { }         // two chats were one person; `from` is dropped after this
-    pub void seen(Talk@ c) { }
-    pub void protocol(const byte[] src, Field m, const byte[] id) { }
-    pub void group(int node, const byte[] jid) { }
-    pub void older(Talk@ c) { }
-    pub void picture(Fetch@ f) { try Fetches::failed(f, "There is no picture.", false); }
+    // ---- a chat and its channel ----
 
-    bool heard(int node) { return false; }
-    void answered(Asked what, long about, int node) { }
-    void opened() { }
-    void closed() { }
+    pub bool silent(Talk@ c) { long until = try c.muted; return until < 0 || until > utc_ms(); }
+
+    void add(const byte[] text) { n = try Bytes::put(words, n, text); }
+    void number(long x) { n = try Bytes::put_number(words, n, x); }
+    void text(const byte[] src, int many) { n = try Json::put(words, n, src, 0, many); }
+    // Where the picture of somebody or of a group is to be had: "whatsapp:picture/JID/...", 0 if there is none.
+    pub int face(const byte[] jid, byte[] dst) {
+        Person@ p = try People::get(jid); byte which[64]; int k = p == null ? 0 : try Store::get(try p.picture, which, 0, 64);
+        fill(dst, 0);
+        if (k == 1 && which[0] == '-') { return 0; }                // it was taken away
+        byte bare[128]; int b = try Known::name_of(jid, bare);
+        long week = (utc_ms() / 86400000L + ((int)(try Homes::hash(bare, 0, b)) & 7)) / 7L;     // asked for again now and then
+        int m = try Bytes::put(dst, try Bytes::put(dst, try Bytes::put(dst, 0, "whatsapp:picture/"), bare), "/");
+        copy(dst, m, which, 0, k); m += k;
+        return try Bytes::put_number(dst, try Bytes::put(dst, m, "."), week);
+    }
+    void address(const byte[] jid) { byte all[300]; int m = try face(jid, all); if (m > 0) { try add(",\"icon\":"); try text(all, m); } }
+    void someone(const byte[] jid) {
+        byte bare[128]; int m = try Known::name_of(jid, bare);
+        try add("{\"id\":\""); try number(try Homes::id(HOME_WHATSAPP, try Homes::hash(bare, 0, m))); try add("\",\"username\":");
+        Person@ p = try People::get(bare); fill(name, 0); int k = p == null ? 0 : try Store::get(try p.push, name, 0, len(name) - 1);
+        if (k == 0) { k = try People::number(bare, name); }
+        try text(name, k);
+        k = try People::called(bare, name);
+        try add(",\"global_name\":"); try text(name, k); try add("}");
+    }
+    int read() {
+        Json1 none; parts[0] = none; parts[1] = none;
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        while (!try Json::parse(reader, words, parts, 1000)) { }
+        return 1;
+    }
+
+    // The channel of a chat, as it is now.
+    pub Channel@ show(Talk@ c) {
+        if (try c.stale) { try c.stale = false; stale--; }
+        Channel@ had = try c.channel;
+        if (!alive(had)) { try c.channel = null; had = null; }
+        if ((try c.archived || try c.last == 0) && (had == null || try c.id != open)) {
+            if (had != null) { try Model::drop_channel(had); try c.channel = null; }
+            return null;
+        }
+        byte jid[128]; try Chats::jid(c, jid);
+        long newest = try Homes::when(try c.last, 0L);
+        if (try c.newest > newest) { newest = try c.newest; }
+        n = 0; try add("{\"id\":\""); try number(try c.id); try add("\",\"type\":"); try number(try c.group ? 3L : 1L);
+        try add(",\"last_message_id\":\""); try number(newest); try add("\"");
+        try address(jid);
+        if (try c.group) { int k = try People::called(jid, name); try add(",\"name\":"); try text(name, k); }
+        else { try add(",\"recipients\":["); try someone(jid); try add("]"); }
+        try add("}");
+        Channel@ ch = try Model::channel_from(null, parts, words, try read());
+        try c.channel = ch;
+        try ch.muted = try silent(c); try ch.pinned = try c.pinned;
+        try ch.mentions = try c.unread;
+        long last = try ch.last; try ch.read = try c.unread == 0 ? last : last - 1;
+        return ch;
+    }
+
+    pub void changed(Talk@ c) { if (!try c.stale) { try c.stale = true; stale++; } }
+    pub void person(const byte[] jid) {
+        Talk@ c = try Chats::get(jid);
+        if (c != null) { try changed(c); }
+        byte bare[128]; int m = try Known::name_of(jid, bare);
+        if (try Model::person(try Homes::id(HOME_WHATSAPP, try Homes::hash(bare, 0, m))) == null) { return; }
+        n = 0; try someone(bare); try Model::user(parts, words, try read());
+        Model::changed++;
+    }
+
+    pub void came(Talk@ c, long at, bool mine, bool live) {
+        if (at > try c.last) { try c.last = at; }
+        if (live) {
+            if (mine) { try c.unread = 0; } else { try c.unread += 1; }
+            if (unarchives && try c.archived) { try c.archived = false; }
+            try Chats::keep(c); try show(c);
+        } else { try changed(c); }
+    }
+    pub void seen(Talk@ c) {
+        if (try c.unread != 0) { try c.unread = 0; try Chats::keep(c); }
+        Channel@ ch = try c.channel;
+        if (alive(ch) && (try ch.mentions != 0 || try ch.read != try ch.last)) { try ch.mentions = 0; try ch.read = try ch.last; Model::changed++; }
+    }
+    void moved(long from, long to) {
+        Move m; m.from = from; m.to = to; try push(moves, m);
+        if (open == from) { open = to; }
+    }
+    // It goes on under another jid, and so with another id. Its channel is still the old one here.
+    pub void renamed(Talk@ c) {
+        Channel@ ch = try c.channel;
+        if (alive(ch)) { try moved(try ch.id, try c.id); try c.channel = null; try show(c); try Model::drop_channel(ch); } else { try changed(c); }
+    }
+    // Two chats were one person; `from` is dropped after this.
+    pub void joined(Talk@ from, Talk@ into) {
+        if (try from.pinned) { try into.pinned = true; }
+        if (try into.muted == 0) { try into.muted = try from.muted; }
+        if (try from.stale) { try from.stale = false; stale--; }
+        Channel@ ch = try from.channel;
+        if (alive(ch)) { try moved(try ch.id, try into.id); try from.channel = null; try show(into); try Model::drop_channel(ch); } else { try changed(into); }
+    }
+
+    pub void tell(const byte[] a, const byte[] b, const byte[] c) {
+        fill(notice, 0); notices++;
+        try Bytes::put(notice, try Bytes::put(notice, try Bytes::put(notice, 0, a), b), c);
+    }
+
+    // ---- each tick ----
+
+    pub void step() {
+        if (!begun) {
+            begun = true;
+            byte b[8];
+            unarchives = try Keep::read("lists.unarchive", b) == 1 && b[0] == 1;
+            if (try Keep::read("lists.props", b) == 3) { privacy_on_1to1 = b[0] == 1; privacy_on_pictures = b[1] == 1; issue_to_lid = b[2] == 1; }
+            try Chats::of(0L);
+            for (Talk@ c in Talk) { try changed(c); }
+        }
+        if (stale > 0) {
+            int left = 12;
+            for (Talk@ c in Talk) { if (try c.stale) { try show(c); left--; if (left == 0) { break; } } }
+        }
+        if (time_ms() - minute >= 0) {                              // some may not be muted any longer
+            minute = time_ms() + 20000;
+            for (Talk@ c in Talk) { Channel@ ch = try c.channel; if (alive(ch) && try ch.muted != try silent(c)) { try ch.muted = !(try ch.muted); Model::changed++; } }
+        }
+        try pictures();
+        try History::step();
+        try Syncs::step();
+    }
+
+    // The chat that is looked at, 0 for none.
+    pub void watch(long id) { if (id != open) { long was = open; open = id; Talk@ c = try Chats::of(was); if (c != null && try c.archived) { try changed(c); } try History::watched(); } }
+
+    // At logging out, before the chats are forgotten.
+    pub void forget() {
+        for (Talk@ c in Talk) { if (alive(try c.channel)) { try Model::drop_channel(try c.channel); } try c.channel = null; }
+        stale = 0; begun = false; try resize(moves, 0); open = 0; unarchives = false; receipts_all = true;
+        privacy_on_1to1 = true; privacy_on_pictures = true; issue_to_lid = false;
+        try History::forget(); try Syncs::forget();
+    }
+
+    // ---- what is asked at the beginning ----
+
+    void ask(const byte[] about, const byte[] kind, Asked what, bool to_first) {
+        try Out::open("iq");
+        if (to_first) { try Out::attr("to", "@s.whatsapp.net"); try Out::attr("xmlns", about); } else { try Out::attr("xmlns", about); try Out::attr("to", "@s.whatsapp.net"); }
+        try Out::attr("type", kind); try Cable::ask(what, 0L);
+    }
+
+    void opened() {
+        byte hash[256]; int k = try Keep::read("lists.prophash", hash);
+        try ask("abt", "get", ASKED_PROPS, true);
+            try Out::open("props"); try Out::attr("protocol", "1"); if (k > 0) { try Out::attr_of("hash", hash, 0, k); } try Out::close();
+        try Out::close();
+        try ask("blocklist", "get", ASKED_BLOCKED, false); try Out::close();
+        try ask("privacy", "get", ASKED_PRIVACY, false); try Out::empty("privacy"); try Out::close();
+        flights = 0; pause = 0;
+        try History::opened(); try Syncs::opened();
+    }
+    void closed() { flights = 0; try History::closed(); try Syncs::closed(); }
+
+    void answered(Asked what, long about, int node) {
+        bool well = node != 0 && try Nodes::child(node, "error") == 0 && !try Nodes::says(node, "type", "error");
+        switch (what) {
+            case ASKED_PROPS: { if (well) { try props(try Nodes::child(node, "props")); } }
+            case ASKED_PRIVACY: {
+                for (int c = try Nodes::first(try Nodes::first(node)); well && c != 0; c = try Nodes::next(c)) {
+                    if (try Nodes::says(c, "name", "readreceipts")) { receipts_all = try Nodes::says(c, "value", "all"); }
+                }
+            }
+            case ASKED_GROUPS: {
+                if (!well) { return; }
+                for (int c = try Nodes::first(try Nodes::child(node, "groups")); c != 0; c = try Nodes::next(c)) {
+                    Part id = try Nodes::attr(c, "id"); byte jid[128];
+                    if (id.n == 0 || id.n > 120) { continue; }
+                    copy(jid, 0, Nodes::b, id.at, id.n);
+                    if (!try Bytes::has(jid, id.n, "@")) { try Bytes::put(jid, id.n, "@g.us"); }
+                    try told(c, jid);
+                }
+                try clean("groups", 0L);
+            }
+            case ASKED_PICTURE: try landed(about, node, well);
+            case ASKED_SYNC: try Syncs::answered(node, well);
+            case ASKED_PATCH: try Syncs::taken(well);
+            default: { }
+        }
+    }
+
+    // What WhatsApp wants of its clients at the moment. Those it does not name are as they were.
+    void props(int node) {
+        Part h = try Nodes::attr(node, "hash");
+        if (h.n > 0 && h.n < 200) { try Keep::write_from("lists.prophash", Nodes::b, h.at, h.n); }
+        for (int c = try Nodes::first(node); c != 0; c = try Nodes::next(c)) {
+            Part k = try Nodes::attr(c, "name"); Part v = try Nodes::attr(c, "value");
+            if (k.n == 0) { k = try Nodes::attr(c, "config_code"); }
+            if (v.n == 0) { v = try Nodes::attr(c, "config_value"); }
+            bool yes = try Bytes::is(Nodes::b, v.at, v.n, "1") || try Bytes::is(Nodes::b, v.at, v.n, "true");
+            if (try Bytes::is(Nodes::b, k.at, k.n, "10518") || try Bytes::is(Nodes::b, k.at, k.n, "privacy_token_sending_on_all_1_on_1_messages")) { privacy_on_1to1 = yes; }
+            if (try Bytes::is(Nodes::b, k.at, k.n, "9666") || try Bytes::is(Nodes::b, k.at, k.n, "profile_scraping_privacy_token_in_photo_iq")) { privacy_on_pictures = yes; }
+            if (try Bytes::is(Nodes::b, k.at, k.n, "14303") || try Bytes::is(Nodes::b, k.at, k.n, "lid_trusted_token_issue_to_lid")) { issue_to_lid = yes; }
+        }
+        byte b[3]; b[0] = privacy_on_1to1 ? (byte)1 : (byte)0; b[1] = privacy_on_pictures ? (byte)1 : (byte)0; b[2] = issue_to_lid ? (byte)1 : (byte)0;
+        try Keep::write("lists.props", b, 3);
+    }
+
+    void clean(const byte[] type, long since) {
+        try Out::open("iq"); try Out::attr("to", "@s.whatsapp.net"); try Out::attr("type", "set"); try Out::attr("xmlns", "urn:xmpp:whatsapp:dirty"); try Cable::id(ASKED_OTHER, 0L);
+            try Out::open("clean"); try Out::attr("type", type); if (since > 0) { try Out::attr_number("timestamp", since); } try Out::close();
+        try Out::close();
+    }
+
+    // ---- what comes ----
+
+    bool heard(int node) {
+        if (try Nodes::is(node, "ib")) {
+            int d = try Nodes::child(node, "dirty");
+            if (try Nodes::says(d, "type", "account_sync")) {
+                long now = try Nodes::number(d, "timestamp"); byte b[8];
+                if (now > 0) {
+                    if (try Keep::read("lists.accountsync", b) == 8) { try clean("account_sync", try get_int(b, 0) & 0xffffffffL | (long)(try get_int(b, 4)) << 32); }
+                    try put_int(b, 0, (int)now); try put_int(b, 4, (int)(now >> 32)); try Keep::write("lists.accountsync", b, 8);
+                }
+            }
+            if (try Nodes::says(d, "type", "groups")) {
+                try Out::open("iq"); try Out::attr("to", "@g.us"); try Out::attr("xmlns", "w:g2"); try Out::attr("type", "get"); try Cable::ask(ASKED_GROUPS, 0L);
+                    try Out::open("participating"); try Out::empty("participants"); try Out::empty("description"); try Out::close();
+                try Out::close();
+            }
+            return d != 0;
+        }
+        if (!try Nodes::is(node, "notification")) { return false; }
+        if (try Nodes::says(node, "type", "server_sync")) {
+            Part p = try Nodes::attr(try Nodes::child(node, "collection"), "name");
+            if (p.n > 0) { try Syncs::renew(p, try owe(node)); return true; }
+        }
+        notified(node) catch (e) { if (e == OutOfBudget) { fail e; } Cable::odd = e; Cable::odd_ones++; }
+        try Out::open("ack"); try Out::attr_from("id", node, "id"); try Out::attr_from("to", node, "from"); try Out::attr("class", "notification");
+        try Out::attr_from("participant", node, "participant"); try Out::attr_from("recipient", node, "recipient"); try Out::attr_from("type", node, "type"); try Out::close();
+        return true;
+    }
+
+    void notified(int node) {
+        Part from = try Nodes::attr(node, "from");
+        if (from.n == 0 || from.n > 127) { return; }
+        byte jid[128]; try Known::name(Nodes::b, from.at, from.n, jid);
+        if (try Nodes::says(node, "type", "w:gp2")) { try grouped(node, jid); }
+        if (try Nodes::says(node, "type", "picture") && jid[0] != '@') {
+            Person@ p = try People::make(jid); int set = try Nodes::child(node, "set"); Part which = try Nodes::attr(set, "id"); byte gone[] = { '-' };
+            if (set != 0 && which.n > 0) { try People::set(p, 4, Nodes::b, which.at, which.n < 60 ? which.n : 60); }
+            else if (set == 0 && try Nodes::child(node, "delete") != 0) { try People::set(p, 4, gone, 0, 1); }
+            try person(jid);
+        }
+    }
+
+    // ---- groups ----
+
+    pub bool us(const byte[] src, Part p) {
+        if (p.n == 0 || p.n > 127) { return false; }
+        byte a[128]; byte b[128];
+        try Known::name(src, p.at, p.n, a); try Known::name_of(Linked::jid, b);
+        if (try Bytes::same(a, 0, b, 0, 128)) { return true; }
+        try Known::name_of(Linked::lid, b);
+        return Linked::lid[0] != 0 && try Bytes::same(a, 0, b, 0, 128);
+    }
+    void call(Talk@ c, Part p) {
+        if (p.n == 0) { return; }
+        int was = try c.name; try c.name = try Store::put(Nodes::b, p.at, p.n < 1000 ? p.n : 1000); try Store::drop(was);
+        try changed(c); try Chats::keep(c);
+    }
+
+    // Name and timer of a <group>, if we have that chat.
+    void told(int group, const byte[] jid) {
+        Talk@ c = try Chats::get(jid);
+        if (c == null || !try Nodes::is(group, "group")) { return; }
+        long after = try Nodes::number(try Nodes::child(group, "ephemeral"), "expiration");
+        try c.timer = after > 0 ? (int)after : 0;
+        try Chats::keep(c); try call(c, try Nodes::attr(group, "subject"));
+    }
+
+    pub void group(int node, const byte[] jid) {
+        int g = try Nodes::child(node, "group"); int at = 0;
+        try resize(members, 0);
+        by_lid = try Nodes::says(g, "addressing_mode", "lid");
+        for (int c = try Nodes::first(g); c != 0; c = try Nodes::next(c)) {
+            Part p = try Nodes::attr(c, "jid");
+            if (!try Nodes::is(c, "participant") || p.n == 0) { continue; }
+            if (at + p.n > len(who)) { fail TooBig; }
+            copy(who, at, Nodes::b, p.at, p.n); p.at = at; at += p.n;
+            try push(members, p);
+        }
+        try told(g, jid);
+    }
+
+    void grouped(int node, const byte[] jid) {
+        int what = try Nodes::first(node); long at = try Nodes::number(node, "t") * 1000;
+        if (try Nodes::is(what, "create")) {
+            int g = try Nodes::child(what, "group"); long made = try Nodes::number(g, "creation") * 1000;
+            Talk@ c = try Chats::make(jid);
+            try c.closed = false;
+            if (made > try c.last) { try c.last = made; }
+            try told(g, jid); try Chats::keep(c); try changed(c);
+            return;
+        }
+        bool into = try Nodes::is(what, "add"); bool ours = false;
+        if (into || try Nodes::is(what, "remove") || try Nodes::is(what, "leave")) {
+            for (int p = try Nodes::first(what); p != 0; p = try Nodes::next(p)) { if (try us(Nodes::b, try Nodes::attr(p, "jid")) || try us(Nodes::b, try Nodes::attr(p, "phone_number"))) { ours = true; } }
+            if (!ours) { return; }
+        }
+        Talk@ c = into ? try Chats::make(jid) : try Chats::get(jid);
+        if (c == null) { return; }
+        if (ours) { try c.closed = !into; if (into && at > try c.last) { try c.last = at; } }
+        else if (try Nodes::is(what, "subject")) { try call(c, try Nodes::attr(what, "subject")); return; }
+        else if (try Nodes::is(what, "ephemeral")) { long after = try Nodes::number(what, "expiration"); try c.timer = after > 0 ? (int)after : 0; }
+        else if (try Nodes::is(what, "not_ephemeral")) { try c.timer = 0; }
+        else { return; }
+        try Chats::keep(c); try changed(c);
+    }
+
+    // ---- an ack for later ----
+
+    int part(int node, const byte[] what) { Part p = try Nodes::attr(node, what); return p.n == 0 ? 0 : try Store::put(Nodes::b, p.at, p.n); }
+    Owed owe(int node) {
+        Owed o; o.id = try part(node, "id"); o.from = try part(node, "from"); o.part = try part(node, "participant"); o.recipient = try part(node, "recipient"); o.type = try part(node, "type");
+        return o;
+    }
+    void put(const byte[] what, int kept) { byte b[300]; int k = try Store::get(kept, b, 0, 300); if (k > 0) { try Out::attr_of(what, b, 0, k); } }
+    // `say`: false if it is only to be forgotten.
+    pub void pay(Owed o, bool say) {
+        if (o.id == 0) { return; }
+        if (say) {
+            try Out::open("ack"); try put("id", o.id); try put("to", o.from); try Out::attr("class", "notification");
+            try put("participant", o.part); try put("recipient", o.recipient); try put("type", o.type); try Out::close();
+        }
+        try Store::drop(o.id); try Store::drop(o.from); try Store::drop(o.part); try Store::drop(o.recipient); try Store::drop(o.type);
+    }
+
+    // ---- pictures ----
+    //
+    // Two at a time. When WhatsApp does not like being asked, nobody is asked for for a while.
+
+    Fetch@ wanted[*]; Flight air[2]; int flights; long flown; int not_before; int pause;
+
+    pub void picture(Fetch@ f) {
+        if (!try Cable::joined() || pause > 0 && time_ms() - not_before < 0) { try Fetches::failed(f, "WhatsApp is not connected.", false); return; }
+        try push(wanted, f);
+    }
+
+    void pictures() {
+        for (int i = 0; i < 2; i++) { if (try air[i].number != 0 && (flights == 0 || time_ms() - try air[i].until >= 0)) { Fetch@ f = try air[i].f; try air[i].number = 0; if (flights > 0) { try slower(); } try Fetches::failed(f, "There was no answer.", false); } }
+        int slot = try air[0].number == 0 ? 0 : try air[1].number == 0 ? 1 : -1;
+        if (len(wanted) == 0 || slot < 0) { return; }
+        Fetch@ f = try wanted[0];
+        for (int i = 1; i < len(wanted); i++) { try wanted[i - 1] = try wanted[i]; }
+        try resize(wanted, len(wanted) - 1);
+        if (!alive(f)) { return; }
+        if (!try Cable::joined() || pause > 0 && time_ms() - not_before < 0) { try Fetches::failed(f, "WhatsApp is not connected.", false); return; }
+        byte url[300]; byte jid[128]; int k = try Store::get(try f.url, url, 0, 299); int at = 17; int m = 0;
+        while (at < k && try url[at] != '/' && m < 127) { try jid[m] = try url[at]; at++; m++; }
+        Part all; all.n = m;
+        bool person = !try Bytes::has(jid, m, "@g.us") && !try us(jid, all);
+        flown++;
+        try air[slot].f = f; try air[slot].number = flown; try air[slot].until = time_ms() + 10000; flights = 1;
+        try Out::open("iq"); try Out::attr("target", jid); try Out::attr("to", "@s.whatsapp.net"); try Out::attr("type", "get"); try Out::attr("xmlns", "w:profile:picture"); try Cable::ask(ASKED_PICTURE, flown);
+            try Out::open("picture"); try Out::attr("type", "preview"); try Out::attr("query", "url");
+                if (person && privacy_on_pictures) { try Trust::add(jid); }
+            try Out::close();
+        try Out::close();
+    }
+    void slower() { pause = pause == 0 ? 60000 : pause * 2 > 1800000 ? 1800000 : pause * 2; not_before = time_ms() + pause; }
+
+    void landed(long number, int node, bool well) {
+        for (int i = 0; i < 2; i++) {
+            if (try air[i].number != number) { continue; }
+            Fetch@ f = try air[i].f; try air[i].number = 0;
+            long code = well ? 0L : try Nodes::number(try Nodes::child(node, "error"), "code");
+            Part url = try Nodes::attr(try Nodes::child(node, "picture"), "url");
+            if (well || code == 404 || code == 401) { pause = 0; } else if (node != 0) { try slower(); }
+            if (url.n > 8 && try Bytes::is(Nodes::b, url.at, 8, "https://")) { byte b[4096]; int k = copy(b, 0, Nodes::b, url.at, url.n); try Fetches::elsewhere(f, b, k); }
+            else { try Fetches::failed(f, "There is no picture.", well || code == 404 || code == 401); }
+        }
+    }
+
+    // ---- what the phone sends us ----
+
+    pub void protocol(const byte[] src, Field m, const byte[] id) {
+        Field type = try Proto::field(src, m, 2);
+        if (type.value == 5) { try History::told(src, try Proto::field(src, m, 6)); }
+        if (type.value == 6) {
+            Field share = try Proto::field(src, m, 7);
+            for (Field k = try Proto::first(src, share); k.id != 0; k = try Proto::next(src, k)) {
+                if (k.id != 1) { continue; }
+                Field called = try Proto::field(src, try Proto::field(src, k, 1), 1); Field data = try Proto::field(src, k, 2);
+                if (called.n > 0 && data.n > 0) { try AppState::add_key(src, called.at, called.n, src, data.at, data.n); }
+            }
+            try Syncs::keys_came();
+        }
+        if (type.value == 22) {
+            Field all = try Proto::field(src, try Proto::field(src, m, 23), 1);
+            for (Field k = try Proto::first(src, all); k.id != 0; k = try Proto::next(src, k)) {
+                if (k.id != 1) { continue; }
+                Field phone = try Proto::field(src, k, 1); Field lid = try Proto::field(src, k, 3);
+                if (lid.value == 0) { lid = try Proto::field(src, k, 2); }
+                byte a[64]; byte b[64];
+                try Bytes::put(a, try Bytes::put_number(a, 0, lid.value), "@lid"); try Bytes::put(b, try Bytes::put_number(b, 0, phone.value), "@s.whatsapp.net");
+                if (lid.value > 0 && phone.value > 0) { try Known::paired(a, b); }
+            }
+        }
+    }
+    pub void older(Talk@ c) { try History::older(c); }
+    pub void mute(Talk@ c, bool on) { try Syncs::mute(c, on); }
 }

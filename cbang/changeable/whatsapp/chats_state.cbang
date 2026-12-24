@@ -1,0 +1,283 @@
+// What the devices of the account tell each other of chats and contacts (AppState), as far as the current client looks at
+// it: names, pinned, muted, archived, read. Muting is told to the others too.
+//
+//     try Syncs::renew(name, owed)     the server says that a collection has changed; its notification is acknowledged afterwards
+//     try Syncs::mute(c, on)
+//
+// All five collections are asked for once, when the first piece of history has come after linking. Whatever is to be done
+// is a Run: one after the other, each until the server has nothing more to add.
+enum SyncStep { SYNC_IDLE, SYNC_ASKED, SYNC_NEXT, SYNC_GET, SYNC_WORK, SYNC_SENT }
+
+struct Run { int todo; bool all; Owed owed; Talk@ chat; bool on; long was; }        // todo: a bit for each collection. chat: to be muted then
+struct Part_ { int which; bool whole; int at; int n; int version; }                 // whole: a snapshot, which is in a file
+
+module Syncs {
+    Run runs[*]; SyncStep step_; int hard; int tries[5];            // hard: ask for all of it again
+    int blocked;                                                    // made with a key that we have not got
+    byte got[16000000]; int ngot; Part_ parts[*]; int turn; int more; int bad;       // the answer; more: there is more of these; bad: something was wrong
+    Pull@ pull; byte file[16000000]; int n;
+    int wait; bool waiting; bool came;                              // for the first piece of history
+    byte patch[8192];
+    Json1 list[64]; JsonReader@ reader;
+
+    void name(int i, byte[] dst) {
+        fill(dst, 0);
+        copy(dst, i == 0 ? "critical_block" : i == 1 ? "critical_unblock_low" : i == 2 ? "regular_high" : i == 3 ? "regular_low" : "regular");
+    }
+    int which(const byte[] src, Part p) { for (int i = 0; i < 5; i++) { byte b[32]; try name(i, b); if (try Bytes::is(src, p.at, p.n, b)) { return i; } } return -1; }
+
+    void add(Run r) { try push(runs, r); }
+    pub void renew(Part p, Owed o) {
+        Run r; int i = try which(Nodes::b, p); r.owed = o;
+        if (i >= 0) { r.todo = 1 << i; }
+        try add(r);
+    }
+    pub void keys_came() { if (blocked != 0) { Run r; r.todo = blocked; blocked = 0; try add(r); } }
+
+    // ---- the first time ----
+
+    // "lists.synced": 1 once all of it has come, 0 while it is on its way: if that was cut short, it is done next time.
+    pub void opened() { byte b[4]; int k = try Keep::read("lists.synced", b); waiting = k < 1 || b[0] == 0; came = came || k == 1 && b[0] == 0; wait = 0; }
+    pub void history_came() { if (waiting) { came = true; } }
+    pub bool coming() { return waiting || len(runs) > 0 && (try runs[0]).all; }
+    void first() {
+        if (!Cable::caught_up) { return; }
+        byte b[1];
+        if (came) {
+            waiting = false; came = false; blocked = 0;
+            try Keep::write("lists.synced", b, 1);
+            Run r; r.todo = 31; r.all = true; try add(r);
+        }
+        else if (wait == 0) { wait = time_ms() + 20000; }
+        else if (time_ms() - wait >= 0) { waiting = false; b[0] = 1; try Keep::write("lists.synced", b, 1); }
+    }
+
+    pub void closed() {
+        try stop(); waiting = false;
+        for (int i = 0; i < len(runs); i++) { Run r = try runs[i]; try Lists::pay(r.owed, false); if (alive(r.chat)) { try refused(r, i); } }     // the server says it all again
+        try resize(runs, 0);
+    }
+    pub void forget() { try closed(); came = false; blocked = 0; }
+    void stop() { if (alive(pull)) { try Pulls::drop(pull); } pull = null; step_ = SYNC_IDLE; try resize(parts, 0); }
+
+    // ---- each tick ----
+
+    pub void step() {
+        if (!try Cable::joined()) { return; }
+        if (waiting) { try first(); }
+        switch (step_) {
+            case SYNC_IDLE: { if (len(runs) > 0) { hard = 0; fill(tries, 0); try ask(); } }
+            case SYNC_NEXT: next() catch (e) { try wrong(e); }
+            case SYNC_GET: get() catch (e) { try wrong(e); }
+            case SYNC_WORK: work() catch (e) { try wrong(e); }
+            default: { }
+        }
+    }
+
+    void ask() {
+        Run r = try runs[0];
+        if (r.todo == 0) { if (alive(r.chat)) { try send(r); } else { try over(true); } return; }
+        try Out::open("iq"); try Out::attr("to", "@s.whatsapp.net"); try Out::attr("xmlns", "w:sync:app:state"); try Out::attr("type", "set"); try Cable::ask(ASKED_SYNC, 0L);
+            try Out::open("sync");
+            for (int i = 0; i < 5; i++) {
+                if ((r.todo & 1 << i) == 0) { continue; }
+                byte b[32]; try name(i, b); int have = try AppState::version(b);
+                try Out::open("collection"); try Out::attr("name", b); try Out::attr_number("version", have); try Out::attr("return_snapshot", have == 0 || (hard & 1 << i) != 0 ? "true" : "false"); try Out::close();
+            }
+            try Out::close();
+        try Out::close();
+        hard = 0; step_ = SYNC_ASKED;
+    }
+
+    void part(int i, bool whole, Part p, int version) {
+        if (p.n == 0) { return; }
+        Part_ x; x.which = i; x.whole = whole; x.at = ngot; x.n = p.n; x.version = version;
+        try Bytes::move(got, ngot, Nodes::b, p.at, p.n); ngot += p.n;
+        try push(parts, x);
+    }
+    pub void answered(int node, bool well) {
+        if (step_ != SYNC_ASKED) { return; }
+        if (!well) { try over(false); return; }
+        ngot = 0; try resize(parts, 0); more = 0; bad = 0; turn = 0;
+        for (int c = try Nodes::first(try Nodes::child(node, "sync")); c != 0; c = try Nodes::next(c)) {
+            int i = try which(Nodes::b, try Nodes::attr(c, "name"));
+            if (i < 0) { continue; }
+            if (try Nodes::says(c, "has_more_patches", "true")) { more |= 1 << i; }
+            try part(i, true, try Nodes::content(try Nodes::child(c, "snapshot")), 0);
+            int inner = try Nodes::child(c, "patches"); long version = try Nodes::number(c, "version");
+            for (int p = try Nodes::first(inner != 0 ? inner : c); p != 0; p = try Nodes::next(p)) { if (try Nodes::is(p, "patch")) { try part(i, false, try Nodes::content(p), (int)version + 1); } }
+        }
+        step_ = SYNC_NEXT;
+    }
+
+    void next() {
+        while (turn < len(parts) && (bad & 1 << try parts[turn].which) != 0) { turn++; }
+        if (turn >= len(parts)) {
+            Run r = try runs[0]; r.todo = r.todo & (more | bad);
+            for (int i = 0; i < 5; i++) { if ((bad & 1 << i) != 0 && try tries[i] >= 2) { r.todo = r.todo & ~(1 << i); } }
+            try runs[0] = r;
+            try ask();
+            return;
+        }
+        Part_ p = try parts[turn]; byte b[32]; try name(p.which, b);
+        if (p.whole) { try fetch(got, try Proto::whole(p.at, p.n)); return; }
+        if (try AppState::patch(b, got, p.at, p.n, p.version)) { try fetch(AppState::held, AppState::outside); return; }
+        step_ = SYNC_WORK;
+    }
+    void fetch(const byte[] src, Field blob) {
+        Field key = try Proto::field(src, blob, 1); Field path = try Proto::field(src, blob, 2); byte none[1]; byte where[2048];
+        if (key.n != 32 || path.n == 0 || path.n > len(where)) { fail BadProto; }
+        copy(where, 0, src, path.at, path.n);
+        pull = try Pulls::start("App State", src, key.at, none, 0, where, path.n);
+        n = 0; step_ = SYNC_GET;
+    }
+    void get() {
+        if (len(file) - n < 66000) { fail TooBig; }
+        n += try Pulls::step(pull, file, n);
+        PullState s = try pull.state;
+        if (s == PULL_ON) { return; }
+        try Pulls::drop(pull); pull = null;
+        if (s == PULL_FAILED) { fail CutOff; }
+        Part_ p = try parts[turn]; byte b[32]; try name(p.which, b);
+        if (p.whole) { try AppState::snapshot(b, file, 0, n); } else { try AppState::more(file, 0, n); }
+        step_ = SYNC_WORK;
+    }
+    void work() {
+        for (int k = 0; k < 30; k++) {
+            if (!try AppState::next()) { try AppState::finish(); turn++; step_ = SYNC_NEXT; return; }
+            apply() catch (e) { if (e == OutOfBudget) { fail e; } }
+        }
+    }
+
+    // A collection that went wrong is asked for once more, all of it. If a key is missing, it waits for that.
+    void wrong(Error e) {
+        if (e == OutOfBudget) { fail e; }
+        if (alive(pull)) { try Pulls::drop(pull); } pull = null;
+        step_ = SYNC_NEXT;
+        if (turn >= len(parts)) { Cable::odd = e; Cable::odd_ones++; try over(false); return; }
+        int i = try parts[turn].which; turn++;
+        if (e == BadMac) { return; }                        // AppState has passed over it
+        try tries[i] += 1; bad |= 1 << i; hard |= 1 << i;
+        if (e == NoSyncKey && try tries[i] >= 2) { blocked |= 1 << i; }
+    }
+
+    void over(bool well) {
+        Run r = try runs[0];
+        for (int i = 1; i < len(runs); i++) { try runs[i - 1] = try runs[i]; }
+        try resize(runs, len(runs) - 1); try stop();
+        try Lists::pay(r.owed, true);
+        if (r.all) { byte b[1]; b[0] = 1; try Keep::write("lists.synced", b, 1); }
+        if (alive(r.chat) && !well) { try refused(r, 0); }
+    }
+
+    // ---- what it says ----
+
+    // Until when a chat is muted, in ms, from one of the numbers WhatsApp has for that.
+    pub long until(long v) { return v < 0 ? -1L : v == 0 ? 0L : v <= 604800000L ? utc_ms() + v : v < 100000000000L ? v * 1000 : v; }
+
+    Field of(int id) { return try Proto::field(AppState::text, AppState::action, id); }
+    Field sub(Field f, int id) { return try Proto::field(AppState::text, f, id); }
+
+    void apply() {
+        byte type[64]; byte jid[128]; Field at = AppState::index;
+        Json1 none; list[0] = none; list[1] = none; fill(type, 0); fill(jid, 0);
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, at.at, at.at + at.n);
+        while (!try Json::parse(reader, AppState::text, list, 1000)) { }
+        int one = try Json::first(list, 1); int two = try Json::next(list, one);
+        try Json::text(list, AppState::text, one, type, 0, 63); try Json::text(list, AppState::text, two, jid, 0, 127);
+        bool first_time = try runs[0].all;
+
+        Field f = try of(7);
+        if (f.id != 0) {
+            Field words = try sub(f, 1);
+            if (words.n > 0 && words.n < 256) { fill(Linked::name, 0); copy(Linked::name, 0, AppState::text, words.at, words.n); try Linked::keep(); }
+            return;
+        }
+        f = try of(23);
+        if (f.id != 0) { byte b[1]; Field yes = try sub(f, 1); Lists::unarchives = yes.value != 0; b[0] = Lists::unarchives ? (byte)1 : (byte)0; try Keep::write("lists.unarchive", b, 1); return; }
+        if (try Bytes::has(jid, 128, "@s.whatsapp.net") || try Bytes::has(jid, 128, "@lid") || try Bytes::has(jid, 128, "@g.us")) { } else { return; }
+
+        f = try of(3); bool lid = f.id == 0;
+        if (lid) { f = try of(61); }
+        if (f.id != 0) {
+            if (AppState::removed) { return; }
+            Field other; if (!lid) { other = try sub(f, 3); } bool phone = try Bytes::has(jid, 128, "@s.whatsapp.net"); byte b[128];
+            if (!lid && !phone) { other = try sub(f, 5); }
+            if (other.n > 0 && other.n < 128) { copy(b, 0, AppState::text, other.at, other.n); if (phone) { try Known::paired(b, jid); } else { try Known::paired(jid, b); } }
+            Field words = try sub(f, 1);
+            if (words.n == 0) { words = try sub(f, 2); }
+            if (words.n == 0) { words = try sub(f, lid ? 3 : 6); }
+            if (words.n > 0 && try People::set(try People::make(jid), 1, AppState::text, words.at, words.n)) { try Lists::person(jid); }
+            return;
+        }
+        f = try of(37);
+        if (f.id != 0) { Field other = try sub(f, 1); byte b[128]; if (other.n > 0 && other.n < 128) { copy(b, 0, AppState::text, other.at, other.n); try Known::paired(jid, b); } return; }
+
+        Talk@ c = try Chats::make(jid);                     // one in which nothing was written yet is not listed
+        f = try of(4);
+        if (f.id != 0) {
+            Field yes = try sub(f, 1); Field end = try sub(f, 2);
+            try c.muted = yes.value != 0 ? try until(end.value) : 0L;
+        }
+        else if (try of(17).id != 0 || try Bytes::is(type, 0, try Bytes::length(type), "archive") || try Bytes::is(type, 0, try Bytes::length(type), "unarchive")) {
+            f = try of(17); Field yes = try sub(f, 1); Field range = try sub(f, 2);
+            bool on = f.id != 0 ? yes.value != 0 : type[0] == 'a';
+            if (first_time && Lists::unarchives && range.id != 0) {         // something may have come since, which has brought it back
+                Field to = try sub(range, 1); if (to.value == 0) { to = try sub(range, 2); }
+                if (to.value * 1000 < try c.last) { return; }
+            }
+            try c.archived = on;
+        }
+        else if (try of(20).id != 0) {
+            Field yes = try sub(try of(20), 1);
+            if (yes.value != 0) { if (first_time) { return; } try Lists::seen(c); } else if (try c.unread == 0) { try c.unread = 1; }
+        }
+        else if (try of(5).id != 0) { Field yes = try sub(try of(5), 1); try c.pinned = yes.value != 0; }
+        else { return; }
+        try Chats::keep(c); try Lists::changed(c);
+    }
+
+    // ---- muting ----
+
+    pub void mute(Talk@ c, bool on) {
+        if (!try Cable::joined()) { try Lists::changed(c); try Lists::tell("WhatsApp is not connected; the chat's mute setting was not changed.", "", ""); return; }
+        Run r; r.todo = 4; r.chat = c; r.on = on; r.was = try c.muted;
+        try c.muted = on ? -1L : 0L; try Chats::keep(c); try Lists::changed(c);
+        try add(r);
+    }
+
+    void send(Run r) {
+        byte jid[128]; byte index[200]; byte value[64]; byte b[32]; int from = Proto::n;
+        int k = try Chats::jid(r.chat, jid);
+        int m = try Json::put(index, try Bytes::put(index, 0, "[\"mute\","), jid, 0, k); try Bytes::put(index, m, "]");
+        try Proto::number(1, utc_ms());
+        int part_ = try Proto::open(4); try Proto::flag(1, r.on); if (r.on) { try Proto::number(2, -1L); } try Proto::close(part_);
+        int size = Proto::n - from; Proto::n = from; copy(value, 0, Proto::b, from, size);
+        try name(2, b); int have = try AppState::version(b);
+        size = AppState::encode(b, true, index, value, 0, size, 2, patch, 0) catch (e) { if (e == OutOfBudget) { fail e; } try over(false); return; }
+        try Out::open("iq"); try Out::attr("to", "@s.whatsapp.net"); try Out::attr("type", "set"); try Out::attr("xmlns", "w:sync:app:state"); try Cable::ask(ASKED_PATCH, 0L);
+            try Out::open("sync"); try Out::open("collection"); try Out::attr("name", b); try Out::attr_number("version", have); try Out::attr("return_snapshot", "false");
+                try Out::open("patch"); try Out::bytes(patch, 0, size); try Out::close();
+            try Out::close(); try Out::close();
+        try Out::close();
+        step_ = SYNC_SENT;
+    }
+    pub void taken(bool well) {
+        if (step_ != SYNC_SENT) { return; }
+        Run r = try runs[0];
+        if (well) {
+            try AppState::finish();
+            if (alive(r.chat) && !try later(r, 1)) { try r.chat.muted = r.on ? -1L : 0L; try Chats::keep(r.chat); try Lists::changed(r.chat); }
+        }
+        try over(well);
+    }
+    bool later(Run r, int from) { for (int i = from; i < len(runs); i++) { if (try runs[i].chat == r.chat) { return true; } } return false; }
+    void refused(Run r, int from) {
+        if (try later(r, from == 0 ? 0 : from + 1)) { return; }
+        byte jid[128]; byte called[300];
+        try r.chat.muted = r.was; try Chats::keep(r.chat); try Lists::changed(r.chat);
+        try Chats::jid(r.chat, jid); try People::called(jid, called);
+        try Lists::tell(r.on ? "Failed to mute " : "Failed to unmute ", called, ".");
+    }
+}

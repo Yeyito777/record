@@ -105,6 +105,7 @@ module Back : Hears(1) {
         return true;
     }
     void answered(Asked what, long about, int node) {
+        if (what != ASKED_OTHER || about != 9) { return; }
         Test::answered++;
         try Out::open("x-got"); try Out::attr_number("about", about); try Out::attr_from("value", try Nodes::child(node, "x-answer"), "value"); try Out::close();
     }

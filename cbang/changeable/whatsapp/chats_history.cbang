@@ -1,0 +1,393 @@
+// The history the phone sends: at linking a lot of it, and later what it is asked for.
+//
+// It tells us of each piece in a message to ourselves. That is written down (lists.past.N) before the message is
+// acknowledged, and forgotten when the disk has all that was in the piece. Pieces are taken one after the other: got and
+// decrypted, then unpacked and gone through twice, first for who is who, then for the names and chats with their
+// messages, a little each tick.
+//
+//     try History::told(src, m);           a HistorySyncNotification
+//     try History::older(c);               asks for what was before all we have of a chat
+//
+// The chat that is looked at (Lists::open) is asked about as the current client does it: back from what we have until
+// there are 300 messages, or no more; then, and every minute, whether anything is missing after the newest we know.
+enum PastStep { PAST_IDLE, PAST_GET, PAST_WHO, PAST_READ, PAST_WAIT }
+
+// A question to the phone, or one that will be asked at `at`.
+struct Paging {
+    Talk@ chat; bool sent;
+    bool recent;                // for what is after the newest we know; page: how many times it had to go further back
+    bool top; bool wanted;      // before all we have; the user waits for it
+    bool then_older;
+    int page; int many; int at;
+    long request; long anchor; bool mine;   // hashes of the question's id and of that of the message it was asked by, and whether that is ours
+}
+struct Reach { Talk@ chat; long end; long silent[4]; int nsilent; }     // end: nothing is before this message. silent: those that got no answer
+
+module History {
+    pub const int FULL = 300; const long WEEK = 604800L;
+    pub int patience = 20000; pub int every = 60000; pub int between = 250;
+
+    byte note[4000000]; int nnote; int first; int top; bool begun;           // the pieces that wait
+    PastStep step_; int tries; int not_before;
+    Pull@ pull; Inflater@ z; byte packed[16000000]; int npacked;
+    byte clear[16777216]; int from; int n; int fed; bool over;      // what is unpacked and not gone through yet: [from, n)
+    long type; long asked; Field at;                        // asked: a hash of the id of our question that this answers;  at: the field of the piece that we are at
+    Talk@ chat; Field message; bool fresh;                  // the chat that is being read, and its next message
+    long page_at; byte page_id[128]; int npage; bool page_mine;     // the last of its messages, the oldest
+    Paging pages[*]; int look; bool was_empty;
+
+    void title(int i, byte[] dst) { fill(dst, 0); try Bytes::put_number(dst, try Bytes::put(dst, 0, "lists.past."), i); }
+
+    pub void told(const byte[] src, Field m) {
+        if (m.id == 0) { return; }
+        long kind = try Proto::field(src, m, 6).value;
+        if (kind == 2 || kind > 6) { return; }                  // the current client does not take the full history
+        try begin();
+        byte name[32]; try title(top, name); top++;
+        try Keep::write_from(name, src, m.at, m.n);
+        try Syncs::history_came();
+    }
+    void begin() {
+        if (begun) { return; }
+        begun = true; first = 0; top = 0;
+        for (Kept@ k = try Keep::after(null, "lists.past."); k != null; k = try Keep::after(k, "lists.past.")) {
+            byte name[128]; try Keep::title(k, name); int v = 0;
+            for (int i = 11; try name[i] != 0; i++) { v = v * 10 + try name[i] - '0'; }
+            if (top == 0 || v < first) { first = v; }
+            if (v >= top) { top = v + 1; }
+        }
+    }
+    pub bool idle() { return step_ == PAST_IDLE && first == top; }
+
+    pub void step() {
+        try begin();
+        try asking();
+        work() catch (e) { if (e == OutOfBudget) { fail e; } Cable::odd = e; Cable::odd_ones++; try dropped(); }
+    }
+
+    void work() {
+        switch (step_) {
+            case PAST_IDLE: { if (first < top && time_ms() - not_before >= 0 && try Cable::joined()) { try start(); } }
+            case PAST_GET: try get();
+            case PAST_WHO: try pairs();
+            case PAST_READ: try read();
+            case PAST_WAIT: { if (try Past::settled()) { try dropped(); } }
+        }
+    }
+    // This piece is done with, also if nothing can be made of it.
+    void dropped() {
+        byte name[32]; try title(first, name); try Keep::remove(name);
+        first++; tries = 0; try stop();
+        if (first == top) { first = 0; top = 0; }
+    }
+    void stop() { if (chat != null) { chat = null; } if (alive(pull)) { try Pulls::drop(pull); } pull = null; step_ = PAST_IDLE; }
+
+    // ---- getting it ----
+
+    void start() {
+        byte name[32]; try title(first, name);
+        int size = try Keep::size(name);
+        if (size < 0) { try dropped(); return; }
+        nnote = try Keep::read(name, note);
+        Field m = try Proto::whole(0, size);
+        Field id = try Proto::field(note, m, 12); asked = id.n == 0 ? 0L : try Homes::hash(note, id.at, id.n);
+        npacked = 0;
+        Field inline = try Proto::field(note, m, 11);
+        if (inline.n > 0) { npacked = copy(packed, 0, note, inline.at, inline.n); try rewind(); step_ = PAST_WHO; return; }
+        Field key = try Proto::field(note, m, 3); Field path = try Proto::field(note, m, 5);
+        byte none[1]; byte where[2048];
+        if (key.n != 32 || path.n == 0 || path.n > len(where)) { fail BadProto; }
+        copy(where, 0, note, path.at, path.n);
+        pull = try Pulls::start("History", note, key.at, none, 0, where, path.n);
+        step_ = PAST_GET;
+    }
+
+    void get() {
+        if (len(packed) - npacked < 66000) { fail TooBig; }
+        npacked += try Pulls::step(pull, packed, npacked);
+        PullState s = try pull.state;
+        if (s == PULL_DONE) { try Pulls::drop(pull); pull = null; try rewind(); step_ = PAST_WHO; }
+        if (s != PULL_FAILED) { return; }
+        int status = try pull.status; try stop();
+        if (status != 0 && status < 500 || tries >= 5) { try dropped(); return; }
+        tries++; not_before = time_ms() + (2000 << tries);
+    }
+
+    void rewind() {
+        if (z == null) { z = try new Inflater; }
+        try Inflate::begin(z, INFLATE_ZLIB); fed = 0; from = 0; n = 0; over = false;
+    }
+    // Goes to the next field, whose id is 0 at the end. False: it is not all there yet, and more has been unpacked for the next tick.
+    bool ahead() {
+        Field none; at = none; bool there = from < n;
+        if (over && !there) { return true; }
+        Field f; f.at = from; f.end = n;
+        if (there) { at = Proto::next(clear, f) catch (e) { if (e == OutOfBudget || over) { fail e; } there = false; } }
+        if (there) { from = at.at + at.n; return true; }
+        if (from > 0 && (from == n || len(clear) - n < 262144)) { copy(clear, 0, clear, from, n - from); n -= from; from = 0; }
+        if (len(clear) - n < 262144) { fail TooBig; }
+        int end = npacked - fed < 65536 ? npacked : fed + 65536;
+        InflateState s = try Inflate::run(z, packed, fed, end, clear, n, n + 262144);
+        if (s == INFLATE_MORE && end == npacked && try z.wrote == n) { fail BadDeflate; }
+        fed = try z.read; n = try z.wrote; over = s == INFLATE_DONE;
+        return false;
+    }
+
+    // ---- reading it ----
+
+    // Who is who, before anything else is made of it.
+    void pairs() {
+        for (int k = 0; k < 400; k++) {
+            if (!try ahead()) { return; }
+            if (at.id == 0) { try rewind(); step_ = PAST_READ; page_sent = 0; page_news = false; page_chat = null; return; }
+            if (at.id == 1) { type = at.value; }
+            if (at.id == 15) { try pair(try Proto::field(clear, at, 2), try Proto::field(clear, at, 1)); k += 9; }
+        }
+    }
+    void pair(Field lid, Field phone) {
+        byte a[128]; byte b[128];
+        if (lid.n == 0 || phone.n == 0 || lid.n > 127 || phone.n > 127) { return; }
+        copy(a, 0, clear, lid.at, lid.n); copy(b, 0, clear, phone.at, phone.n);
+        try Known::paired(a, b);
+    }
+    bool ends(Field f, const byte[] with) { int k = try Bytes::length(with); return f.n > k && try Bytes::is(clear, f.at + f.n - k, k, with); }
+
+    void read() {
+        if (try Past::busy()) { return; }
+        if (jid[0] != 0) {
+            Talk@ now = try Chats::get(jid);                    // it may have become one with another
+            if (now == null) { jid[0] = 0; chat = null; } else if (now != chat) { chat = now; try Past::begin(chat); }
+        }
+        long until = time_us() + 1200;
+        for (int k = 0; k < 160 && time_us() < until; k++) {
+            if (jid[0] != 0) {
+                if (message.id == 0) { try read_all(); continue; }
+                if (message.id == 2) { one(try Proto::field(clear, message, 1)) catch (e) { if (e == OutOfBudget) { fail e; } } }
+                message = try Proto::next(clear, message);
+                continue;
+            }
+            if (!try ahead()) { return; }
+            if (at.id == 0) { if (type == 6) { try came_back(); } step_ = PAST_WAIT; return; }
+            Field f = at;
+            if (f.id == 2 && (type == 0 || type == 3 || type == 6)) { conversation(f) catch (e) { if (e == OutOfBudget) { fail e; } jid[0] = 0; } }
+            if (f.id == 7 && type == 4) {
+                Field id = try Proto::field(clear, f, 1); Field words = try Proto::field(clear, f, 2);
+                if (id.n > 0 && id.n < 128 && words.n > 0) { try name(id, 2, words); }
+            }
+        }
+    }
+    void name(Field id, int which, Field words) {
+        byte who[128]; copy(who, 0, clear, id.at, id.n);
+        if (try People::set(try People::make(who), which, clear, words.at, words.n)) { try Lists::person(who); }
+    }
+    long ms(Field f) { return f.value > 0 && f.value < 100000000000L ? f.value * 1000 : f.value; }
+
+    byte jid[128];                                          // of `chat`
+    Talk@ page_chat; int page_sent; bool page_news;         // what came of it, for a page we asked for
+
+    void conversation(Field f) {
+        Field has[64]; long heard = 0; Field phone;         // heard: the newest message that is not ours
+        for (Field g = try Proto::first(clear, f); g.id != 0; g = try Proto::next(clear, g)) {
+            if (g.id != 2) { if (g.id < 64) { try has[g.id] = g; } continue; }
+            if (heard != 0 && phone.n != 0) { continue; }
+            Field web = try Proto::field(clear, g, 1); Field key = try Proto::field(clear, web, 1); Field mine = try Proto::field(clear, key, 2);
+            if (mine.value == 0) { if (heard == 0) { heard = try ms(try Proto::field(clear, web, 3)); } }
+            else if (phone.n == 0) { phone = try Proto::field(clear, try Proto::field(clear, web, 40), 1); if (!try ends(phone, "@s.whatsapp.net")) { phone.n = 0; } }
+        }
+        Field id = has[1]; bool lid = try ends(id, "@lid"); bool number = try ends(id, "@s.whatsapp.net"); bool group = try ends(id, "@g.us");
+        if (id.n > 127 || !lid && !number && !group) { return; }
+        if (has[39].n > 0) { phone = has[39]; }
+        if (lid) { try pair(id, phone); }
+        if (number) { try pair(has[42].n > 0 ? has[42] : has[49], id); }
+        fill(jid, 0); copy(jid, 0, clear, id.at, id.n);
+        chat = try Chats::get(jid); fresh = chat == null;
+        if (fresh) { chat = try Chats::make(jid); }
+
+        Field words = has[38].n > 0 ? has[38] : has[13].n > 0 ? has[13] : has[43];
+        if (words.n > 0 && words.n < 1000) {
+            if (!group) { if (type != 6 || try People::make(jid).name == 0) { try name(id, 1, words); } }
+            else if (type != 6 || try chat.name == 0) { int was = try chat.name; try chat.name = try Store::put(clear, words.at, words.n); try Store::drop(was); }
+        }
+        if (type != 6) {                                    // an old page says nothing of how the chat is now
+            long last = heard > 0 ? heard : has[5].id != 0 ? try ms(has[5]) : try ms(has[12]);
+            if (last > try chat.last) { try chat.last = last; }
+            if (has[6].id != 0 && (fresh || type == 0)) { try chat.unread = has[6].value > 0 && has[6].value < 100000 ? (int)has[6].value : 0; }
+            if (has[7].id != 0) { try chat.closed = has[7].value != 0; }
+            if (has[9].id != 0) { try chat.timer = (int)has[9].value; }
+            if (has[16].id != 0) { try chat.archived = has[16].value != 0; }
+            if (has[24].id != 0) { try chat.pinned = has[24].value > 0; }
+            if (has[25].id != 0) { try chat.muted = try Syncs::until(has[25].value); }
+        }
+        if (has[21].n > 0) { try Trust::keep(jid, clear, has[21].at, has[21].n, has[22].value, has[28].value); }
+        npage = 0;
+        try Past::begin(chat);
+        message = try Proto::first(clear, f);
+    }
+
+    void one(Field web) {
+        if (web.n == 0) { return; }
+        Field key = try Proto::field(clear, web, 1); Field when = try Proto::field(clear, web, 3); Field id = try Proto::field(clear, key, 3); Field mine = try Proto::field(clear, key, 2);
+        long stub = try Proto::field(clear, web, 24).value;
+        if (stub == 128 || stub == 129) {                   // a business says what it is called
+            Field called = try Proto::field(clear, web, 26); Field whom = try Proto::field(clear, key, 4);
+            if (whom.n == 0) { whom = try Proto::field(clear, key, 1); }
+            if (called.n > 0 && whom.n > 0 && whom.n < 128) { try name(whom, 3, called); }
+        }
+        bool news = try Past::add(clear, web);
+        if (id.n > 0 && id.n < 128 && when.value > 0) { fill(page_id, 0); npage = copy(page_id, 0, clear, id.at, id.n); page_at = try ms(when); page_mine = mine.value != 0; }
+    }
+
+    void read_all() {
+        try Past::end();
+        page_chat = chat; page_sent = Past::sent; page_news = Past::oldest_is_news;
+        jid[0] = 0; chat = null;
+        try Chats::keep(page_chat); try Lists::changed(page_chat);
+    }
+
+    // ---- asking for more ----
+
+    Reach@ reach(Talk@ c) {
+        for (Reach@ r in Reach) { if (try r.chat == c) { return r; } }
+        Reach@ r = try new Reach; try r.chat = c; return r;
+    }
+    long hash() { return try Homes::hash(Past::id, 0, Past::n); }
+    bool gave_none(Talk@ c) { Reach@ r = try reach(c); long h = try hash(); for (int i = 0; i < try r.nsilent; i++) { if (try r.silent[i] == h) { return true; } } return false; }
+
+    // These leave in Past which message to ask by. The first: the newer side of the largest hole of over a week, as an old
+    // message alone often comes along with the newest ones; else the oldest.
+    bool before(Talk@ c) {
+        int many = try Past::count(c); int best = 0; long gap = WEEK; long was = 0;
+        for (int i = 0; i < many; i++) {
+            try Past::key_at(c, i);
+            if (i > 0 && Past::seconds - was > gap) { gap = Past::seconds - was; best = i; }
+            was = Past::seconds;
+        }
+        return many > 0 && try Past::key_at(c, best);
+    }
+    // The newest one, but not one that the phone has given no answer to.
+    bool after(Talk@ c) {
+        int many = try Past::count(c); int least = many > FULL ? many - FULL : 0;
+        if (many == 0) { return false; }
+        for (int round = 0; round < 2; round++) {
+            for (int i = many - 1; i >= least; i--) {
+                try Past::key_at(c, i);
+                if (try gave_none(c)) { if (round == 0 && i == many - 1 && !Past::mine) { break; } continue; }
+                if (round == 1 || i == many - 1 || !Past::mine) { return true; }
+            }
+        }
+        try reach(c).nsilent = 0;
+        return try Past::key_at(c, many - 1);
+    }
+    bool at_end(Talk@ c) { long end = try reach(c).end; return end != 0 && try before(c) && try hash() == end; }
+    bool may_go_on(Talk@ c) { int many = try Past::count(c); return many > 0 && many < FULL && !try at_end(c); }
+
+    int find(Talk@ c) { for (int i = 0; i < len(pages); i++) { if (try pages[i].chat == c) { return i; } } return -1; }
+    void remove(int i) { for (int k = i + 1; k < len(pages); k++) { try pages[k - 1] = try pages[k]; } try resize(pages, len(pages) - 1); }
+
+    void ask(Paging p) {
+        Talk@ c = p.chat; int i = try find(c);
+        if (i >= 0) {
+            if (try pages[i].sent || !p.wanted) {
+                if (p.wanted) { try pages[i].wanted = true; }
+                if (!p.recent && try pages[i].recent && try may_go_on(c)) { try pages[i].then_older = true; }
+                return;
+            }
+            try remove(i);
+        }
+        int many = try Past::count(c);
+        if (!try Cable::joined() || many == 0 || !p.recent && !p.top && !try may_go_on(c)) {
+            if (p.wanted) { p.sent = false; p.top = true; p.at = time_ms(); p.many = 0; try push(pages, p); }       // the answer is no, next tick
+            return;
+        }
+        byte id[128]; int k = 0; long when = 0; bool mine = false;
+        if (p.page > 0) { k = copy(id, 0, page_id, 0, npage); when = page_at; mine = page_mine; }
+        else {
+            if (!(p.recent ? try after(c) : p.top ? try Past::key_at(c, 0) : try before(c)) || Past::seconds == 0) { return; }
+            k = copy(id, 0, Past::id, 0, Past::n); when = Past::seconds * 1000; mine = Past::mine;
+        }
+        p.anchor = try Homes::hash(id, 0, k); p.mine = mine; p.many = p.recent || p.top || FULL - many > 50 ? 50 : FULL - many;
+        byte whose[128]; int m = try Chats::jid(c, whose); int start_ = Proto::n;
+        try Proto::number(2, 16L);
+        int request = try Proto::open(16); try Proto::number(1, 3L);
+            int about = try Proto::open(4);
+                try Proto::bytes(1, whose, 0, m); try Proto::bytes(2, id, 0, k); try Proto::flag(3, mine); try Proto::number(4, (long)p.many); try Proto::number(5, when);
+            try Proto::close(about);
+        try Proto::close(request);
+        byte all[600]; int size = Proto::n - start_; Proto::n = start_; copy(all, 0, Proto::b, start_, size);
+        byte sent[64]; try Mail::peer(all, 0, size, sent); p.request = try Homes::hash(sent, 0, try Bytes::length(sent));
+        p.sent = true; p.at = time_ms() + patience;
+        try push(pages, p);
+    }
+    void recently(Talk@ c) { Paging p; p.chat = c; p.recent = true; try ask(p); }
+    void further(Talk@ c) { Paging p; p.chat = c; try ask(p); }
+    pub void older(Talk@ c) { Paging p; p.chat = c; p.top = true; p.wanted = true; try ask(p); }
+
+    // The chat that is looked at is another one, or we are connected again.
+    pub void watched() {
+        Talk@ c = Lists::open == 0 || !try Cable::joined() ? null : try Chats::of(Lists::open);
+        was_empty = false;
+        if (c == null) { return; }
+        was_empty = try Past::count(c) == 0;
+        if (try Past::count(c) >= FULL || try at_end(c)) { try recently(c); } else { try further(c); }
+    }
+    pub void opened() { look = time_ms() + every; try watched(); }
+    pub void closed() {
+        for (int i = 0; i < len(pages); i++) { Paging p = try pages[i]; if (p.wanted && alive(p.chat)) { try Mail::older_came(p.chat, false); } }
+        try resize(pages, 0);
+        if (step_ == PAST_GET && alive(pull)) { try stop(); }           // from the beginning, when we are connected again
+    }
+
+    void asking() {
+        int now = time_ms();
+        for (int i = 0; i < len(pages); i++) {
+            Paging p = try pages[i];
+            if (alive(p.chat) && now - p.at < 0) { continue; }
+            try remove(i); i--;
+            if (!alive(p.chat)) { continue; }
+            if (p.sent) { try no_answer(p); }
+            else if (p.wanted) { try Mail::older_came(p.chat, false); }
+            else if (try p.chat.id == Lists::open) { try further(p.chat); }
+        }
+        if (!try Cable::joined() || Lists::open == 0) { return; }
+        Talk@ c = try Chats::of(Lists::open);
+        if (c == null) { return; }
+        if (was_empty && try Past::count(c) > 0) { was_empty = false; try further(c); }
+        if (now - look >= 0) { look = now + every; try recently(c); }
+    }
+
+    void no_answer(Paging p) {
+        if (p.wanted) { try Mail::older_came(p.chat, false); }
+        if (!p.recent || p.page > 0) { return; }
+        Reach@ r = try reach(p.chat);
+        if (try r.nsilent == 4) { try r.nsilent = 3; }
+        try r.silent[r.nsilent] = p.anchor; try r.nsilent += 1;
+        if (p.mine && try r.nsilent == 1 && try p.chat.id == Lists::open && try after(p.chat) && !Past::mine) { try recently(p.chat); }
+    }
+
+    // A page has come, perhaps with nothing in it.
+    void came_back() {
+        int i = 0;
+        while (i < len(pages) && !(try pages[i].sent && (asked != 0 ? try pages[i].request == asked : try pages[i].chat == page_chat))) { i++; }
+        if (i == len(pages)) { return; }
+        Paging p = try pages[i]; try remove(i);
+        Talk@ c = p.chat;
+        if (!alive(c)) { return; }
+        bool watched_ = try c.id == Lists::open;
+        if (p.recent) {
+            try reach(c).nsilent = 0;
+            if (page_news && page_sent >= p.many && p.page < 5 && npage > 0) { p.page++; p.sent = false; try ask(p); return; }      // there may be a hole behind it
+            if (p.wanted) { try older(c); } else if (p.then_older && watched_) { try further(c); }
+            return;
+        }
+        bool there = p.top ? try Past::key_at(c, 0) : try before(c);
+        bool more = page_sent > 0 && there && try hash() != p.anchor;
+        if (!more) { try reach(c).end = p.anchor; }
+        if (p.top) { try Mail::older_came(c, more); return; }
+        if (p.wanted) { try older(c); return; }
+        if (!watched_) { return; }
+        if (!more || try Past::count(c) >= FULL) { try recently(c); return; }
+        Paging next; next.chat = c; next.at = time_ms() + between; try push(pages, next);
+    }
+
+    pub void forget() { try stop(); begun = false; first = 0; top = 0; try resize(pages, 0); for (Reach@ r in Reach) { try free r; } look = 0; jid[0] = 0; }
+}

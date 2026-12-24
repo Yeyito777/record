@@ -272,7 +272,7 @@ module SideRows {
 
     // Direct messages: the pinned ones as they were arranged, then the others with the newest first.
     void direct(Channel@ c, bool stays) {
-        Seat s = try Folders::spot(try c.id);
+        Seat s = try Folders::seat(c);
         Direct d; d.c = c; d.pinned = s.pinned; d.order = s.order; d.key = try Model::recent(c); d.below = try c.position; d.stays = stays;
         long moved = s.recent == 0 ? 0L : (s.recent - 1420070400000L) << 22;
         if (moved > d.key) { d.key = moved; }
@@ -280,7 +280,7 @@ module SideRows {
         int j = len(directs) - 1;
         while (j > 0) {
             Direct o = try directs[j - 1];
-            bool first = d.pinned != o.pinned ? d.pinned : d.pinned ? d.order < o.order : d.below != o.below ? d.below < o.below : d.key > o.key;
+            bool first = d.pinned != o.pinned ? d.pinned : d.pinned && d.order != o.order ? d.order < o.order : d.below != o.below ? d.below < o.below : d.key > o.key;
             if (!first) { break; }
             try directs[j] = o; j--;
         }

@@ -498,7 +498,7 @@ module Side {
     void arrange(int by) {
         Row r = try SideRows::here();
         if (r.kind == ROW_CHANNEL && try Homes::is_place(r.place)) {
-            Seat s = try Folders::spot(r.id);
+            Seat s = try Folders::seat(r.channel);
             if (!s.pinned) { try App::tell("Unpinned chats follow recent activity; pin one with p to arrange it.", TONE_MUTED); return; }
             for (int i = SideRows::at + (by > 0 ? 1 : -1); i >= 0 && i < len(SideRows::list); i += by > 0 ? 1 : -1) {
                 Row o = try SideRows::list[i];
