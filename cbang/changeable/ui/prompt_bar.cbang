@@ -11,7 +11,7 @@ module PromptBar {
         User@ u = try m.author;
         if (!alive(u)) { return; }
         Guild@ g = try m.channel.guild;
-        try ink(alive(g) || try Homes::us(u) ? Theme::accent : try Theme::person(try u.id));
+        try ink(alive(g) || try Homes::us(u) ? Theme::accent : try Theme::person(u));
         n = try Mentions::called(g, u, line, n, n + 200);
         try add(": ");
     }

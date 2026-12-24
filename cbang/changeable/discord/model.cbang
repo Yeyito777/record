@@ -43,7 +43,7 @@ struct Channel {
     bool asking; CallKind asked;    // a request for messages is under way, or was the last: which ones
 }
 
-struct User { long id; int name; int shown; int avatar; bool bot; }
+struct User { long id; int name; int shown; int avatar; bool bot; long hue; }      // hue: what their colour is made of; a service says it by the text their id is there, as "hue"
 
 // Somebody in a server: what they are called there, and the role that colours their name.
 struct Member { Guild@ guild; User@ user; int nick; Role@ paint; int height; }      // height: how far up their highest role is
@@ -135,7 +135,7 @@ module Model {
         if (id == 0) { return null; }
         Named n = try Ids::get(id);
         n.id = id;
-        if (!alive(n.user)) { n.user = try new User; try n.user.id = id; try Ids::set(n); }
+        if (!alive(n.user)) { n.user = try new User; try n.user.id = id; byte digits[24]; try n.user.hue = try Bytes::hash(digits, 0, try Bytes::put_number(digits, 0, id)); try Ids::set(n); }
         return n.user;
     }
 
@@ -144,6 +144,8 @@ module Model {
         if (id == 0) { return null; }
         User@ u = try someone(id);
         int name = try Json::get(list, src, v, "username");
+        int hue = try Json::get(list, src, v, "hue");
+        if (hue != 0) { try u.hue = try Bytes::hash(src, try list[hue].at, try list[hue].n); }
         if (name != 0) {                                    // some events carry only the id
             int was = try u.name; int was_shown = try u.shown;
             try u.name = try keep(u.name, list, src, name);

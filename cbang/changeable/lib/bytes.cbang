@@ -48,6 +48,13 @@ module Bytes {
         return at + n;
     }
 
+    // The FNV-1a hash of 32 bits.
+    pub long hash(const byte[] src, int at, int n) {
+        long h = 2166136261L;
+        for (int i = 0; i < n; i++) { h = ((h ^ try src[at + i]) * 16777619L) & 0xffffffffL; }
+        return h;
+    }
+
     pub bool same(const byte[] a, int at, const byte[] b, int from, int n) {
         for (int i = 0; i < n; i++) { if (try a[at + i] != try b[from + i]) { return false; } }
         return true;

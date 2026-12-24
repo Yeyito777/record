@@ -261,7 +261,7 @@ module IgMe {
     void person(int u) {
         int f = try IgRead::get(u, "interop_messaging_user_fbid"); if (!(try IgRead::some(f))) { f = try number_of(u); }
         try IgText::add("{\"id\":\""); try IgText::num("", try Homes::id(HOME_INSTAGRAM, try IgRead::hash(f)));
-        fill(words, 0); int n = try IgRead::put(words, 0, try number_of(u)); try IgText::str("\",\"pk\":", words, n);
+        fill(words, 0); int n = try IgRead::put(words, 0, try number_of(u)); try IgText::str("\",\"pk\":", words, n); try IgText::str(",\"hue\":", words, n);
         nname = try IgRead::label(name, 0, try IgRead::get(u, "username")); if (nname == 0) { nname = try IgRead::put(name, 0, try number_of(u)); }
         try IgText::str(",\"username\":", name, nname);
         int m = nname; nname = 0; try called(u);
@@ -344,7 +344,7 @@ module IgMe {
                 n++;
             }
         }
-        if (try g.active < newest) { try g.active = newest; }
+        if (try g.active == 0) { try g.active = newest; }
         long last = try g.active == 0 ? 0L : try Homes::when(try g.active, 0x3fffffL);
         if (n > 0) { upto = read; } else { upto = try g.active; }
         if (try g.marked && try g.folder == 0 && n == 0) { n = 1; upto = newest - 1; }

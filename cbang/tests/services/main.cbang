@@ -145,6 +145,12 @@ module Test {
             try Look::check(try here.why == 0 && try Bytes::is(words, 0, n, "some words"), "a file it gets itself");
             try Look::check(try nowhere.why != 0 && try Bytes::is(words, 0, try Store::get(try nowhere.why, words, 0, 32), "it is gone"), "and why it could not");
             try file_remove(here.path);
+            for (Guild@ g in Guild) { try g.seen = false; }
+            try Look::trick("invalid");
+            try Look::next();
+        } else if (s == 16) {
+            for (Guild@ g in Guild) { if (!(try g.seen)) { return; } }
+            try Look::check(alive(MadeUp::first) && alive(MadeUp::other) && try MadeUp::other.nmessages > 0, "Discord starting anew does not take its chats away");
             try Look::done();
         }
     }

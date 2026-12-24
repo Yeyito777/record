@@ -35,11 +35,8 @@ module Theme {
     pub Pen with(Pen p, int attr) { p.attr |= attr; return p; }
 
     // The colour somebody has where no role gives them one: always the same for the same person.
-    pub int person(long id) {
-        byte digits[24];
-        int n = try Bytes::put_number(digits, 0, id);
-        long h = 2166136261L;
-        for (int i = 0; i < n; i++) { h = ((h ^ try digits[i]) * 16777619L) & 0xffffffffL; }
+    pub int person(User@ u) {
+        long h = try u.hue;
         int bases[] = { 0xffb86c, 0xbd93f9, 0x50fa7b, 0xff79c6, 0x8be9fd, 0xf1fa8c, 0xa6e3a1, 0xfab387 };
         int base = try bases[(int)(h % 8)];
         float tint = -0.18 + 0.03 * (float)((h / 8) % 16);

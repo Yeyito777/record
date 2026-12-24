@@ -41,7 +41,7 @@ cat > "$d/config/config.json" <<C
                "rules": [ { "extensions": ["gif", "png", "jpg", "jpeg", "webp", "svg", "pdf", "html", "mp3", "wav", "flac", "ogg", "opus", "m4a", "mp4", "mov", "webm", "mkv", "md", "py", "txt"],
                             "command": "true", "args": ["{path}"] } ] } }
 C
-mkdir -p "$d/data/instagram"
+rm -rf "$d/data/instagram"; mkdir -p "$d/data/instagram"         # its messages are made anew, later
 echo '{"cookies":{"sessionid":"demo-session-not-real","csrftoken":"demo","ds_user_id":"17841400000000001"}}' > "$d/data/instagram/session.json"
 "$here/tools/build" "$here/tools/cbang" build "$d" || exit 1
 [ -n "$DC_DEMO_SOUND" ] || export SDL_AUDIO_DRIVER=dummy SDL_AUDIODRIVER=dummy        # calls in it are silent, and hear nothing

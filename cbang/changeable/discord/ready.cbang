@@ -14,7 +14,7 @@ module Ready {
     pub void begin(const Json1[] list, const byte[] src, int body) {
         busy = true; d = body; stage = 0;
         for (Guild@ g in Guild) { try g.seen = false; }
-        for (Channel@ c in Channel) { try c.seen = false; try c.stale = true; }
+        for (Channel@ c in Channel) { try c.seen = try Homes::service(c) >= 0; if (!(try c.seen)) { try c.stale = true; } }      // READY is about Discord's alone
         for (Voice@ v in Voice) { try free v; }
         for (Typing@ t in Typing) { try free t; }
         int me = try Json::get(list, src, d, "user");
