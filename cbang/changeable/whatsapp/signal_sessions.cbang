@@ -291,7 +291,8 @@ module Sessions {
                 Skipped k = try skips[i];
                 if (k.chain != chain || k.number != number) { continue; }
                 copy(made, k.key);
-                try drop_skipped(i);
+                for (; i + 1 < len(skips); i++) { try skips[i] = try skips[i + 1]; }
+                try resize(skips, len(skips) - 1);
                 return;
             }
             fail Repeated;
@@ -306,14 +307,17 @@ module Sessions {
         }
         int many = 0;
         for (int i = 0; i < len(skips); i++) { if (try skips[i].chain == chain) { many++; } }
-        for (int i = 0; many > AHEAD; ) { if (try skips[i].chain == chain) { try drop_skipped(i); many--; } else { i++; } }
+        if (many > AHEAD) {                                 // the oldest go
+            int left = 0;
+            for (int i = 0; i < len(skips); i++) {
+                Skipped k = try skips[i];
+                if (k.chain == chain && many > AHEAD) { many--; } else { try skips[left] = k; left++; }
+            }
+            try resize(skips, left);
+        }
         try advance(c.key, made);
         c.next++;
         try s.chains[chain] = c;
-    }
-    void drop_skipped(int i) {
-        for (; i + 1 < len(skips); i++) { try skips[i] = try skips[i + 1]; }
-        try resize(skips, len(skips) - 1);
     }
 
     // Decrypts a message with the session in `s`, which goes on by it. Returns the length of the text in dst.
@@ -332,7 +336,12 @@ module Sessions {
             if (s.nchains == 5) {                           // the oldest goes, and what was missing of it
                 for (int i = 0; i < 4; i++) { try s.chains[i] = try s.chains[i + 1]; }
                 s.nchains = 4; chain = 4;
-                for (int i = len(skips) - 1; i >= 0; i--) { if (try skips[i].chain == 0) { try drop_skipped(i); } else { try skips[i].chain--; } }
+                int left = 0;
+                for (int i = 0; i < len(skips); i++) {
+                    Skipped k = try skips[i];
+                    if (k.chain > 0) { k.chain--; try skips[left] = k; left++; }
+                }
+                try resize(skips, left);
             }
             ChainKey c; byte key[32];
             try turn(their, key); copy(c.key, key); copy(c.their, their);

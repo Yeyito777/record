@@ -1,9 +1,10 @@
 // Pictures, files, voice, history and the like: each is encrypted with a key of its own that is in the message, and
-// lies on a server where anybody could take it. A file is worked on in pieces of any size, in as many ticks as it takes.
+// lies on a server where anybody could take it. A file is worked on in pieces of any size,
+// in as many ticks as it takes: 64 KB are about a millisecond to read, two and a half to write.
 //
 //     MediaFile@ m = try Media::take("Image", key, at);        to read one; key[at..at + 32) is the mediaKey of the message
 //     int n = try Media::read(m, src, from, n, dst, to);   as it comes in: returns how much of it is clear now, at most n + 32
-//     int n = try Media::read_end(m, dst, to);             the rest. BadMac if this is not the file that was sent: use nothing of it then
+//     int n = try Media::read_end(m, dst, to);             the rest; m.size is all of it. BadMac if this is not the file that was sent: use nothing of it then
 //
 //     MediaFile@ m = try Media::make("Image");                 to write one, with a new m.key
 //     int n = try Media::write(m, src, from, n, dst, to);  at most n + 16 bytes
@@ -59,7 +60,7 @@ module Media {
         try m.nrest = had + n - many;
     }
 
-    // Encrypted bytes on their way in or out.
+    // Encrypted bytes on their way out.
     void seen(MediaFile@ m, const byte[] b, int at, int n) {
         try m.mac = try Hmac::add(try m.mac, b, at, n);
         try m.sealed = try Sha::add(try m.sealed, b, at, n);
@@ -71,9 +72,8 @@ module Media {
         int many = ready > 0 ? ready - ready % 16 : 0;
         try gather(m, src, from, n, dst, to, many);
         if (many == 0) { return 0; }
-        try seen(m, dst, to, many);
+        try m.mac = try Hmac::add(try m.mac, dst, to, many);
         try Aes::less(try m.aes, m.chain, dst, to, many);
-        try m.clear = try Sha::add(try m.clear, dst, to, many);
         try m.size += many;
         return many;
     }
@@ -83,14 +83,12 @@ module Media {
         int n = try m.nrest - 10;
         if (n < 16 || n % 16 != 0) { fail BadMac; }
         try copy(last, m.rest);
-        try seen(m, last, 0, n);
+        try m.mac = try Hmac::add(try m.mac, last, 0, n);
         try Hmac::finish(try m.mac, mac, 0);
         if (!(try Bytes::same(mac, 0, last, n, 10))) { fail BadMac; }
-        try Sha::finish(try Sha::add(try m.sealed, last, n, 10), m.sealed_sum, 0);
         try Aes::less(try m.aes, m.chain, last, 0, n);
         n -= try Aes::padding(last, n);
         try Bytes::move(dst, to, last, 0, n);
-        try Sha::finish(try Sha::add(try m.clear, last, 0, n), m.sum, 0);
         try m.size += n;
         return n;
     }

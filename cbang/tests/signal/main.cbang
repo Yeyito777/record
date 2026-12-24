@@ -4,7 +4,7 @@ module Test {
     int line; byte held[16000000]; int nheld; byte some[60000];
     byte queue[16000000]; int nqueue; int sent;
     int part_at[40]; int part_n[40]; byte out[12000000]; byte jid[128]; byte jid2[128];
-    long slowest[128]; MediaFile@ file;
+    MediaFile@ file;
 
     void text(int i, byte[] dst) { fill(dst, 0); try Bytes::move(dst, 0, held, try part_at[i], try part_n[i]); }
     int number(int i) { return try get_int(held, try part_at[i]); }
@@ -80,7 +80,6 @@ module Test {
         else if (kind == 'Q') { byte iv[12]; try text(1, words); copy(iv, 0, held, part_at[3], 12); int m = try Media::again_open(held, a, words, held, part_at[2], part_n[2], iv, out); try give(out, 0, m); }
         else if (kind == 'K') { try Keep::save(); }
         else if (kind == '!') { try Keep::again_from_disk(); try Signal::forget(); }
-        else if (kind == 'T') { byte b[128]; for (int i = 0; i < 128; i++) { if (try slowest[i] > 300) { b[0] = (byte)i; print("  at most", (int)(try slowest[i]), "us for", b); } } }
         else {
             int good = try number(0); int bad = try number(1);
             print("signal:", good, "right,", bad, "wrong"); quit();
@@ -89,12 +88,10 @@ module Test {
     byte words[2000]; int nqueue_at;
 
     void answer(int kind, int at, int n) {
-        int stack = Proto::n; long began = time_us();
+        int stack = Proto::n;
         if (goes_on) { try changes(); }
         else { try ask_one(kind, at, n, stack); }
         if (stack != Proto::n) { print("Proto is not as it was after", kind); quit(); }
-        began = time_us() - began;
-        if (began > try slowest[kind & 127]) { try slowest[kind & 127] = began; }
         try put_int(queue, nqueue_at, nqueue - nqueue_at - 5);
     }
 

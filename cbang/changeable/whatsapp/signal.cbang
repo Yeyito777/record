@@ -90,7 +90,7 @@ module Signal {
     pub bool make_prekeys(int many) {
         try ready();
         if (next_id - first_new >= many) { return true; }
-        for (int i = 0; i < 12 && next_id - first_new < many; i++) { try make_one(); }
+        for (int i = 0; i < 8 && next_id - first_new < many; i++) { try make_one(); }
         try write();
         return next_id - first_new >= many;
     }

@@ -8,7 +8,7 @@
 //     try AppState::snapshot(name, src, from, n);      a SyncdSnapshot, or
 //     try AppState::patch(name, src, from, n, v);      a SyncdPatch; v is its version if it does not say
 //     while (try AppState::next()) { ... }             one change each: in AppState::text stands its index (JSON, as `index` says) and
-//                                                      its SyncActionValue (`action`); `removed`: it is no longer so. Some hundred a tick
+//                                                      its SyncActionValue (`action`); `removed`: it is no longer so. Some thirty a tick
 //     try AppState::finish();                          only now is anything kept. `doubtful`: the sum is wrong, something is missing
 //
 // A patch whose changes were too many has them in a file of their own: `patch` then returns true, `outside` is where
