@@ -225,8 +225,8 @@ export class VoiceServer {
   /** Everyone begins anew, encrypted or not. */
   async turnTo(version: number): Promise<void> {
     const id = this.transition++;
-    const ready = this.next((op, d) => op === 23 && d.transition_id === id);
     if (version === 0) {
+      const ready = this.next((op, d) => op === 23 && d.transition_id === id);
       this.say(21, { transition_id: id, protocol_version: 0 });
       await ready;
       this.version = 0; this.turned = Date.now();

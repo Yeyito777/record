@@ -30,7 +30,7 @@ one() {
     # no display: what a test opens must not come up on the user's screen
     out=$(env -u DISPLAY -u WAYLAND_DISPLAY DC_DATA="$d/data" CBANG_NO_BACKGROUND_BUILD=1 timeout "${DC_TEST_SECONDS:-100}" "$CB" "$d" --headless --allow files,pty --fps $fps 2>&1)
     [ -z "$server" ] || kill "$server" 2>/dev/null
-    echo "$out" | grep -v '^cbang: ' | tail -n 80
+    echo "$out" | grep -v '^cbang: ' | tail -n ${DC_TEST_LINES:-80}
     echo "$out" | grep -q "^$1: [0-9]* right, 0 wrong" && return 0
     echo "$1: FAILED"; echo "$out" | grep '^cbang: ' | tail -n 4
     return 1
