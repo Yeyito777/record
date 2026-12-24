@@ -89,7 +89,7 @@ module MadeUp : Services(10) {
     void post(Message@ m) { try note("post"); sending = m; }
     void edit(Message@ m, const byte[] words, int n, int was) { try note("edit"); if (refuses) { try Discord::not_edited(was, try m.id); } try Store::drop(was); }
     void delete(Channel@ c, long id, int was) { try note("delete"); if (refuses) { try Discord::not_deleted(c, was, id); } try Store::drop(was); }
-    void react(Message@ m, const byte[] emoji, int n, bool yes) { try note(yes ? "react" : "unreact"); }
+    void react(Message@ m, const byte[] emoji, int n, bool yes) { try note(yes ? "react" : "unreact"); try Discord::reacted(m, 0, emoji, n, yes); }
     void read(Channel@ c) { try note("read"); }
     void typing(Channel@ c) { try note("typing"); }
 }

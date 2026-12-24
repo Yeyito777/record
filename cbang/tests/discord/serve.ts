@@ -5,11 +5,13 @@ import { DEMO_TOKEN } from "../../../src/demo/env";
 import { imageVariant, snowflake } from "../../../src/demo/data";
 import { DemoDiscordServer, type FakeGatewaySocket } from "../../../src/demo/server";
 import { Calls } from "../lib-call";
+import { FakeInstagram } from "../lib-instagram";
 
 const dir = process.argv[2]!;
 const beatMs = Number(process.env.DC_TEST_BEAT_MS ?? 1000);
 const server = new DemoDiscordServer({ latencyMs: 5, olderPageDelayMs: 5, anchorMs: Date.now() });
 const world = server.world as any;
+const instagram = new FakeInstagram(Date.now(), 60, process.env.DC_TEST_FAST ? { minDelayMs: 0, maxDelayMs: 30 } : {});
 let deaf = false;               // heartbeats go unanswered
 let refuse: Array<() => Response> = [];   // what the next requests for messages get
 let connections = 0;
@@ -93,7 +95,19 @@ const spoken = async (payload: any, form: FormData): Promise<string> => {
 };
 const calls: Calls = new Calls(world.self.id, (type, data) => server.dispatch(type, data), (channel) => world.guilds.flatMap((guild: any) => guild.voiceStates).filter((v: any) => v.channelId === channel).map((v: any) => v.userId));
 let held_back: Promise<void> | undefined, let_go = () => {};         // the commands of a server's apps
+const MAYA = "340120000000000001";
+const refusal = (code: number) => () => new Response("for (;;);" + JSON.stringify({ data: {}, errors: [{ code, message: "no" }] }));
 const tricks: Record<string, () => Response | Promise<Response> | void> = {
+  "ig-says": () => instagram.says(MAYA, "a fresh word"),
+  "ig-verdict": () => instagram.says(MAYA, `complaints ${instagram.complaints.length}`),
+  "ig-tokens": () => { instagram.dtsg = "NAcOther:17:1700000001"; instagram.lsd = "AVqOther"; },
+  "ig-numbers": () => { instagram.ids.IGDThreadDetailQuery = "39768212509458799"; },
+  "ig-down": () => { instagram.next.push(() => new Response("", { status: 503 })); },
+  "ig-stranger": () => { instagram.next.push(() => new Response("", { status: 302, headers: { location: "https://www.instagram.com/accounts/login/?next=/" } })); },
+  "ig-refuses": () => { instagram.next.push(refusal(1675004)); },
+  "ig-loses": () => { instagram.next.push((name) => { instagram.lost = name; return new Response("", { status: 502 }); }); },
+  "ig-reacts": () => { const t = instagram.find(MAYA)!; t.messages.at(-1)!.reactions = [{ emoji: "🔥", senderFbid: t.users[0]!.fbid }]; },
+  "ig-unsends": () => { const t = instagram.find(MAYA)!; t.messages = t.messages.filter((m) => m.content.kind !== "text" || m.content.text !== "a fresh word"); },
   rings: () => calls.rings(dm.id, other.id),          // somebody calls us, gives up, comes, goes, ...
   over: () => calls.over(dm.id),
   comes: () => calls.comes(third.id),
@@ -268,6 +282,8 @@ const web = Bun.serve({
     const [, called, how] = /\/channels\/(\d+)\/call\/(ring|stop-ringing)$/.exec(path) ?? [];
     if (called) { const { recipients } = JSON.parse(await request.text()); if (how === "ring") calls.ring(called, recipients); else { calls.stopped = recipients; calls.update(called, []); } return new Response(null, { status: 204 }); }
     if (path === late) return asked++ < 2 ? new Response("", { status: 404 }) : server.fetch(`https://${host}/external/demo-2/a`);          // first for the small one, then for the whole
+    const other_place = await instagram.answer(request);
+    if (other_place) return other_place;
     if (path === "/api/v9/gateway") return json({ url: "wss://gateway.discord.gg" });
     if (request.headers.get("host") === "discord.com" && request.headers.get("authorization") !== DEMO_TOKEN) return json({ message: "401: Unauthorized" }, 401);
     if (request.headers.get("host") === "discord.com" && request.headers.get("x-discord-timezone") !== Intl.DateTimeFormat().resolvedOptions().timeZone) return json({ message: "The wrong time zone" }, 400);

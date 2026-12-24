@@ -1,0 +1,159 @@
+// Logging in to Instagram, with cookies that are pasted or those of the browser, and its commands.
+module IgLogin {
+    pub byte browser[256];                          // the program that has them
+    Running@ job; bool looking; byte tab[24]; byte args[320]; int nargs;
+    void bad() { try App::tell("Invalid Instagram cookies. Include sessionid, csrftoken and ds_user_id from the same signed-in browser session. Run /login instagram for help.", TONE_WARNING); }
+
+    pub void begin(const byte[] rest, int n) {
+        int end = try Typed::word_end(rest, 0, n);
+        if (n == 0) {
+            try help("Paste your Instagram cookies in Record:\n/login instagram sessionid=…; csrftoken=…; ds_user_id=…\nOr paste the full Cookie request header after /login instagram.\nSign in to instagram.com in any browser. Open DevTools → Network,\nreload, select an instagram.com request, and copy its Cookie header.\nKeep these cookies private, like a password.\nOptional browser import: /login instagram browser [tab ID]");
+            return;
+        }
+        if (try ServiceSwitch::word(rest, 0, end, "browser")) {
+            int from = end; while (from < n && try Slash::blank(try rest[from])) { from++; }
+            if (from < n && !(try digits(rest, from, n))) { try Typed::usage("Usage: /login instagram browser [numeric tab ID]"); return; }
+            try import(rest, from, n);
+            return;
+        }
+        if (try digits(rest, 0, n)) { try import(rest, 0, n); return; }
+        // what is not right must not end a connection that works
+        int before = try Store::put(IgWire::jar, 0, try Bytes::length(IgWire::jar));
+        bool good = try IgCookies::pasted(rest, n);
+        if (!good) { fill(IgWire::jar, 0); try Store::get(before, IgWire::jar, 0, len(IgWire::jar)); }
+        try Store::drop(before);
+        if (!good) { try bad(); return; }
+        try App::tell("Connecting to Instagram…", TONE_MUTED);
+        try Instagram::logged_in();
+    }
+    void help(const byte[] lines) { try Chat::say(lines, try Bytes::length(lines), TONE_WARNING); }
+    bool digits(const byte[] src, int a, int b) { for (int i = a; i < b; i++) { if (try src[i] < '0' || try src[i] > '9') { return false; } } return b > a && b - a < 20; }
+
+    // ---- from the browser ----
+
+    void import(const byte[] src, int a, int b) {
+        try stop();
+        if (browser[0] == 0) { copy(browser, Hosts::port > 0 ? "false" : "vimbrowser-cli"); }          // a test has nothing to do with the real one
+        fill(tab, 0); try Bytes::move(tab, 0, src, a, b - a);
+        try Instagram::stop();
+        try App::tell("Importing Instagram session from vimbrowser…", TONE_MUTED);
+        fill(args, 0); nargs = try Bytes::put(args, 0, browser) + 1; nargs = try Bytes::put(args, nargs, tab);
+        looking = b > a;
+        if (looking) { job = try Run::start("exec \"$1\" tabs --json 2>/dev/null", args, nargs, "", 0, 15000); } else { try cookies(); }
+    }
+    void cookies() {
+        looking = false;
+        if (tab[0] != 0) { job = try Run::start("VIMBROWSER_CLI_COOKIE_VALUES=1 exec \"$1\" cookies \"$2\" https://www.instagram.com/ 2>/dev/null", args, nargs, "", 0, 15000); }
+        else { job = try Run::start("VIMBROWSER_CLI_COOKIE_VALUES=1 exec \"$1\" cookies --url https://www.instagram.com/ 2>/dev/null", args, nargs, "", 0, 15000); }
+    }
+    pub void stop() { if (job != null) { try Run::stop(job); try over(); } }
+    void over() { fill(IgText::raw, 0); try fill(job.said, 0); try free job; job = null; }
+
+    pub void step() {
+        if (job == null || !(try Run::over(job))) { return; }
+        bool good = try job.status == 0 && try heard();
+        if (good && looking) { good = try right_tab(); try over(); if (good) { try cookies(); return; } }
+        else {
+            if (good) { good = try taken(); }
+            try over();
+        }
+        if (good) { try Instagram::logged_in(); } else { try Instagram::login_failed("Could not import Instagram auth. Sign in in vimbrowser, then /login instagram browser [tab ID], or paste cookies with /login instagram <cookies>."); }
+    }
+    int nsaid;
+    bool heard() { nsaid = try job.n; try Bytes::move(IgText::raw, 0, job.said, 0, nsaid); return try IgText::read(IgText::raw, nsaid); }
+    bool right_tab() {
+        byte url[64];
+        for (int t = try Json::first(IgText::back, try Json::get(IgText::back, IgText::raw, 1, "tabs")); t != 0; t = try Json::next(IgText::back, t)) {
+            byte id[24]; Json1 j = try IgText::back[try Json::get(IgText::back, IgText::raw, t, "id")];
+            if (j.n > 20 || j.n != try Bytes::length(tab) || !(try Bytes::same(IgText::raw, j.at, tab, 0, j.n))) { continue; }
+            fill(url, 0); try Json::text(IgText::back, IgText::raw, try Json::get(IgText::back, IgText::raw, t, "url"), url, 0, 40);
+            return try Bytes::is(url, 0, 26, "https://www.instagram.com/") || try Bytes::is(url, 0, 25, "http://www.instagram.com/");
+        }
+        return false;
+    }
+    bool taken() {
+        fill(IgWire::jar, 0);
+        byte name[128]; byte value[8192];
+        for (int c = try Json::first(IgText::back, try Json::get(IgText::back, IgText::raw, 1, "cookies")); c != 0; c = try Json::next(IgText::back, c)) {
+            int d = try Json::get(IgText::back, IgText::raw, c, "domain");
+            if (!(try Json::is(IgText::back, IgText::raw, d, ".instagram.com") || try Json::is(IgText::back, IgText::raw, d, "instagram.com") || try Json::is(IgText::back, IgText::raw, d, "www.instagram.com") || try Json::is(IgText::back, IgText::raw, d, ".www.instagram.com"))) { continue; }
+            int n = try Json::text(IgText::back, IgText::raw, try Json::get(IgText::back, IgText::raw, c, "name"), name, 0, 128); int m = try Json::text(IgText::back, IgText::raw, try Json::get(IgText::back, IgText::raw, c, "value"), value, 0, 8192);
+            if (try IgCookies::fair(name, n, value, m)) { try IgWire::set(name, 0, n, value, 0, m); }
+        }
+        return try IgCookies::enough();
+    }
+}
+
+// Looking for somebody to write to.
+module IgSearch {
+    byte wanted[40]; int n; byte note[512];
+
+    // The chat with the one of this name, or null. `number`: the number they have there, if they are known by that.
+    IgChat@ with(int number, int m) {
+        byte name[128]; byte pk[64]; byte other[64]; if (number != 0) { try IgRead::put(pk, 0, number); }
+        for (IgChat@ g in IgChat) {
+            if (try g.channel.kind != 1 || try g.channel.npeople != 1) { continue; }
+            if (number != 0) { int k = try Store::get(try g.pk, other, 0, 64); if (k == m && try Bytes::same(pk, 0, other, 0, k)) { return g; } continue; }
+            User@ u = try Model::person(try g.channel.people[0]);
+            if (alive(u) && try g.folder == 0 && try same(name, try Store::get(try u.name, name, 0, 128))) { return g; }
+        }
+        return null;
+    }
+    bool same(const byte[] name, int m) { if (m != n) { return false; } for (int i = 0; i < n; i++) { if (try Bytes::lower(try name[i]) != try wanted[i]) { return false; } } return true; }
+    void tell(const byte[] a, const byte[] b, Tone tone) { fill(note, 0); int k = try Bytes::put(note, 0, a); k = try Bytes::put(note, k, wanted); try Bytes::put(note, k, b); try App::tell(note, tone); }
+
+    pub void begin(const byte[] src, int from, int m) {
+        fill(wanted, 0); n = m;
+        for (int i = 0; i < m; i++) { try wanted[i] = (byte)(try Bytes::lower(try src[from + i])); }
+        IgChat@ g = try with(0, 0);
+        if (g != null) { try App::go(try g.channel); return; }
+        if (!(try Instagram::connected())) { try App::tell("Instagram is not connected.", TONE_WARNING); return; }
+        if (try IgWire::any(IG_SEARCH, 0L)) { return; }
+        try tell("Looking up @", "…", TONE_MUTED);
+        byte id[40]; try Instagram::session_id(id);
+        try IgText::begin("{\"data\":{\"context\":\"blended\",\"include_reel\":\"true\""); try IgText::str(",\"query\":", wanted, n); try IgText::str(",\"rank_token\":\"\",\"search_session_id\":", id, 36);
+        try IgText::add(",\"search_surface\":\"web_top_search\"},\"hasQuery\":true}");
+        try Instagram::ask_now(IG_SEARCH, "/");
+    }
+    pub void answered(IgEnd end, const byte[] why, int data) {
+        if (end != IG_FINE) { fill(note, 0); try Bytes::put(note, try Bytes::put(note, 0, "Search failed: "), why); try App::tell(note, TONE_WARNING); return; }
+        byte name[256]; int some = 0; byte names[1024]; int k = 0;
+        for (int e = try IgRead::first(try IgRead::get(try IgRead::get(data, "xdt_api__v1__fbsearch__topsearch_connection"), "users")); e != 0; e = try IgRead::next(e)) {
+            int u = try IgRead::get(e, "user"); int number = try IgRead::get(u, "id"); if (!(try IgRead::some(number))) { number = try IgRead::get(u, "pk"); }
+            byte digits[64]; int m = try IgWire::list[number].n > 40 ? 0 : try IgRead::put(digits, 0, number);
+            if (!(try IgRead::digits(digits, m))) { continue; }
+            int l = try IgRead::label(name, 0, try IgRead::get(u, "username"));
+            if (try same(name, l)) {
+                IgChat@ g = try with(number, m); bool new_one = g == null;
+                if (new_one) { g = try IgMe::begin_with(u); }
+                if (g == null) { return; }
+                try App::go(try g.channel);
+                if (new_one) { try tell("New chat with @", ": your first message creates it.", TONE_MUTED); }
+                return;
+            }
+            if (some < 5) { k = try Bytes::put(names, k, some > 0 ? ", @" : "@"); try Bytes::move(names, k, name, 0, l); k += l; some++; }
+        }
+        if (some == 0) { try tell("No Instagram account named @", ".", TONE_WARNING); return; }
+        fill(note, 0); int at = try Bytes::put(note, 0, "No account named @"); at = try Bytes::put(note, at, wanted); at = try Bytes::put(note, at, ". Did you mean "); try Bytes::move(note, at, names, 0, k); try Bytes::put(note, at + k, "?");
+        try App::tell(note, TONE_WARNING);
+    }
+}
+
+module DirectCommand : Commands(32) {
+    void name(byte[] dst) { if (try ServiceSwitch::on(HOME_INSTAGRAM)) { copy(dst, "dm"); } }
+    void about(byte[] dst) { copy(dst, "Start or open an Instagram chat: /dm <username>"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) {
+        int from = n > 0 && try rest[0] == '@' ? 1 : 0; bool good = n - from >= 1 && n - from <= 30;
+        for (int i = from; i < n; i++) { if (!(try Markup::word(try rest[i])) && try rest[i] != '.') { good = false; } }
+        if (!good) { try Typed::usage("Usage: /dm <instagram username>"); return; }
+        try IgSearch::begin(rest, from, n - from);
+    }
+}
+
+module AcceptCommand : Commands(33) {
+    void name(byte[] dst) { if (try ServiceSwitch::on(HOME_INSTAGRAM)) { copy(dst, "accept"); } }
+    void about(byte[] dst) { copy(dst, "Accept the open Instagram message request"); }
+    int words(byte[] dst) { return 0; }
+    void run(const byte[] rest, int n) { if (n > 0) { try Typed::usage("Usage: /accept (in an Instagram message request)"); return; } try IgSend::accept(); }
+}

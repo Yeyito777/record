@@ -315,6 +315,7 @@ module Chat {
     void nothing(Channel@ c, Pen p) {
         if (pins ? Discord::pinning : try c.asking) { try busy_row(pane.row, "Loading messages…", p); return; }
         if (!pins && !(try c.held)) { return; }
+        if (!pins && try c.topic != 0 && try Homes::service(c) >= 0) { fill(words, 0); try Store::get(try c.topic, words, 0, len(words) - 1); try Screen::say(pane.row, pane.col + 1, words, p); return; }
         try Screen::say(pane.row, pane.col + 1, pins ? "No pinned messages in this channel." : try c.sort == SORT_THREAD ? "No messages in this thread yet. Send the first message below." : "No messages yet.", p);
     }
 

@@ -11,6 +11,7 @@
 //   `recipients`, and `icon` as a whole address. Messages asked for: Discord::page. News: Discord::news, with the
 //   names Discord has for it (MESSAGE_CREATE, MESSAGE_UPDATE, MESSAGE_DELETE, MESSAGE_REACTION_ADD, MESSAGE_ACK, TYPING_START, CHANNEL_UPDATE).
 //   Messages of our own have Services::me as their author. One that was sent has the id it was shown with as `nonce`.
+// - A chat's `topic` is what stands in it while there is nothing else.
 // - A chat's `position` puts some of its chats below the others: they are listed by it first, and then the newest first.
 // - What only the service can get, as it has to ask or to decrypt, has an address like "whatsapp:...", in an attachment
 //   or an icon. Whoever wants to show or open it asks Services::fetch.
@@ -39,7 +40,7 @@ registry Services {
     // for Discord::not_edited or not_deleted if it cannot be, and to be dropped once that is known.
     void edit(Message@ m, const byte[] words, int n, int was);
     void delete(Channel@ c, long id, int was);
-    void react(Message@ m, const byte[] emoji, int n, bool on);
+    void react(Message@ m, const byte[] emoji, int n, bool on); // m does not show it yet: Discord::reacted does that, where one may. n is 0 to take back whatever we said
     void read(Channel@ c);                                      // all of it has been seen
     void typing(Channel@ c);
     void mute(Channel@ c, bool on);                             // c shows it already

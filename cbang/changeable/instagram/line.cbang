@@ -1,0 +1,610 @@
+// Asking Instagram for things, as its website in a phone's browser does: one address for everything, which is told
+// the name and the number of a question, signed with two tokens that stand in the first page. A request is an
+// IgCall: it waits its turn, and its answer goes to Instagram::answered as JSON. Between two of them pass 250 ms.
+// What may change something is never sent twice. No cookie, token or answer is ever printed.
+
+enum IgAsk { IG_PAGE, IG_SCRIPTS, IG_SCRIPT, IG_INBOX, IG_LIST, IG_REQUESTS, IG_THREAD, IG_OLDER, IG_SEARCH, IG_SEND, IG_REACT, IG_SEEN, IG_ACCEPT, IG_REEL }
+
+// How it went. REFUSED: Instagram said no. LOST: no answer, or it is out of order. ODD: an answer nobody understands.
+// UNSURE: it may have been done. FATAL: asking again would not help, or make it worse.
+enum IgEnd { IG_FINE, IG_REFUSED, IG_LOST, IG_ODD, IG_UNSURE, IG_ONLY_READS, IG_FATAL, IG_LATER }
+
+struct IgCall {
+    long order; IgAsk what; bool going;
+    int says;                       // what the question is about, as JSON; for a script its address, for a reel its number. A text
+    int from;                       // the page it is asked from, a text
+    bool again;                     // it was asked before
+    bool waits;                     // for the numbers of the questions, as its own was not known
+    long number;                    // the one it was asked with
+    IgEnd end; int why;             // how it went, while it waits for them
+    long about; long more; bool on; int note;    // whatever Instagram::answered needs to know what this was for; note is a text
+}
+
+struct IgLine { Http@ h; int host; IgCall@ call; int got; int sent; int size; int since; bool here; bool used; }     // here: its answer is whole. used: the connection has answered before
+
+module IgWire {
+    const int LINES = 3;
+    IgLine lines[LINES]; pub byte bodies[LINES][4194304]; byte asks[LINES][262144];
+    pub Json1 list[400000]; JsonReader@ reader;
+    byte headers[24576]; byte path[2048]; byte host[64]; byte raw[131072]; byte why[256];
+    long asked; pub int last; bool begun;       // last: when the last one was sent
+    pub byte jar[16384]; pub bool rotated;      // the cookies, as they are sent; rotated: they are not those that are kept
+    byte key[4200]; byte lsd[4200]; int keyed; bool keys;        // the tokens, and since when
+    byte claim[256];
+    int reading = -1; int stage; int at; IgEnd ended;            // the answer that is being read
+
+    // ---- asking ----
+
+    pub IgCall@ ask(IgAsk what, const byte[] says, int n, const byte[] from) {
+        IgCall@ c = try new IgCall;
+        asked++;
+        try c.order = asked; try c.what = what;
+        try c.says = try Store::put(says, 0, n); try c.from = try Store::put(from, 0, try Bytes::length(from));
+        return c;
+    }
+    void done(IgCall@ c) { try Store::drop(try c.says); try Store::drop(try c.from); try Store::drop(try c.why); try Store::drop(try c.note); try free c; }
+
+    // Forgets everything, as when somebody else signs in.
+    pub void clear() {
+        for (IgCall@ c in IgCall) { try done(c); }
+        for (int i = 0; i < LINES; i++) { try hang_up(i); }
+        reading = -1; keys = false; fill(key, 0); fill(lsd, 0); fill(jar, 0); fill(claim, 0); rotated = false;
+        try IgDocs::stop();
+    }
+    pub bool any(IgAsk what, long about) { for (IgCall@ c in IgCall) { if (try c.what == what && try c.about == about) { return true; } } return false; }
+    pub bool connected() { for (int i = 0; i < LINES; i++) { if (alive(try lines[i].h)) { return true; } } return false; }
+    pub int body_read() { return reading < 0 ? 0 : reading; }
+
+    bool question(IgAsk k) { return k != IG_PAGE && k != IG_SCRIPTS && k != IG_SCRIPT && k != IG_REEL; }
+    pub bool changes(IgAsk k) { return k == IG_SEND || k == IG_REACT || k == IG_SEEN || k == IG_ACCEPT; }
+    bool keyed_now() { return keys && time_ms() - keyed < 1800000; }
+
+    IgCall@ next() {
+        IgCall@ best = null; bool wants = false; bool coming = false;
+        for (IgCall@ c in IgCall) {
+            if (try c.what == IG_PAGE) { coming = true; }
+            if (try c.going || try c.waits) { continue; }
+            if (try question(try c.what) && !(try keyed_now())) { wants = true; continue; }
+            if (best == null || try c.order < try best.order) { best = c; }
+        }
+        if (best == null && wants && !coming) { best = try ask(IG_PAGE, "", 0, ""); }
+        return best;
+    }
+
+    // ---- cookies ----
+
+    // Where the value of a cookie is in the jar, as start * 65536 + length, or -1.
+    pub bool there(const byte[] name, int n) { return try cookie(name, 0, n) >= 0; }
+    int cookie(const byte[] name, int from, int n) {
+        int i = 0; int end = try Bytes::length(jar);
+        while (i < end) {
+            int stop = i;
+            while (stop < end && try jar[stop] != ';') { stop++; }
+            if (stop - i > n && try jar[i + n] == '=' && try Bytes::same(jar, i, name, from, n)) { return (i + n + 1) * 65536 + stop - i - n - 1; }
+            i = stop + 2;
+        }
+        return -1;
+    }
+    pub int cookie_of(const byte[] name, byte[] dst, int to) {
+        int f = try cookie(name, 0, try Bytes::length(name));
+        if (f < 0) { return to; }
+        try Bytes::move(dst, to, jar, f >> 16, f & 65535);
+        return to + (f & 65535);
+    }
+    // Sets one, in its old place.
+    pub void set(const byte[] name, int from, int n, const byte[] value, int at_value, int m) {
+        int f = try cookie(name, from, n); int end = try Bytes::length(jar);
+        if (f >= 0) {
+            int a = f >> 16; int b = a + (f & 65535);
+            byte rest[8192]; int k = end - b;
+            if (k > len(rest) || a + m + k >= len(jar)) { return; }
+            try Bytes::move(rest, 0, jar, b, k);
+            for (int i = a; i < end; i++) { try jar[i] = 0; }
+            try Bytes::move(jar, a, value, at_value, m); try Bytes::move(jar, a + m, rest, 0, k);
+            return;
+        }
+        if (end + n + m + 4 >= len(jar)) { return; }
+        if (end > 0) { end = try Bytes::put(jar, end, "; "); }
+        try Bytes::move(jar, end, name, from, n); try jar[end + n] = '='; try Bytes::move(jar, end + n + 1, value, at_value, m);
+    }
+
+    // Instagram gives new cookies with its answers. One that is deleted stays as it was.
+    void rotate(Http@ h) {
+        int n = try h.head_n; int i = 0;
+        while (i < n) {
+            int end = i;
+            while (end < n && try h.head[end] != '\n') { end++; }
+            if (end - i > 12 && try Bytes::is(h.head, i, 11, "set-cookie:")) { try rotate_one(h, i + 11, end); }
+            i = end + 1;
+        }
+        byte new_claim[256]; n = try Web::header(h, "x-ig-set-www-claim", new_claim);
+        bool fair = n > 0 && n <= 200;
+        for (int k = 0; k < n; k++) { int c = try new_claim[k]; if (!(try Markup::word(c)) && c != '.' && c != ':' && c != '-') { fair = false; } }
+        if (fair) { copy(claim, new_claim); }
+    }
+    void rotate_one(Http@ h, int a, int end) {
+        while (a < end && try h.head[a] == ' ') { a++; }
+        int stop = a; while (stop < end && try h.head[stop] != ';' && try h.head[stop] >= ' ') { stop++; }
+        int is = a; while (is < stop && try h.head[is] != '=') { is++; }
+        int n = is - a; int v = is + 1; int m = stop - v;
+        if (n <= 0 || m <= 0 || try Bytes::is(h.head, v, m, "\"\"") || try Bytes::is(h.head, v, m, "deleted")) { return; }
+        if (!(try listed(h, a, n, "csrftoken rur wd mid ig_did datr ds_user_id sessionid shbid shbts ig_nrcb ")) || try over(h, stop, end)) { return; }
+        for (int i = v; i < stop; i++) { if (try h.head[i] <= ' ') { return; } }
+        byte name[16]; byte value[8192];
+        if (n > 16 || m > 8192) { return; }
+        try Bytes::move(name, 0, h.head, a, n); try Bytes::move(value, 0, h.head, v, m);
+        int f = try cookie(name, 0, n);
+        if (f >= 0 && (f & 65535) == m && try Bytes::same(jar, f >> 16, value, 0, m)) { return; }
+        try set(name, 0, n, value, 0, m);
+        rotated = true;
+    }
+    bool listed(Http@ h, int a, int n, const byte[] names) {
+        for (int i = 0; i + n < len(names); i++) { if ((i == 0 || try names[i - 1] == ' ') && try names[i + n] == ' ' && try Bytes::same(h.head, a, names, i, n)) { return true; } }
+        return false;
+    }
+    // Whether a line about a cookie takes it away.
+    bool over(Http@ h, int a, int end) { return try has(h, a, end, "max-age=0") || try has(h, a, end, "expires=thu, 01 jan 1970") || try has(h, a, end, "expires=thu, 01-jan-1970"); }
+    bool has(Http@ h, int a, int end, const byte[] what) {
+        int n = len(what);
+        for (int i = a; i + n <= end; i++) { int k = 0; while (k < n && try Bytes::lower(try h.head[i + k]) == try what[k]) { k++; } if (k == n) { return true; } }
+        return false;
+    }
+
+    // ---- sending ----
+
+    int form(byte[] dst, int to, const byte[] src, int from, int n) {
+        for (int i = 0; i < n; i++) {
+            int c = try src[from + i];
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '*' || c == '-' || c == '.' || c == '_') { try dst[to] = (byte)c; to++; continue; }
+            if (c == ' ') { try dst[to] = '+'; to++; continue; }
+            int high = c >> 4; int low = c & 15;
+            try dst[to] = '%'; try dst[to + 1] = (byte)(high < 10 ? '0' + high : 'A' + high - 10); try dst[to + 2] = (byte)(low < 10 ? '0' + low : 'A' + low - 10);
+            to += 3;
+        }
+        return to;
+    }
+    int body(IgCall@ c, byte[] dst) {
+        byte name[64]; int m = try IgDocs::name(try c.what, name, 0);
+        int to = try cookie_of("ds_user_id", dst, try Bytes::put(dst, 0, "av="));
+        to = try Bytes::put(dst, to, "&__d=www&__user=0&__a=1&__comet_req=7&fb_dtsg="); to = try form(dst, to, key, 0, try Bytes::length(key));
+        to = try Bytes::put(dst, to, "&lsd="); to = try form(dst, to, lsd, 0, try Bytes::length(lsd));
+        to = try Bytes::put(dst, to, "&fb_api_caller_class=RelayModern&fb_api_req_friendly_name="); to = try form(dst, to, name, 0, m);
+        to = try Bytes::put(dst, to, "&server_timestamps=true&variables="); to = try form(dst, to, raw, 0, try Store::get(try c.says, raw, 0, len(raw)));
+        try c.number = try IgDocs::number(try c.what);
+        return try Bytes::put_number(dst, try Bytes::put(dst, to, "&doc_id="), try c.number);
+    }
+
+    int agent(int to) { return try Bytes::put(headers, to, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1\n"); }
+    // The headers stand in the order the client before this one sends them in.
+    void begin(int i, IgCall@ c) {
+        IgAsk k = try c.what; int n = -1;
+        fill(headers, 0); fill(path, 0);
+        int to = 0;
+        if (k == IG_SCRIPT) {
+            int from = 8; int m = try Store::get(try c.says, raw, 0, len(path) - 1);
+            while (from < m && try raw[from] != '/') { from++; }
+            try Bytes::move(path, 0, raw, from, m - from);
+            to = try Bytes::put(headers, 0, "User-Agent: "); to = try agent(to);
+            to = try Bytes::put(headers, to, "Accept: */*\n");
+        } else {
+            to = try Bytes::put(headers, to, k == IG_PAGE ? "Accept: text/html,application/xhtml+xml\n" : k == IG_SCRIPTS ? "Accept: text/html\n" : "Accept: */*\n");
+            if (try question(k)) { to = try Bytes::put(headers, to, "Content-Type: application/x-www-form-urlencoded\n"); }
+            to = try Bytes::put(headers, to, "Cookie: "); to = try Bytes::put(headers, to, jar); to = try Bytes::put(headers, to, "\n");
+            if (k == IG_PAGE || k == IG_SCRIPTS) { copy(path, "/"); to = try Bytes::put(headers, to, "User-Agent: "); to = try agent(to); }
+            else {
+                to = try Bytes::put(headers, to, "Origin: https://www.instagram.com\nReferer: https://www.instagram.com"); to = try Store::get(try c.from, headers, to, len(headers));
+                to = try Bytes::put(headers, to, "\nUser-Agent: "); to = try agent(to);
+                to = try Bytes::put(headers, to, "X-ASBD-ID: 359341\nX-CSRFToken: "); to = try cookie_of("csrftoken", headers, to);
+                if (k == IG_REEL) {
+                    to = try Bytes::put(headers, to, "\nX-IG-App-ID: 936619743392459\nX-IG-WWW-Claim: "); to = try Bytes::put(headers, to, claim[0] == 0 ? "0" : claim);
+                    to = try Bytes::put(headers, to, "\nX-Requested-With: XMLHttpRequest\n");
+                    int m = try Bytes::put(path, 0, "/api/v1/media/"); m = try Store::get(try c.says, path, m, 100); try Bytes::put(path, m, "/info/");
+                } else {
+                    to = try Bytes::put(headers, to, "\nX-FB-Friendly-Name: "); to = try IgDocs::name(k, headers, to);
+                    to = try Bytes::put(headers, to, "\nX-FB-LSD: "); to = try Bytes::put(headers, to, lsd);
+                    to = try Bytes::put(headers, to, "\nX-IG-App-ID: 936619743392459\nX-Root-Field-Name: "); to = try IgDocs::root(k, headers, to); to = try Bytes::put(headers, to, "\n");
+                    copy(path, k == IG_SEARCH ? "/graphql/query" : "/api/graphql");
+                    n = try body(c, asks[i]);
+                }
+            }
+        }
+        try Bytes::put(headers, to, "Connection: keep-alive\n");
+        if (!alive(try lines[i].h)) { try lines[i].h = try Hosts::open(k == IG_SCRIPT ? "static.cdninstagram.com" : "www.instagram.com"); try lines[i].host = k == IG_SCRIPT ? 1 : 0; try lines[i].used = false; }
+        try Web::start(try lines[i].h, n >= 0 ? "POST" : "GET", path, headers, n);
+        IgLine l = try lines[i];
+        l.call = c; l.got = 0; l.sent = 0; l.size = n; l.since = time_ms(); l.here = false;
+        try lines[i] = l;
+        try c.going = true;
+        last = time_ms(); begun = true;
+    }
+
+    void hang_up(int i) { if (alive(try lines[i].h)) { try Web::close(try lines[i].h); } IgLine none; try lines[i] = none; }
+
+    void line(int i) {
+        IgCall@ c = try lines[i].call;
+        if (!alive(c)) {
+            Http@ idle = try lines[i].h;
+            if (alive(idle)) {
+                try Web::read(idle, bodies[i], 0, 0);
+                if (!(try idle.again) || time_ms() - try lines[i].since > 50000) { try hang_up(i); }
+            }
+            return;
+        }
+        if (try lines[i].here) { return; }
+        Http@ h = try lines[i].h;
+        if (try lines[i].sent < try lines[i].size) { int from = try lines[i].sent; try lines[i].sent += try Web::body(h, asks[i], from, try lines[i].size - from); }
+        try lines[i].got += try Web::read(h, bodies[i], try lines[i].got, len(bodies[0]));
+        HttpState s = try h.state;
+        if (s == HTTP_DONE) { try lines[i].here = true; try lines[i].used = true; return; }
+        bool late = time_ms() - try lines[i].since > 25000 || try lines[i].got >= len(bodies[0]);
+        if (s != HTTP_FAILED && !late) { return; }
+        // a connection that was kept may have been closed on their side just before we wrote
+        bool stale = !late && try lines[i].used && try h.head_n == 0 && (!(try changes(try c.what)) || try h.ask_at < try h.ask_n);
+        try hang_up(i);
+        if (stale) { try c.going = false; return; }
+        bool wrote = try changes(try c.what);
+        try over_with(c, wrote ? IG_UNSURE : IG_LOST, wrote ? "Instagram may not have received this. Refresh before trying again." : "Instagram request failed or timed out. Try /refresh.");
+    }
+
+    // ---- reading ----
+
+    // It ended without anything to read.
+    void over_with(IgCall@ c, IgEnd end, const byte[] what) {
+        IgAsk k = try c.what;
+        if (k == IG_PAGE) { try nobody(end, what); }
+        else if (k == IG_SCRIPTS || k == IG_SCRIPT) { try IgDocs::failed(k); }
+        else { Json1 none; list[0] = none; list[1] = none; try Instagram::answered(c, end, what, bodies[0], 0); }
+        if (alive(c)) { try done(c); }
+    }
+    // There are no tokens, so none of those that need them can be asked.
+    void nobody(IgEnd end, const byte[] what) {
+        byte said[256]; try Bytes::put(said, 0, what);
+        Json1 none; list[0] = none; list[1] = none;
+        for (IgCall@ c in IgCall) { if (alive(c)) { if (!(try c.going) && !(try c.waits) && try question(try c.what)) { try Instagram::answered(c, end, said, bodies[0], 0); if (alive(c)) { try done(c); } } } }
+    }
+
+    IgEnd say(IgEnd end, const byte[] what) { fill(why, 0); copy(why, what); return end; }
+
+    // What it means that an answer is not what was asked for.
+    IgEnd refusal(Http@ h, const byte[] src, bool json) {
+        int status = try h.status;
+        if (status == 429) { return try say(IG_FATAL, "Instagram rate limit reached. Wait before /refresh."); }
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+            byte to[1024]; int n = try Web::header(h, "location", to);
+            if (try Bytes::has(to, n, "/accounts/login")) { return try say(IG_FATAL, "Instagram session expired. Sign in in your browser, then /login instagram."); }
+            if (try Bytes::has(to, n, "challenge") || try Bytes::has(to, n, "checkpoint") || try Bytes::has(to, n, "suspended")) { return try say(IG_FATAL, "Instagram needs verification. Open it in your browser, then /login instagram."); }
+            if (try signed_out(h)) { return try say(IG_FATAL, "Instagram session expired. Sign in in your browser, then /login instagram."); }
+            try say(IG_LOST, "Instagram redirected the request (HTTP "); try put_status(status, ")."); return IG_LOST;
+        }
+        if (status >= 500 || status == 408) { try say(IG_LOST, "Instagram is temporarily unavailable (HTTP "); try put_status(status, "). Record will retry."); return IG_LOST; }
+        byte said[512]; int m = json ? try Json::text(list, src, try Json::get(list, src, 1, "message"), said, 0, 500) : 0;
+        if (json && (try true_ish(src, "challenge") || try true_ish(src, "checkpoint_url") || try Bytes::has(said, m, "challenge_required") || try Bytes::has(said, m, "checkpoint"))) { return try say(IG_FATAL, "Instagram needs verification. Open it in your browser, then /login instagram."); }
+        if (status == 401 || try Bytes::is(said, 0, m, "login_required") || (json && try true_ish(src, "require_login"))) { return try say(IG_FATAL, "Instagram session expired. Sign in in your browser, then /login instagram."); }
+        if (try Bytes::has(said, m, "feedback_required") || (json && try true_ish(src, "feedback_title"))) { return try say(IG_FATAL, "Instagram blocked this action for now. Try again later in the app."); }
+        for (int i = 0; i < m; i++) { try said[i] = (byte)(try Bytes::lower(try said[i])); }
+        if (try Bytes::has(said, m, "please wait")) { return try say(IG_FATAL, "Instagram asked to slow down. Wait before /refresh."); }
+        try say(IG_FATAL, "Instagram request was rejected (HTTP "); try put_status(status, ").");           // never in its own words, which may hold anything
+        return IG_FATAL;
+    }
+    void put_status(int status, const byte[] rest) { try Bytes::put(why, try Bytes::put_number(why, try Bytes::length(why), status), rest); }
+    bool true_ish(const byte[] src, const byte[] name) { return try is_so(src, try Json::get(list, src, 1, name)); }
+    // Whether JavaScript would call it true.
+    pub bool is_so(const byte[] src, int v) {
+        JsonKind k = try list[v].kind;
+        return k == JSON_TRUE || k == JSON_OBJECT || k == JSON_ARRAY || (k == JSON_TEXT && try list[v].n > 0) || (k == JSON_NUMBER && try Json::id(list, src, v) != 0);
+    }
+    bool signed_out(Http@ h) {
+        int n = try h.head_n; int i = 0;
+        while (i < n) {
+            int end = i; while (end < n && try h.head[end] != '\n') { end++; }
+            if (end - i > 12 && try Bytes::is(h.head, i, 11, "set-cookie:")) {
+                int a = i + 11; while (a < end && try h.head[a] == ' ') { a++; }
+                if (end - a > 10 && try Bytes::is(h.head, a, 10, "sessionid=")) {
+                    int c = try h.head[a + 10];
+                    if (c == ';' || c <= ' ' || try has(h, a, end, "sessionid=\"\"") || try has(h, a, end, "sessionid=deleted") || try over(h, a, end)) { return true; }
+                }
+            }
+            i = end + 1;
+        }
+        return false;
+    }
+
+    // Whether it says that our number for the question is an old one.
+    bool outdated(const byte[] src) {
+        if (try old_words(src, try Json::get(list, src, 1, "errorSummary"))) { return true; }
+        for (int e = try Json::first(list, try Json::get(list, src, 1, "errors")); e != 0; e = try Json::next(list, e)) {
+            if (try old_words(src, try Json::get(list, src, e, "message")) || try old_words(src, try Json::get(list, src, e, "summary"))) { return true; }
+        }
+        return false;
+    }
+    bool old_words(const byte[] src, int v) {
+        byte said[1024]; int n = try Json::text(list, src, v, said, 0, 1000);
+        for (int i = 0; i < n; i++) { try said[i] = (byte)(try Bytes::lower(try said[i])); }
+        return try Bytes::has(said, n, "persistedquery") || try Bytes::has(said, n, "persisted_query") || try Bytes::has(said, n, "doc_id") || (try Bytes::has(said, n, "document") && try Bytes::has(said, n, "not found"));
+    }
+
+    // How the question in line i went; `json`: its answer is in `list`. IG_LATER: it is asked once more.
+    IgEnd verdict(IgCall@ c, Http@ h, const byte[] src, bool json) {
+        IgAsk k = try c.what; int status = try h.status; bool wrote = try changes(k);
+        if (k == IG_REEL) {
+            if (status >= 200 && status < 300 && json && try Json::is(list, src, try Json::get(list, src, 1, "status"), "ok")) { return IG_FINE; }
+            if (status >= 200 && status < 300 && !json) { return try say(IG_ODD, "Instagram returned an unreadable response."); }
+            return try refusal(h, src, json);
+        }
+        int message = json ? try Json::get(list, src, 1, "message") : 0;
+        bool locked = json && try Json::number(list, src, try Json::get(list, src, 1, "error")) == 1357004;
+        if (status == 403 && json && try list[message].kind == JSON_TEXT && try Bytes::has_in(src, try list[message].at, try list[message].at + try list[message].n, "login_required")) { return try refusal(h, src, json); }
+        if (status == 403 || (status < 300 && locked)) {
+            keys = false;                           // the tokens are no good any more
+            if (!(try c.again) && !wrote) { try c.again = true; return IG_LATER; }
+            return try say(IG_REFUSED, "Instagram couldn't authorize this request. Try again.");
+        }
+        if (!json && status < 300) { return try say(wrote ? IG_UNSURE : IG_ODD, wrote ? "Instagram's reply was unreadable; it may have been sent. Refresh before retrying." : "Instagram returned an unreadable response."); }
+        if (status >= 300 || try Json::is(list, src, try Json::get(list, src, 1, "status"), "fail") || try true_ish(src, "message")) { return try refusal(h, src, json); }
+        byte root[80]; int n = try IgDocs::root(k, root, 0);
+        int all = try Json::get(list, src, 1, "data");
+        for (int v = try Json::first(list, all); v != 0; v = try Json::next(list, v)) { if (try list[v].key_n == n && try Bytes::same(src, try list[v].key_at, root, 0, n)) { return IG_FINE; } }
+        IgEnd end = try say(wrote ? IG_REFUSED : IG_ODD, wrote ? "Instagram did not accept this request." : "Instagram returned an unsupported response.");
+        for (int e = try Json::first(list, try Json::get(list, src, 1, "errors")); e != 0; e = try Json::next(list, e)) {
+            int code = try Json::number(list, src, try Json::get(list, src, e, "code"));
+            if (code == 1675004) { end = try say(IG_REFUSED, "Instagram cancelled this send."); break; }
+            if (code == 1404006 || code == 1404078) { end = try say(IG_FATAL, "Instagram blocked this action for now. Try again later in the app."); }
+        }
+        if (!(try c.again) && try outdated(src) && try IgDocs::renew()) {
+            try c.waits = true; try c.end = end; try c.why = try Store::put(why, 0, try Bytes::length(why));
+            return IG_LATER;
+        }
+        return end;
+    }
+
+    // The numbers of the questions are new, or could not be had: those that waited for them go on.
+    pub void renewed() {
+        for (IgCall@ c in IgCall) {
+            if (!(try c.waits)) { continue; }
+            try c.waits = false; try c.going = false;
+            if (try IgDocs::number(try c.what) != try c.number) {
+                if (!(try changes(try c.what))) { try c.again = true; continue; }
+                try over_with(c, IG_REFUSED, "Instagram updated. Try again.");
+                continue;
+            }
+            byte said[256]; try Store::get(try c.why, said, 0, 255);
+            try over_with(c, try c.end, said);
+        }
+    }
+
+    const int PIECE = 200000;
+    // Reads the oldest answer that is here, a piece in each tick.
+    void read() {
+        if (reading < 0) {
+            for (int i = 0; i < LINES; i++) { if (try lines[i].here && alive(try lines[i].call) && (reading < 0 || try lines[i].call.order < try lines[reading].call.order)) { reading = i; } }
+            if (reading < 0) { return; }
+            stage = 0; at = 0;
+        }
+        int i = reading; IgCall@ c = try lines[i].call; Http@ h = try lines[i].h; int n = try lines[i].got;
+        if (!alive(c)) { try finish(i); return; }
+        IgAsk k = try c.what;
+        if (k == IG_PAGE || k == IG_SCRIPTS || k == IG_SCRIPT) {
+            if (stage == 0) {
+                bool good = try h.status == 200; IgEnd how = IG_FINE;
+                if (!good && k != IG_SCRIPT) { how = try refusal(h, bodies[i], false); }
+                if (!good) {
+                    if (k == IG_PAGE) { try nobody(how, why); } else { try IgDocs::failed(k); }
+                    if (alive(c)) { try done(c); }
+                    try finish(i); return;
+                }
+                stage = 1;
+                if (k == IG_PAGE) { found = 0; }
+            }
+            int end = at + PIECE < n ? at + PIECE : n;
+            if (k == IG_PAGE) { try find_keys(bodies[i], at, end, n); } else { try IgDocs::look(k, bodies[i], at, end, n); }
+            at = end;
+            if (at < n) { return; }
+            if (k == IG_PAGE) {
+                if (found == 3) { try rotate(h); keys = true; keyed = time_ms(); }
+                else { try nobody(IG_FATAL, "Instagram session expired or needs verification. Sign in in your browser, then /login instagram."); }
+            } else { try IgDocs::looked(k); }
+            if (alive(c)) { try done(c); }
+            try finish(i);
+            return;
+        }
+        if (stage == 0) {
+            if (reader == null) { reader = try new JsonReader; }
+            at = n >= 9 && try Bytes::is(bodies[i], 0, 9, "for (;;);") ? 9 : 0;
+            int end = at; while (end < n && try bodies[i][end] != '\n') { end++; }          // more may follow what was asked for
+            try Json::begin(reader, at, end);
+            stage = 1;
+        }
+        bool json = true;
+        if (stage == 1) {
+            bool all = Json::parse(reader, bodies[i], list, 20000) catch (e) { if (e == OutOfBudget) { fail e; } json = false; all = true; }
+            if (!all) { return; }
+            if (!json) { Json1 none; list[0] = none; list[1] = none; }
+            ended = try verdict(c, h, bodies[i], json);
+            if (ended == IG_LATER) { if (!(try c.waits)) { try c.going = false; } try finish(i); return; }
+            stage = 2;
+            if (ended == IG_FINE) { try rotate(h); }
+        }
+        byte said[256]; copy(said, why);
+        if (try Instagram::answered(c, ended, said, bodies[i], n)) {
+            if (alive(c)) { try done(c); }
+            try finish(i);
+        }
+    }
+
+    void finish(int i) { reading = -1; try lines[i].call = null; try lines[i].here = false; try lines[i].since = time_ms(); }
+
+    // ---- the tokens ----
+
+    int found;                      // 1: the one, 2: the other, 3: both
+    // They stand in the page as ["DTSGInitialData",[],{"token":"..."},258].
+    void find_keys(const byte[] src, int a, int end, int n) {
+        for (int i = a; i < end; i++) {
+            if (try src[i] != '"' || i + 20 > n) { continue; }
+            int c = try src[i + 1];
+            if ((found & 1) == 0 && c == 'D' && try Bytes::same(src, i, "\"DTSGInitialData\"", 0, 17)) { if (try token(src, i + 17, n, key)) { found |= 1; } }
+            else if ((found & 2) == 0 && c == 'L' && try Bytes::same(src, i, "\"LSD\"", 0, 5)) { if (try token(src, i + 5, n, lsd)) { found |= 2; } }
+        }
+    }
+    int blanks(const byte[] src, int i, int n) { while (i < n && try src[i] <= ' ') { i++; } return i; }
+    bool token(const byte[] src, int i, int n, byte[] dst) {
+        byte marks[] = { ',', '[', ']', ',', '{' };
+        for (int k = 0; k < 5; k++) { i = try blanks(src, i, n); if (i >= n || try src[i] != try marks[k]) { return false; } i++; }
+        int stop = i + 4096 < n - 10 ? i + 4096 : n - 10;
+        while (i < stop && !(try src[i] == '"' && try Bytes::same(src, i, "\"token\"", 0, 7))) { if (try src[i] == '{' || try src[i] == '}') { return false; } i++; }
+        if (i >= stop) { return false; }
+        i = try blanks(src, i + 7, n);
+        if (i >= n || try src[i] != ':') { return false; }
+        i = try blanks(src, i + 1, n);
+        if (i >= n || try src[i] != '"') { return false; }
+        int from = i + 1; int to = from;
+        while (to < n && try src[to] != '"') { if (try src[to] <= ' ' || try src[to] > 126) { return false; } to++; }
+        if (to == from || to - from > 4096) { return false; }
+        fill(dst, 0); try Bytes::move(dst, 0, src, from, to - from);
+        return true;
+    }
+
+    // ---- each tick ----
+
+    pub void step() {
+        for (int i = 0; i < LINES; i++) { try line(i); }
+        try read();
+        if (begun && time_ms() - last < 250) { return; }
+        int free_one = -1;
+        for (int i = 0; i < LINES; i++) { if (!alive(try lines[i].call) && !(try lines[i].here)) { free_one = i; break; } }
+        if (free_one < 0) { return; }
+        IgCall@ c = try next();
+        if (c == null) { return; }
+        int there = try c.what == IG_SCRIPT ? 1 : 0; int best = -1;
+        for (int i = 0; i < LINES; i++) {                       // one that is connected already, if there is
+            if (alive(try lines[i].call)) { continue; }
+            if (alive(try lines[i].h) && try lines[i].host == there) { best = i; break; }
+            if (best < 0 || !alive(try lines[i].h)) { best = i; }
+        }
+        if (alive(try lines[best].h) && try lines[best].host != there) { try hang_up(best); }
+        try begin(best, c);
+    }
+    // When there is something to do again, in ms, or -1.
+    pub int due() {
+        if (reading >= 0) { return 0; }
+        for (int i = 0; i < LINES; i++) { if (try lines[i].here) { return 0; } }
+        for (IgCall@ c in IgCall) { if (!(try c.going) && !(try c.waits)) { int left = 250 - (time_ms() - last); return begun && left > 0 ? left : 0; } }
+        return -1;
+    }
+}
+
+// What Instagram's questions are called, and their numbers. These change now and then: when one is not known there
+// any more, the scripts of its page are looked through for the new ones, at most every six hours.
+module IgDocs {
+    long numbers[14]; long renewed_at;                          // those found, 0: the one below
+    bool begun; int scripts[*]; int at_script; bool under_way; bool some; int found;       // found: which ones, a bit for each
+    byte text[4096];
+    const int ALL = 10;
+    IgAsk one(int k) { IgAsk each[] = { IG_INBOX, IG_LIST, IG_REQUESTS, IG_THREAD, IG_OLDER, IG_SEARCH, IG_SEND, IG_REACT, IG_SEEN, IG_ACCEPT }; return try each[k]; }
+
+    pub int name(IgAsk k, byte[] dst, int at) {
+        return try Bytes::put(dst, at, k == IG_INBOX ? "PolarisDirectInboxQuery" : k == IG_LIST ? "IGDThreadListOffMsysPaginationQuery" : k == IG_REQUESTS ? "IGDMessageRequestLeftRailStandaloneQuery"
+            : k == IG_THREAD ? "IGDThreadDetailQuery" : k == IG_OLDER ? "IGDMessageListOffMsysQuery" : k == IG_SEARCH ? "PolarisSearchBoxRefetchableQuery" : k == IG_SEND ? "IGDirectTextSendMutation"
+            : k == IG_REACT ? "IGDirectReactionSendMutation" : k == IG_SEEN ? "useIGDMarkThreadAsReadMutation" : "useIGDirectAcceptMessageRequestMutation");
+    }
+    pub int root(IgAsk k, byte[] dst, int at) {
+        return try Bytes::put(dst, at, k == IG_INBOX ? "get_slide_mailbox_for_iris_subscription" : k == IG_LIST ? "fetch__SlideMailbox" : k == IG_REQUESTS ? "pendingMailbox"
+            : k == IG_THREAD ? "get_slide_thread_nullable" : k == IG_OLDER ? "fetch__SlideThread" : k == IG_SEARCH ? "xdt_api__v1__fbsearch__topsearch_connection" : k == IG_SEND ? "xig_direct_text_send_with_slide_messaging_response"
+            : k == IG_REACT ? "xig_direct_reaction_send_with_slide_messaging_response" : k == IG_SEEN ? "xig_direct_item_seen_mutation_with_slide_messaging_response" : "ig_direct_accept_message_request");
+    }
+    pub long number(IgAsk k) {
+        if (!begun) { try load(); }
+        long own = try numbers[(int)k - (int)IG_INBOX];
+        if (own != 0) { return own; }
+        return k == IG_INBOX ? 27909866362025854L : k == IG_LIST ? 28774058922187457L : k == IG_REQUESTS ? 28140752162262138L : k == IG_THREAD ? 39768212509458705L : k == IG_OLDER ? 28309970012037685L
+            : k == IG_SEARCH ? 27706427925724183L : k == IG_SEND ? 26911679871773184L : k == IG_REACT ? 24374451552236906L : k == IG_SEEN ? 27399783383056109L : 36571001125823973L;
+    }
+
+    // {"version":1,"refreshedAt":...,"ids":{"NAME":"NUMBER"}}, as the client before this one writes it too.
+    void load() {
+        begun = true;
+        int n = try IgKept::read("doc-ids.json", text);
+        if (n == 0 || !(try IgKept::parse(text, n))) { return; }
+        renewed_at = try Json::id(IgKept::list, text, try Json::get(IgKept::list, text, 1, "refreshedAt"));
+        for (int v = try Json::first(IgKept::list, try Json::get(IgKept::list, text, 1, "ids")); v != 0; v = try Json::next(IgKept::list, v)) {
+            Json1 j = try IgKept::list[v];
+            try learn(text, j.key_at, j.key_n, try Json::id(IgKept::list, text, v));
+        }
+    }
+    void save() {
+        int at = try Bytes::put(text, 0, "{\"version\":1,\"refreshedAt\":"); at = try Bytes::put_number(text, at, renewed_at); at = try Bytes::put(text, at, ",\"ids\":{");
+        bool more = false;
+        for (int k = 0; k < ALL; k++) {
+            if (try numbers[k] == 0) { continue; }
+            at = try Bytes::put(text, at, more ? ",\"" : "\""); at = try name(try one(k), text, at); at = try Bytes::put(text, at, "\":\""); at = try Bytes::put_number(text, at, try numbers[k]); at = try Bytes::put(text, at, "\"");
+            more = true;
+        }
+        try file_write_later("instagram/doc-ids.json", text, try Bytes::put(text, at, "}}"));
+    }
+    void learn(const byte[] src, int at, int n, long number_of) {
+        byte called[64];
+        for (int k = 0; k < ALL && number_of > 0; k++) {
+            fill(called, 0);
+            if (try name(try one(k), called, 0) == n && try Bytes::same(src, at, called, 0, n)) { try numbers[k] = number_of; some = true; found |= 1 << k; }
+        }
+    }
+
+    // Begins to look for new ones. False if it is too soon for that; else IgWire::renewed is called at the end.
+    pub bool renew() {
+        if (!begun) { try load(); }
+        if (under_way) { return true; }
+        if (utc_ms() - renewed_at <= 21600000L) { return false; }
+        renewed_at = utc_ms(); under_way = true; some = false; found = 0;
+        try resize(scripts, 0); at_script = 0;
+        try IgWire::ask(IG_SCRIPTS, "", 0, "");
+        return true;
+    }
+    pub void stop() { under_way = false; for (int i = 0; i < len(scripts); i++) { try Store::drop(try scripts[i]); } try resize(scripts, 0); }
+    pub void failed(IgAsk k) { if (k == IG_SCRIPT) { try next(); } else { try over(); } }
+
+    pub void look(IgAsk k, const byte[] src, int a, int end, int n) {
+        for (int i = a; i < end; i++) {
+            int c = try src[i];
+            if (k == IG_SCRIPTS) { if (c == 'h' && i + 40 < n && try Bytes::same(src, i, "https:", 0, 6)) { try address(src, i, n); } }
+            else if (c == '_' && i + 40 < n && try Bytes::same(src, i, "__d(\"", 0, 5)) { try definition(src, i + 5, n); }
+        }
+    }
+    // https://static.cdninstagram.com/rsrc.php/....js?..., where each / may be written as \/
+    void address(const byte[] src, int i, int n) {
+        byte begins[41]; try Bytes::put(begins, 0, "https://static.cdninstagram.com/rsrc.php/"); int m = 0; bool script = false;
+        while (i < n && m < len(text) - 1) {
+            int c = try src[i];
+            if (c == '\\' && i + 1 < n && try src[i + 1] == '/') { i++; continue; }
+            if (c == '"' || c == '\'' || c <= ' ' || c == '\\') { break; }
+            if (m < len(begins) && c != try begins[m]) { return; }
+            try text[m] = (byte)c; m++; i++;
+            if (c == '&' && i + 4 <= n && try Bytes::same(src, i, "amp;", 0, 4)) { i += 4; }
+            if (m > len(begins) + 3 && try Bytes::same(text, m - 3, ".js", 0, 3)) { script = true; }
+        }
+        if (!script || len(scripts) >= 80) { return; }
+        byte other[2048];
+        for (int k = 0; k < len(scripts); k++) { if (try Store::size(try scripts[k]) == m && m <= len(other)) { try Store::get(try scripts[k], other, 0, m); if (try Bytes::same(other, 0, text, 0, m)) { return; } } }
+        if (m <= len(other)) { try push(scripts, try Store::put(text, 0, m)); }
+    }
+    // __d("NAME_instagramRelayOperation",[],(function(t,n,r,o,a,i){a.exports="NUMBER"})
+    void definition(const byte[] src, int i, int n) {
+        int from = i; while (i < n && try Markup::word(try src[i])) { i++; }
+        int size = i - from - 24;
+        if (size <= 0 || i + 60 > n || !(try Bytes::same(src, from + size, "_instagramRelayOperation\",[],(function(", 0, 39))) { return; }
+        int stop = i + 200 < n ? i + 200 : n;
+        while (i + 9 < stop && !(try Bytes::same(src, i, ".exports=\"", 0, 10))) { i++; }
+        long x = 0; i += 10;
+        while (i < stop && try src[i] >= '0' && try src[i] <= '9') { x = x * 10 + try src[i] - '0'; i++; }
+        if (i < stop && try src[i] == '"') { try learn(src, from, size, x); }
+    }
+    pub void looked(IgAsk k) { try next(); }
+
+    void next() {
+        bool all = true;
+        for (int k = 0; k < ALL; k++) { if ((found >> k & 1) == 0) { all = false; } }
+        if (at_script >= len(scripts) || all) { try over(); return; }
+        int n = try Store::get(try scripts[at_script], text, 0, len(text)); at_script++;
+        try IgWire::ask(IG_SCRIPT, text, n, "");
+    }
+    void over() { try stop(); if (some) { try save(); } try IgWire::renewed(); }
+}
+

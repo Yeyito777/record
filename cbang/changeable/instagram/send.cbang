@@ -1,0 +1,242 @@
+// Everything that changes something on Instagram: messages, reactions, what is read, requests that are accepted.
+// None of it is ever sent twice by itself. The messages of a chat are sent one after another, in their order.
+module IgSend {
+    long line[*];                       // the messages that wait, by their ids
+    byte words[65536]; byte mark[128];
+    bool asked; bool only_reads;
+
+    // RECORD_INSTAGRAM_READONLY=1: nothing is sent, not even that something was read.
+    bool looks() {
+        if (!asked) { asked = true; byte v[8]; int n = env_read("RECORD_INSTAGRAM_READONLY", v) catch 0; int c = n > 0 ? try Bytes::lower(v[0]) : 0; only_reads = (n == 1 && c == '1') || (n == 4 && c == 't') || (n == 3 && c == 'y'); }
+        return only_reads || Api::looks;
+    }
+
+    // ---- messages ----
+
+    pub bool may(IgChat@ g, int files, byte[] why) {
+        if (files > 0) { copy(why, "Instagram uploads are not supported yet; your draft was kept."); return false; }
+        if (g == null || !(try Instagram::connected())) { copy(why, "Instagram is not connected. Run /login instagram; your draft was kept."); return false; }
+        if (try g.folder == 1) { copy(why, "This is a message request. Accept it with /accept before replying; your draft was kept."); return false; }
+        if (!(try g.can_send)) { copy(why, "You can't reply to this Instagram conversation; your draft was kept."); return false; }
+        return true;
+    }
+
+    long otid() { byte some[4]; try random_bytes(some); long x = (long)(some[0] & 63) << 16 | (some[1] & 255) << 8 | (some[2] & 255); return (utc_ms() << 22 | x) & 0x7fffffffffffffffL; }
+
+    pub void post(Message@ m) {
+        IgChat@ g = try IgMe::of(try m.channel);
+        if (g == null) { return; }
+        if (try IgText::of(m, "otid", mark) == 0) { fill(mark, 0); int n = try Bytes::put_number(mark, 0, try otid()); try IgText::put(m, "otid", mark, n); }       // the same one if it is sent again
+        try push(line, try m.id);
+        try g.dirty = true;
+    }
+    void leave(int i) { for (; i + 1 < len(line); i++) { try line[i] = try line[i + 1]; } try resize(line, len(line) - 1); }
+
+    pub void step() {
+        for (int i = 0; i < len(line); i++) {
+            Message@ m = try Model::message(try line[i]);
+            if (!alive(m) || try m.state != MESSAGE_SENDING) { try leave(i); return; }
+            IgChat@ g = try IgMe::of(try m.channel);
+            if (g == null) { try leave(i); return; }
+            if (try IgWire::any(IG_SEND, try g.channel.id)) { continue; }
+            bool first = true;
+            for (int k = 0; k < i; k++) { Message@ o = try Model::message(try line[k]); if (alive(o) && try o.channel == try m.channel) { first = false; } }
+            if (!first) { continue; }
+            try leave(i);
+            for (Message@ o = try m.older; o != null; o = try o.older) {
+                if (try o.state == MESSAGE_FAILED || try o.state == MESSAGE_UNSURE) { byte why[64]; int n = try Bytes::put(why, 0, "Not sent: an earlier message didn't go through."); try Discord::failed(m, why, n); Discord::unsent = null; return; }
+            }
+            if (try looks()) { try refused(g, m, IG_ONLY_READS, "Read-only mode (RECORD_INSTAGRAM_READONLY): nothing was sent."); return; }
+            try send(g, m);
+            return;
+        }
+    }
+    void send(IgChat@ g, Message@ m) {
+        if (!(try IgText::open(m))) { return; }
+        int n = try Json::text(IgText::back, IgText::raw, try Json::get(IgText::back, IgText::raw, 1, "content"), words, 0, len(words));
+        int k = try Json::text(IgText::back, IgText::raw, try Json::get(IgText::back, IgText::raw, 1, "otid"), mark, 0, 64); int id = try Store::put(mark, 0, k);
+        Message@ to = try Model::message(try Json::id(IgText::back, IgText::raw, try Json::get(IgText::back, IgText::raw, try Json::get(IgText::back, IgText::raw, 1, "message_reference"), "message_id")));
+        byte mid[1024]; int nmid = alive(to) ? try IgText::of(to, "mid", mid) : 0;
+        bool draft = try g.folder == 3;
+        try IgText::begin("{");
+        if (draft) { try IgText::kept("\"ig_thread_igid\":null,\"recipient_igids\":[", try g.pk); try IgText::add("]"); } else { try IgText::kept("\"ig_thread_igid\":", try g.thread); try IgText::add(",\"recipient_igids\":null"); }
+        try IgText::str(",\"text\":{\"sensitive_string_value\":", words, n); try IgText::kept("},\"offline_threading_id\":", id); try Store::drop(id);
+        if (nmid > 0) { try IgText::str(",\"reply_to_message_id\":", mid, nmid); } else { try IgText::add(",\"reply_to_message_id\":null"); }
+        try IgText::add(",\"replied_to_item_id\":null,\"replied_to_client_context\":null,\"mentions\":[],\"mentioned_user_ids\":[],\"commands\":null,\"forwarded_from_thread_id\":null,\"is_forwarded_from_own_message\":null,\"send_attribution\":null,\"sampled\":null}");
+        IgCall@ c;
+        if (draft) { c = try Instagram::ask_now(IG_SEND, "/direct/new/"); try c.about = g.channel.id; } else { c = try Instagram::ask_in(IG_SEND, g); }
+        try c.more = m.id;
+    }
+    void refused(IgChat@ g, Message@ m, IgEnd end, const byte[] why) {
+        int n = try Bytes::length(why); byte note[400];
+        try g.dirty = true;
+        if (end == IG_UNSURE || end == IG_LOST || end == IG_ODD) {
+            try Discord::unsure(m, why, n);
+            try App::tell("Instagram may not have received your message. Check the chat (/refresh) before resending; it won't be resent automatically.", TONE_WARNING);
+            return;
+        }
+        try Discord::failed(m, why, n);
+        try Bytes::put(note, try Bytes::put(note, 0, "Instagram message not sent: "), why); try App::tell(note, TONE_WARNING);
+    }
+    void sent(IgCall@ c, IgChat@ g, Message@ m, int ack) {
+        int mid = try IgRead::get(ack, "message_id"); long when = try IgRead::number(ack, "timestamp_ms");
+        if (try IgWire::list[mid].kind != JSON_TEXT || !(try IgRead::some(mid))) { if (alive(m)) { try refused(g, m, IG_UNSURE, "Instagram did not confirm sending. Refresh before retrying to avoid duplicates."); } return; }
+        if (when <= 0) { when = utc_ms(); }
+        if (when > try g.active) { try g.active = when; }
+        if (when > try g.seen) { try g.seen = when; }
+        if (alive(m) && try IgText::open(m)) {
+            int n = try IgRead::put(words, 0, mid);
+            try IgText::begin("[\"MESSAGE_CREATE\",{\"id\":\""); try IgText::num("", try Homes::when(when, try IgRead::hash(mid))); try IgText::num("\",\"nonce\":\"", try c.more); try IgText::str("\",\"mid\":", words, n);
+            for (int v = try Json::first(IgText::back, 1); v != 0; v = try Json::next(IgText::back, v)) {
+                if (try Json::key_is(IgText::back, IgText::raw, v, "id")) { continue; }
+                Json1 j = try IgText::back[v]; int from = j.kind == JSON_TEXT ? j.at - 1 : j.at;
+                try IgText::add(",\""); try IgText::part(IgText::raw, j.key_at, j.key_n); try IgText::add("\":"); try IgText::part(IgText::raw, from, try Model::span(IgText::back, IgText::raw, v) - from);
+            }
+            try IgText::add("}]");
+            if (try IgText::read(IgText::t, IgText::n)) { int t = try Json::first(IgText::back, 1); try Discord::news(IgText::back, IgText::t, t, try Json::next(IgText::back, t)); }
+        }
+        try IgMe::settle(g);
+        try g.dirty = true;
+        if (try g.folder == 3) { try Instagram::soon(); }                       // the first message made the chat: where is it?
+    }
+
+    // A chat that was made by its first message is there under its own number now: what waits in the made-up one goes there.
+    pub void adopt() {
+        for (IgChat@ d in IgChat) {
+            if (try d.folder != 3) { continue; }
+            byte pk[64]; int n = try Store::get(try d.pk, pk, 0, 64); IgChat@ real = null;
+            for (IgChat@ g in IgChat) { byte other[64]; if (try g.folder != 3 && try Store::get(try g.pk, other, 0, 64) == n && try Bytes::same(pk, 0, other, 0, n)) { real = g; } }
+            if (real == null) { continue; }
+            for (Message@ m = try d.channel.oldest; m != null; m = try m.newer) { if (try m.state != MESSAGE_SENT && try m.state != MESSAGE_NOTE) { try move(m, try real.channel); } }
+            bool open = App::chat == try d.channel;
+            try IgMe::drop(d);
+            if (open) { try App::go(try real.channel); }
+        }
+    }
+    void move(Message@ m, Channel@ to) {
+        int n = try IgText::of(m, "content", words); int k = try IgText::of(m, "otid", mark); byte id[64]; try Bytes::move(id, 0, mark, 0, k);
+        Message@ o = try Discord::made(to, words, n, null, false, "", 0);
+        if (o == null) { return; }
+        try IgText::put(o, "otid", id, k);
+        try o.state = m.state; int why = try Store::get(try m.why, words, 0, 1000); try o.why = try Store::put(words, 0, why);
+        for (int i = 0; i < len(line); i++) { if (try line[i] == try m.id) { try line[i] = o.id; } }
+        for (IgCall@ c in IgCall) { if (try c.what == IG_SEND && try c.more == try m.id) { try c.more = o.id; try c.about = to.id; } }
+    }
+    // Nobody will hear how those went that are being sent.
+    pub void stop() {
+        try resize(line, 0);
+        for (IgChat@ g in IgChat) {
+            for (Message@ m = try g.channel.newest; m != null; m = try m.older) { if (try m.state == MESSAGE_SENDING) { byte why[64]; int n = try Bytes::put(why, 0, "It may have been sent."); try Discord::unsure(m, why, n); try g.dirty = true; } }
+        }
+    }
+
+    // ---- the rest ----
+
+    // Tells Instagram how far a chat was read; never of requests, whose senders must not know.
+    pub void read(IgChat@ g) {
+        if (g == null) { return; }
+        try g.dirty = true;
+        Message@ m = try g.channel.newest;
+        while (m != null && (try m.state != MESSAGE_SENT || try m.kind == 1000)) { m = try m.older; }
+        if (!(try Instagram::connected()) || try g.folder != 0 || m == null || try Homes::us(try m.author) || try looks()) { return; }
+        long at = try IgMe::time(try m.id);
+        if ((try g.seen >= at && !(try g.marked)) || try IgWire::any(IG_SEEN, try g.channel.id)) { return; }
+        int n = try IgText::of(m, "mid", words); byte legacy[64]; int k = try Store::get(try g.legacy, legacy, 0, 64);
+        if (n == 0 || !(try IgRead::digits(legacy, k))) { return; }
+        try IgText::begin("{\"data\":{\"item_id\":\"\""); try IgText::str(",\"message_id\":", words, n); try IgText::str("},\"metadata\":{\"ig_thread_igid\":", legacy, k); try IgText::add("}}");
+        IgCall@ c = try Instagram::ask_in(IG_SEEN, g); try c.more = at;
+    }
+
+    void no(const byte[] what, bool on) { byte note[256]; try Bytes::put(note, try Bytes::put(note, 0, on ? "Could not add reaction: " : "Could not remove reaction: "), what); try App::tell(note, TONE_WARNING); }
+    // Everybody has one reaction to a message: another takes its place. n is 0 to take back whatever it is.
+    pub void react(Message@ m, const byte[] emoji, int n, bool on) {
+        IgChat@ g = try IgMe::of(try m.channel);
+        if (g == null || try g.folder == 3) { try no("Instagram reaction target is unavailable.", on); return; }
+        if (!(try Instagram::connected())) { try no("Instagram is not connected.", on); return; }
+        byte mid[1024]; int k = try IgText::of(m, "mid", mid);
+        if (k == 0 || try m.kind == 1000 || try m.state != MESSAGE_SENT) { try no("This Instagram item can't be reacted to.", on); return; }
+        for (IgCall@ c in IgCall) { if (try c.what == IG_REACT && try c.more == try m.id) { try App::tell("A reaction is already being sent for this message.", TONE_WARNING); return; } }
+        if (try looks()) { try no("Read-only mode (RECORD_INSTAGRAM_READONLY): nothing was sent.", on); return; }
+        int before = try Store::put(IgText::raw, 0, try Store::get(try m.raw, IgText::raw, 0, len(IgText::raw)));
+        int ours = 0; fill(mark, 0);
+        if (try IgText::open(m)) {
+            for (int r = try Json::first(IgText::back, try Json::get(IgText::back, IgText::raw, 1, "reactions")); r != 0; r = try Json::next(IgText::back, r)) {
+                if (try Json::yes(IgText::back, try Json::get(IgText::back, IgText::raw, r, "me"))) { ours = try Json::text(IgText::back, IgText::raw, try Json::get(IgText::back, IgText::raw, try Json::get(IgText::back, IgText::raw, r, "emoji"), "name"), mark, 0, 128); }
+            }
+        }
+        bool same = ours == n && try Bytes::same(mark, 0, emoji, 0, n);
+        if (!on && (ours == 0 || (n > 0 && !same))) { try no(ours == 0 ? "You haven't reacted to this message." : "You haven't reacted with that emoji.", on); try Store::drop(before); return; }
+        try IgText::begin("{\"input\":{"); 
+        if (on) { try IgText::str("\"emoji\":", emoji, n); } else { try IgText::str("\"emoji\":", mark, ours); }
+        try IgText::str(",\"item_id\":\"\",\"message_id\":", mid, k); try IgText::add(on ? ",\"reaction_status\":\"created\"" : ",\"reaction_status\":\"deleted\""); try IgText::kept(",\"thread_id\":", try g.thread); try IgText::add("}}");
+        IgCall@ c = try Instagram::ask_in(IG_REACT, g); try c.more = m.id; try c.note = before; try c.on = on;
+        if (ours > 0 && !same) { try Discord::reacted(m, 0L, mark, ours, false); }
+        if (on) { try Discord::reacted(m, 0L, emoji, n, true); } else if (same) { try Discord::reacted(m, 0L, mark, ours, false); }
+    }
+
+    pub void accept() {
+        IgChat@ g = try IgMe::of(App::chat);
+        if (g == null || try g.folder != 1) { try App::tell("Open a message request to accept it.", TONE_WARNING); return; }
+        if (!(try Instagram::connected())) { try App::tell("Instagram is not connected.", TONE_WARNING); return; }
+        if (try IgWire::any(IG_ACCEPT, try g.channel.id)) { return; }
+        if (try looks()) { byte note[128]; try Bytes::put(note, try Bytes::put(note, 0, "Could not accept: "), "Read-only mode (RECORD_INSTAGRAM_READONLY): nothing was sent."); try App::tell(note, TONE_WARNING); return; }
+        try IgText::begin("{"); try IgText::kept("\"thread_fbid\":", try g.thread); try IgText::num(",\"offline_threading_id\":\"", try otid()); try IgText::add("\"}");
+        IgCall@ c = try Instagram::ask_now(IG_ACCEPT, "/direct/requests/"); try c.about = g.channel.id;
+    }
+
+    pub void answered(IgCall@ c, IgChat@ g, IgEnd end, const byte[] why, const byte[] src, int data) {
+        IgAsk k = try c.what; Message@ m = try Model::message(try c.more); byte root[80]; int n = try IgDocs::root(k, root, 0);
+        int ack = 0; for (int v = try IgRead::first(data); v != 0; v = try IgRead::next(v)) { if (try IgWire::list[v].key_n == n && try Bytes::same(src, try IgWire::list[v].key_at, root, 0, n)) { ack = v; } }
+        if (k == IG_SEND) { if (end == IG_FINE) { try sent(c, g, m, ack); } else if (alive(m)) { try refused(g, m, end, why); } return; }
+        if (k == IG_SEEN) {
+            if (end != IG_FINE) { return; }                     // the next message tries again
+            long at = try IgRead::number(ack, "watermark_timestamp_ms"); if (at <= 0) { at = try c.more; }
+            if (at > try g.seen) { try g.seen = at; }
+            try g.marked = false; try IgMe::settle(g); try g.dirty = true;
+            return;
+        }
+        byte note[400];
+        if (k == IG_REACT) {
+            try g.dirty = true;
+            if (end == IG_FINE) { return; }
+            if (alive(m)) { try Model::put_back(try c.note, try m.id); }
+            try no(why, try c.on);
+            return;
+        }
+        if (end != IG_FINE) { try Bytes::put(note, try Bytes::put(note, 0, "Could not accept: "), why); try App::tell(note, TONE_WARNING); return; }
+        try IgMe::accepted(g);
+        try App::tell("Message request accepted.", TONE_MUTED);
+    }
+}
+
+// A shared reel is the one film it is: its address is asked for when it is to be shown, and nothing else of Instagram's.
+struct IgReel { Fetch@ f; long order; }
+module IgReels {
+    pub void fetch(Fetch@ f) {
+        byte url[256]; int n = try Store::get(try f.url, url, 0, 256); int at = 15;                       // instagram:reel/
+        if (!(try Instagram::connected())) { try Fetches::failed(f, "Instagram must be connected to load this reel.", false); return; }
+        long pk = 0; bool good = n > at && n - at <= 64 && try Bytes::is(url, 0, 15, "instagram:reel/");
+        for (int i = at; i < n && good; i++) {
+            int c = try url[i]; int d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '-' ? 62 : c == '_' ? 63 : -1;
+            if (d < 0) { good = false; }
+            if (i - at < 11) { pk = pk << 6 | d; }                                 // the rest says nothing about it
+        }
+        if (!good || pk <= 0) { try Fetches::failed(f, "This reel link isn't valid.", true); return; }
+        byte from[128]; int k = try Bytes::put(from, 0, "/reel/"); try Bytes::move(from, k, url, at, n - at); try Bytes::put(from, k + n - at, "/");
+        byte number[32]; int m = try Bytes::put_number(number, 0, pk);
+        IgCall@ c = try IgWire::ask(IG_REEL, number, m, from);
+        IgReel@ r = try new IgReel; try r.f = f; try r.order = c.order;
+    }
+    pub void answered(IgCall@ c, IgEnd end, const byte[] why) {
+        for (IgReel@ r in IgReel) {
+            if (try r.order != try c.order) { continue; }
+            Fetch@ f = try r.f; try free r;
+            byte url[4096];
+            int item = try IgRead::first(try IgRead::get(1, "items")); int n = try IgRead::media(url, try IgRead::get(try IgRead::first(try IgRead::get(item, "video_versions")), "url"));
+            if (end != IG_FINE) { try Fetches::failed(f, why, false); }
+            else if (n == 0) { try Fetches::failed(f, "This reel can't be played here (it may be private or gone).", true); }
+            else { try Fetches::elsewhere(f, url, n); }
+            return;
+        }
+    }
+}

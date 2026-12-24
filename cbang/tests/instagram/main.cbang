@@ -1,0 +1,241 @@
+// Instagram's chats against the fake Instagram of tests/lib-instagram.ts, which complains of whatever the client before
+// this one would have said otherwise.
+module Test {
+    long first; int had; Message@ last; Channel@ maya; int asked;
+
+    Channel@ chat(const byte[] called) {
+        byte words[256];
+        for (IgChat@ g in IgChat) { Channel@ c = try g.channel; int n = try Model::channel_name(c, words, 0, 200); if (try Bytes::is(words, 0, n, called)) { return c; } }
+        return null;
+    }
+    // Which row of the sidebar has this name.
+    int row(const byte[] what) {
+        byte words[256];
+        for (int i = 0; i < len(SideRows::list); i++) {
+            Row r = try SideRows::list[i]; int n = 0;
+            if (r.kind == ROW_SERVER && try Homes::is_place(r.id)) { n = try Homes::title(r.id, words); }
+            if (r.kind == ROW_CHANNEL) { n = try Model::channel_name(r.channel, words, 0, 200); }
+            if (n > 0 && try Bytes::is(words, 0, n, what)) { return i; }
+        }
+        return -1;
+    }
+    void run(const byte[] command) { byte line[256]; int n = try Bytes::put(line, 0, command); try Typed::run(line, 0, n); }
+    void say(const byte[] what) { try Editor::clear(); App::focus = FOCUS_PROMPT; try Look::press(what, 0); try Look::tap(Keys::ENTER, 0); }
+    bool quiet() { return count(IgCall) == 0 && !Instagram::page_due && try Instagram::connected() && try IgKept::cold() == null; }
+    bool has(Channel@ c, const byte[] what) {
+        for (Message@ m = try c.newest; m != null; m = try m.older) { int n = try IgText::of(m, "content", IgText::t); if (try Bytes::is(IgText::t, 0, n, what)) { last = m; return true; } }
+        return false;
+    }
+
+    int sent_at; int closest = 1000000;
+    pub void step() {
+        int s = Look::stage;
+        if (IgWire::last != sent_at) { if (sent_at != 0 && IgWire::last - sent_at < closest) { closest = IgWire::last - sent_at; } sent_at = IgWire::last; }
+        if (s == 0) {
+            if (try Look::first()) { Side::touched++; App::members_open = false; }
+            if (!(try quiet()) || try chat("Request · Sam Rivera") == null) { return; }
+            maya = try chat("Maya Lopes");
+            try Look::same(count(IgChat), 6, "five chats and a request");
+            try Look::check(try maya.kind == 1 && try chat("Weekend crew 🏕️").kind == 3, "one of two, and a group");
+            try Look::same(try maya.mentions, 4, "new messages are counted");
+            try Look::check(try chat("Leo Kaya").mentions == 0 && !(try Model::unread(try chat("Leo Kaya"))), "one that was read has none");
+            SideRows::server = 3; try SideRows::stir();
+            try Look::next();
+        } else if (s == 1) {
+            if (try row("Maya Lopes") < 0) { return; }
+            try Look::check(try row("Request · Sam Rivera") > try row("Leo Kaya"), "requests are below");
+            try App::go(maya);
+            try Look::next();
+        } else if (s == 2) {
+            if (!(try quiet()) || try maya.asking || try maya.mentions > 0) { return; }
+            try Look::check(try maya.nmessages >= 15 && try maya.oldest.gap, "the last page, and there is more");
+            try Look::check(try IgText::of(try maya.oldest, "cursor", IgText::t) > 0, "it knows how to go on");
+            had = try maya.nmessages; first = try maya.oldest.id;
+            try Discord::older(try maya.oldest);
+            try Look::next();
+        } else if (s == 3) {
+            if (try maya.asking || !(try quiet())) { return; }
+            try Look::check(try maya.nmessages > had + 12 && try maya.oldest.id < first && try maya.oldest.gap, "older ones");
+            try Look::check(!(try Model::message(first).gap), "with nothing between");
+            IgChat@ g = try IgMe::of(maya);
+            try Look::check(try g.seen > 0 && try IgMe::time(try maya.newest.id) <= try g.seen, "Instagram knows that it was read");
+            try say("hello **there**");
+            try Look::next();
+        } else if (s == 4) {
+            if (try maya.newest.state != MESSAGE_SENT || !(try has(maya, "hello **there**"))) { return; }
+            try Look::check(try IgText::of(last, "mid", IgText::t) > 0 && try Homes::us(try last.author), "sent");
+            had = try maya.nmessages;
+            try Prompt::reply(last, true);
+            try say("an answer");
+            try Look::next();
+        } else if (s == 5) {
+            if (!(try has(maya, "an answer")) || try last.state != MESSAGE_SENT) { return; }
+            try Look::same(try maya.nmessages, had + 1, "an answer, shown once");
+            byte emoji[8]; try Discord::react(last, 0, emoji, try Bytes::put(emoji, 0, "👍"), true);
+            try Look::check(try IgWire::any(IG_REACT, try maya.id), "a reaction goes out");
+            try Look::next();
+        } else if (s == 6) {
+            if (!(try quiet()) || !(try Look::shows("👍 1"))) { return; }
+            byte emoji[8]; try Discord::react(last, 0, emoji, try Bytes::put(emoji, 0, "🔥"), true);
+            try Look::next();
+        } else if (s == 7) {
+            if (!(try quiet()) || !(try Look::shows("🔥 1"))) { return; }
+            try Look::check(!(try Look::shows("👍 1")), "one takes the other's place");
+            Prompt::reacting = last; try run("/unreact");
+            try Look::next();
+        } else if (s == 8) {
+            if (!(try quiet()) || try Look::shows("🔥 1")) { return; }
+            try Look::trick("ig-says"); try Look::trick("ig-reacts"); try Look::trick("ig-tokens");
+            try Look::next();
+        } else if (s == 9) {
+            if (try Look::first()) { asked = time_ms(); return; }
+            if (asked != 0 && time_ms() - asked > 300) { asked = 0; try run("/refresh"); return; }
+            if (asked != 0 || !(try quiet()) || !(try has(maya, "a fresh word"))) { return; }
+            try Look::check(try Look::shows("🔥 1"), "what others say and how they react comes, with new tokens too");
+            try Look::trick("ig-numbers"); try Look::trick("ig-unsends");
+            try Look::next();
+        } else if (s == 10) {
+            if (try Look::first()) { asked = time_ms(); return; }
+            if (asked != 0 && time_ms() - asked > 300) { asked = 0; try run("/refresh"); return; }
+            if (asked != 0 || !(try quiet()) || try has(maya, "a fresh word")) { return; }
+            try Look::check(true, "a new number for a question is found, and what was taken back is gone");
+            try Look::trick("ig-refuses");
+            try Look::next();
+        } else if (s == 11) {
+            if (try Look::first()) { asked = time_ms(); return; }
+            if (asked != 0 && time_ms() - asked > 200) { asked = 0; try say("refused words"); return; }
+            if (asked != 0 || !(try has(maya, "refused words")) || try last.state != MESSAGE_FAILED) { return; }
+            try Look::next();
+        } else if (s == 12) {
+            if (!(try Look::shows("Instagram message not sent: Instagram cancelled this send."))) { return; }
+            try Look::check(try Look::shows("> refused words"), "it is in the prompt again");
+            try Discord::delete(last);
+            try Look::trick("ig-loses");
+            try Look::next();
+        } else if (s == 13) {
+            if (try Look::first()) { asked = time_ms(); return; }
+            if (asked != 0 && time_ms() - asked > 200) { asked = 0; try say("lost words"); try say("the next words"); return; }
+            if (asked != 0 || !(try has(maya, "the next words")) || try last.state != MESSAGE_FAILED) { return; }
+            try Discord::delete(last);
+            try Look::check(try has(maya, "lost words") && try last.state == MESSAGE_UNSURE, "nobody knows whether it was sent, and the next one waits for that");
+            try Editor::clear();
+            try run("/refresh");
+            try Look::next();
+        } else if (s == 14) {
+            if (!(try quiet()) || !(try has(maya, "lost words")) || try last.state != MESSAGE_SENT) { return; }
+            try Look::check(true, "it was");
+            try Look::trick("ig-down");
+            try Look::next();
+        } else if (s == 15) {
+            if (try Look::first()) { asked = time_ms(); return; }
+            if (asked != 0 && time_ms() - asked > 200) { asked = 0; try run("/refresh"); return; }
+            if (asked != 0 || !(try Look::shows("Retrying Instagram…"))) { return; }
+            try say("offline words");
+            try Look::next();
+        } else if (s == 16) {
+            if (!(try Look::shows("Run /login instagram; your draft was kept."))) { return; }
+            try Look::check(try Look::shows("> offline words"), "nothing is sent while it is not connected");
+            try Editor::clear();
+            try Look::next();
+        } else if (s == 17) {
+            if (!(try quiet())) { return; }
+            try Look::check(true, "and it comes back by itself");
+            try App::go(try chat("Request · Sam Rivera"));
+            try say("hello stranger");
+            try Look::next();
+        } else if (s == 18) {
+            if (!(try Look::shows("Accept it with /accept before replying"))) { return; }
+            try Editor::clear();
+            if (!(try quiet())) { return; }
+            try run("/accept");
+            try Look::next();
+        } else if (s == 19) {
+            if (!(try Look::shows("Message request accepted.")) || try chat("Sam Rivera") == null) { return; }
+            try Look::check(try chat("Sam Rivera").position == 0, "a request is a chat once it is accepted");
+            try run("/dm @LEO.KAYA");
+            try Look::check(App::chat == try chat("Leo Kaya"), "/dm opens the chat there is");
+            try run("/dm rosa.neu");
+            try Look::next();
+        } else if (s == 20) {
+            if (!(try Look::shows("Instagram / New · rosa.neu"))) { return; }
+            try Look::check(try Look::shows("New chat — your first message creates it."), "a chat that is not there yet");
+            try say("hello Rosa");
+            try Look::next();
+        } else if (s == 21) {
+            Channel@ rosa = try chat("Rosa Neu");
+            if (rosa == null || !(try quiet()) || App::chat != rosa) { return; }
+            try Look::check(try has(rosa, "hello Rosa") && try chat("New · rosa.neu") == null, "the first message makes it");
+            try run("/dm nobody.here");
+            try Look::next();
+        } else if (s == 22) {
+            if (!(try Look::shows("No Instagram account named @nobody.here."))) { return; }
+            try Manage::mute_channel(try chat("Leo Kaya"), true);
+            try Look::check(try Look::shows("No Instagram") && try IgKept::muted(try chat("Leo Kaya").id, false), "muted here");
+            try Look::trick("ig-verdict");
+            try App::go(maya);
+            try Look::next();
+        } else if (s == 23) {
+            if (try Look::first()) { asked = time_ms(); return; }
+            if (asked != 0 && time_ms() - asked > 300) { asked = 0; try run("/refresh"); return; }
+            if (asked != 0 || !(try quiet())) { return; }
+            if (!(try has(maya, "complaints 0"))) { if (time_ms() - Look::since > 5000) { try Look::check(false, "Instagram complains"); try Look::done(); } return; }
+            try Look::check(true, "nothing was said that the client before this one does not say");
+            try Look::trick("ig-stranger");
+            try Look::next();
+        } else if (s == 24) {
+            if (try Look::first()) { asked = time_ms(); return; }
+            if (asked != 0 && time_ms() - asked > 300) { asked = 0; try run("/refresh"); return; }
+            if (asked != 0 || !(try Look::shows("Offline · /refresh"))) { return; }
+            try Look::check(count(IgCall) == 0 && !Instagram::retrying, "nobody tries again with a session that is over");
+            try run("/login instagram sessionid=x; csrftoken=demo");
+            try Look::next();
+        } else if (s == 25) {
+            if (!(try Look::shows("Invalid Instagram cookies."))) { return; }
+            try run("/login instagram Cookie: sessionid=demo-session-not-real; csrftoken=demo; ds_user_id=17841400000000001");
+            try Look::next();
+        } else if (s == 26) {
+            if (!(try quiet()) || !(try Look::shows("Instagram connected."))) { return; }
+            try run("/instagram off"); try SideRows::fresh();
+            try Look::check(count(IgChat) == 0 && count(IgCall) == 0 && try row("Instagram") < 0, "off, there is nothing of it");
+            try Look::next();
+        } else if (s == 27) {
+            if (time_ms() - Look::since < 400) { return; }
+            try Look::check(count(IgCall) == 0 && !(try IgWire::connected()), "nor a connection");
+            try run("/instagram on");
+            try Look::next();
+        } else if (s == 28) {
+            if (try Look::first() || count(IgChat) == 0) { return; }
+            if (try IgKept::cold() != null) { return; }
+            try Look::check(try chat("Maya Lopes").nmessages > 30, "its chats are there again at once");
+            try Look::check(try chat("Leo Kaya").muted, "and still muted");
+            try Look::next();
+        } else if (s == 29) {
+            if (!(try quiet())) { return; }
+            try run("/logout instagram");
+            try Look::check(count(IgChat) == 0, "logged out");
+            try Look::next();
+        } else if (s == 30) {
+            if (!(try Look::shows("Use /login instagram"))) { return; }
+            try Look::check(!(try quiet()), "and it stays so");
+            try Look::check(closest >= 250, "never two questions at once");
+            try Look::done();
+        }
+    }
+}
+
+// The session is there as the client before this one left it: a test begins with nothing else.
+module Start {
+    byte names[65536]; byte path[256];
+    pub void begin() {
+        int n = try file_names(names); int at = 0;
+        while (at < n) {
+            int end = at; while (end < n && try names[end] != '\n') { end++; }
+            if (end - at < 256 && try Bytes::is(names, at, 10, "instagram/")) { fill(path, 0); try Bytes::move(path, 0, names, at, end - at); try file_remove(path); }
+            at = end + 1;
+        }
+        try put("{\"cookies\":{\"sessionid\":\"demo-session-not-real\",\"csrftoken\":\"demo\",\"ds_user_id\":\"17841400000000001\"}}");
+    }
+    void put(const byte[] what) { try file_write("instagram/session.json", what, try Bytes::length(what)); }
+}
+void init() { try Start::begin(); try Look::begin("instagram:", 140, 60); try Config::keep_yes("providers.instagram", true); }
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

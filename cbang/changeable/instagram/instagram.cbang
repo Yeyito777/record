@@ -1,0 +1,398 @@
+// Instagram's direct messages, as the client before this one has them: the list of chats is asked for every 30 s, and
+// with it the chat on screen, over the addresses and with the headers of the website. There is no news of
+// anything in between, and nothing is asked for that nobody looks at. line.cbang asks, read.cbang understands the
+// answers, chats.cbang has the chats, kept.cbang what is kept, send.cbang writes and login.cbang logs in.
+//
+// `"providers": {"instagram": false}` in config.json, or /instagram off: it does nothing at all then.
+
+enum IgState { IG_IDLE, IG_CONNECTING, IG_CONNECTED, IG_ERROR }
+
+module Instagram : Services(20) {
+    bool asked; bool used; bool begun;
+    pub IgState at; bool joined;                // joined: this account has answered since it logged in
+    pub byte mailbox[64]; pub byte sequence[64];
+    byte device[40]; byte wrong[256];
+    bool telling;                               // whoever has just logged in hears of it
+    pub bool retrying; int retry_at; int tries;     // it failed, and is tried again then
+    bool refreshing; long refreshed; int poll_at; int polls;
+    int cursor; int pages; bool paging; pub bool page_due; int page_at;             // cursor, a text: where the list of chats goes on
+    bool walking; int walk;                     // the chat of an answer that is next
+    long watched; int empties;
+    int saved_jar;
+
+    Home which() { return HOME_INSTAGRAM; }
+    void name(byte[] dst) { copy(dst, "Instagram"); }
+    void letters(byte[] dst) { copy(dst, "IG"); }
+    pub bool on() { if (!asked) { asked = true; used = try Config::yes("providers.instagram", true); } return used; }
+    bool coming() { return at == IG_CONNECTING || (at == IG_ERROR && retrying); }
+    bool state(byte[] dst) {
+        if (at == IG_CONNECTING) { copy(dst, count(IgChat) > 0 ? "Syncing Instagram…" : "Connecting Instagram…"); }
+        else if (at == IG_IDLE) { copy(dst, "Use /login instagram"); }
+        else if (at == IG_ERROR) { copy(dst, retrying ? "Retrying Instagram…" : "Offline · /refresh"); return !retrying; }
+        return false;
+    }
+    long me() { return IgMe::id; }
+    pub bool connected() { return at == IG_CONNECTED; }
+
+    // ---- connecting ----
+
+    // Shows what is kept and connects, if somebody is logged in.
+    void begin() {
+        begun = true; at = IG_IDLE; joined = false;
+        try IgWire::clear();
+        int there = try IgKept::session();
+        if (there < 0) { try IgWire::clear(); at = IG_ERROR; retrying = false; try say_error("Saved Instagram auth is invalid. Run /login instagram to log in again."); return; }
+        if (there == 0) { Model::changed++; return; }
+        try account();
+        try connect();
+    }
+    // The chats become those of the account of the cookies.
+    void account() {
+        byte pk[64]; int n = try IgWire::cookie_of("ds_user_id", pk, 0);
+        try is_account(pk, n);
+    }
+    void is_account(const byte[] pk, int n) {
+        if (n == try Bytes::length(IgMe::pk) && try Bytes::same(pk, 0, IgMe::pk, 0, n)) { return; }
+        try forget_chats();
+        try IgMe::is(pk, n);
+        try IgKept::begin();
+    }
+    void forget_chats() {
+        try IgKept::flush();
+        for (IgChat@ g in IgChat) { try IgMe::drop(g); }
+        fill(mailbox, 0); fill(sequence, 0);
+        try IgMe::is("", 0);
+        Model::changed++;
+    }
+    // Everything under way is over; what was being sent may have arrived.
+    void hang_up() {
+        try IgSend::stop();
+        try IgWire::clear();
+        joined = false; refreshing = false; retrying = false; tries = 0; paging = false; page_due = false; pages = 0; walking = false; telling = false; polls = 0;
+        try Store::drop(cursor); cursor = 0;
+        try nobody_waits();
+    }
+
+    void connect() {
+        at = IG_CONNECTING; retrying = false; walking = false; Model::changed++;
+        try new_device();
+        try ask_inbox();
+    }
+    void new_device() {
+        byte some[16]; try random_bytes(some); byte digits[] = { '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f' };
+        fill(device, 0); try uuid(some, digits, device);
+    }
+    void uuid(byte[] some, const byte[] digits, byte[] dst) {
+        try some[6] = (byte)(try some[6] & 15 | 64); try some[8] = (byte)(try some[8] & 63 | 128); int k = 0;
+        for (int i = 0; i < 16; i++) {
+            if (i == 4 || i == 6 || i == 8 || i == 10) { try dst[k] = '-'; k++; }
+            try dst[k] = try digits[(try some[i] & 255) >> 4]; try dst[k + 1] = try digits[try some[i] & 15]; k += 2;
+        }
+    }
+    pub void session_id(byte[] dst) { byte some[16]; try random_bytes(some); byte digits[] = { '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f' }; try uuid(some, digits, dst); }
+
+    // ---- the questions ----
+
+    // What the website says with each question about a list of chats.
+    void providers() { try IgText::add(",\"__relay_internal__pv__IGDIsProfessionalAccountGKrelayprovider\":false,\"__relay_internal__pv__IGDPinnedThreadsRenderEnabledGKrelayprovider\":true,\"__relay_internal__pv__IGDMaxUnreadMessagesCountrelayprovider\":5,\"__relay_internal__pv__IGDThreadListActionsEnabledGKrelayprovider\":true}"); }
+    pub IgCall@ ask_now(IgAsk what, const byte[] from) { return try IgWire::ask(what, IgText::t, IgText::n, from); }
+
+    void ask_inbox() {
+        try IgText::begin("{"); try IgText::str("\"device_id_for_iris_subscription\":", device, 36); try providers();
+        try ask_now(IG_INBOX, "/direct/inbox/");
+    }
+    void ask_page() {
+        paging = true;
+        try IgText::begin("{\"count\":15"); try IgText::kept(",\"cursor\":", cursor); try IgText::str(",\"folder\":\"INBOX\",\"id\":", mailbox, try Bytes::length(mailbox)); try IgText::add(",\"newer_than_timestamp_ms\":null"); try providers();
+        try ask_now(IG_LIST, "/direct/inbox/");
+    }
+    void ask_requests() {
+        if (try IgWire::any(IG_REQUESTS, 0L)) { return; }
+        try IgText::begin("{"); try IgText::str("\"device_id_for_iris_subscription\":", device, 36);
+        try IgText::num(",\"__relay_internal__pv__IGD30DayAgoTimestampMsrelayprovider\":", utc_ms() - 2592000000L); try providers();
+        try ask_now(IG_REQUESTS, "/direct/requests/");
+    }
+    // Where a chat is on the website.
+    byte place[96];
+    pub void place_of(IgChat@ g) { fill(place, 0); int n = try Bytes::put(place, 0, "/direct/t/"); n = try Store::get(try g.thread, place, n, 90); try Bytes::put(place, n, "/"); }
+    pub IgCall@ ask_in(IgAsk what, IgChat@ g) { try place_of(g); IgCall@ c = try ask_now(what, place); try c.about = g.channel.id; return c; }
+
+    // The last 20 messages of a chat. Asking for them does not mark it as read.
+    void detail(IgChat@ g) {
+        if (at != IG_CONNECTED || try g.folder == 3 || try IgWire::any(IG_THREAD, try g.channel.id) || try IgWire::any(IG_OLDER, try g.channel.id)) { return; }
+        try IgText::begin("{"); try IgText::kept("\"thread_fbid\":", try g.thread); try IgText::str(",\"min_uq_seq_id\":", sequence[0] == 0 ? "0" : sequence, sequence[0] == 0 ? 1 : try Bytes::length(sequence));
+        try IgText::add(",\"__relay_internal__pv__IGDEnableOffMsysChatThemesQErelayprovider\":false,\"__relay_internal__pv__IGDInitialMessagePageCountrelayprovider\":20}");
+        try ask_in(IG_THREAD, g);
+    }
+    // The 20 before the one with this cursor.
+    void before(IgChat@ g, long message, const byte[] after, int n) {
+        try IgText::begin("{"); try IgText::kept("\"id\":", try g.thread); try IgText::str(",\"after\":", after, n);
+        try IgText::add(",\"before\":null,\"first\":20,\"last\":null,\"newer_than_message_id\":null,\"older_than_message_id\":null,\"__relay_internal__pv__IGDInitialMessagePageCountrelayprovider\":20}");
+        IgCall@ c = try ask_in(IG_OLDER, g); try c.more = message;
+    }
+
+    byte some_cursor[8192];
+    void ask(Channel@ c, CallKind what, Message@ m) {
+        IgChat@ g = try IgMe::of(c);
+        if (g != null && at == IG_CONNECTING) { return; }                   // it will be there
+        if (g == null || at != IG_CONNECTED || try g.folder == 3 || (what != CALL_NEWEST && what != CALL_OLDER)) { try Discord::no_page(c, what); return; }
+        if (try IgWire::any(IG_OLDER, try c.id) || try IgWire::any(IG_THREAD, try c.id)) { return; }
+        if (what == CALL_OLDER) {
+            int n = try IgText::of(m, "cursor", some_cursor);
+            if (n > 0) { empties = 0; try before(g, try m.id, some_cursor, n); return; }
+            try g.cut = true;                                               // nobody knows what comes before it: it is begun anew
+        }
+        try detail(g);
+    }
+    // Whoever waits for messages gets none.
+    void nobody_waits() { for (IgChat@ g in IgChat) { if (alive(try g.channel) && try g.channel.asking) { try Discord::no_page(try g.channel, try g.channel.asked); } } }
+
+    // ---- when things are done ----
+
+    void step() {
+        if (!(try on())) { return; }
+        if (!begun) { try begin(); return; }
+        IgChat@ cold = try IgKept::cold();
+        if (cold != null) { try IgKept::warm(cold); }
+        try IgLogin::step();
+        try IgWire::step();
+        if (IgWire::rotated) { IgWire::rotated = false; try IgKept::keep_session(); }
+        try opened();
+        int now = time_ms();
+        if (retrying && now - retry_at >= 0) { retrying = false; try refresh_now(); }
+        if (at == IG_CONNECTED) {
+            if (!refreshing && now - poll_at >= 0) { try refresh_now(); }
+            if (cursor != 0 && !paging && page_due && now - page_at >= 0) { page_due = false; try ask_page(); }
+        }
+        try IgSend::step();
+        try IgKept::step();
+    }
+    // Until something is to be done, in ms, or -1.
+    pub int due() {
+        if (!used || !begun) { return used ? 0 : -1; }
+        if (try IgKept::cold() != null) { return 0; }
+        int best = try IgWire::due(); int now = time_ms();
+        if (page_due) { int left = page_at - now; if (best < 0 || left < best) { best = left < 0 ? 0 : left; } }
+        return best;
+    }
+
+    void refresh_now() {
+        if (!joined) { try connect(); return; }
+        if (refreshing) { return; }
+        refreshing = true;
+        try ask_inbox();
+    }
+    pub void soon() { if (joined) { try refresh_now(); } }
+    void refresh() {
+        if (at == IG_CONNECTING || refreshing) { return; }
+        if (at == IG_IDLE || !joined) { try hang_up(); try begin(); if (at == IG_IDLE) { try App::tell("Connect with /login instagram to load Instagram chats.", TONE_MUTED); } return; }
+        retrying = false;
+        try refresh_now();
+    }
+
+    // Another chat is on screen.
+    void opened() {
+        Channel@ c = Live::shown; long id = alive(c) ? try c.id : 0L;
+        if (id == watched) { return; }
+        watched = id;
+        IgChat@ g = try IgMe::of(c);
+        if (g == null) { return; }
+        try detail(g);
+        if (try g.folder == 1) { try App::tell("Message request: they won't see you've read it. Accept with /accept to reply.", TONE_MUTED); }
+    }
+
+    // ---- when it does not work ----
+
+    void say_error(const byte[] what) { fill(wrong, 0); copy(wrong, what); try App::tell(wrong, TONE_WARNING); Model::changed++; }
+    void failure(IgEnd end, const byte[] why) {
+        if (end == IG_ONLY_READS) { try App::tell(why, TONE_WARNING); return; }
+        at = IG_ERROR; refreshing = false; paging = false; walking = false; telling = false;
+        retrying = end != IG_FATAL;                                         // after those only the user can help
+        if (retrying) { int wait = 5000 << (tries < 4 ? tries : 4); tries++; retry_at = time_ms() + (wait > 60000 ? 60000 : wait); }
+        try nobody_waits();
+        try say_error(why);
+    }
+
+    // ---- answers ----
+
+    // Takes in the chats of a list, a few at a time; true when that is all of them.
+    bool walked(int list, int from) {
+        if (!walking) { walking = true; walk = try IgRead::first(try IgRead::get(list, "edges")); }
+        for (int k = 0; k < 2 && walk != 0; k++) {
+            int node = try IgRead::get(walk, "node"); int inner = try IgRead::get(node, "as_ig_direct_thread");
+            IgChat@ g = try IgMe::take(try IgRead::first(inner) != 0 ? inner : node, from);
+            if (g != null) { try g.listed = true; }
+            walk = try IgRead::next(walk);
+        }
+        if (walk != 0) { return false; }
+        walking = false; Model::changed++;
+        return true;
+    }
+    void goes_on(int list) {
+        int info = try IgRead::get(list, "page_info"); int next = try IgRead::get(info, "end_cursor");
+        try Store::drop(cursor); cursor = 0;
+        if (try IgRead::yes(info, "has_next_page") && try IgRead::some(next)) { cursor = try Store::put(some_cursor, 0, try IgRead::put(some_cursor, 0, next)); }
+    }
+    void page_later() { if (cursor != 0 && !paging && !page_due && pages < 12) { page_due = true; page_at = time_ms() + 750; } }
+
+    // An answer is there: IgWire::list is what it says, of src. False if there is more to do about it in the next tick.
+    pub bool answered(IgCall@ c, IgEnd end, const byte[] why, const byte[] src, int n) {
+        IgAsk k = try c.what;
+        IgRead::b = try IgWire::body_read();
+        int data = try IgRead::get(1, "data");
+        if (k == IG_INBOX || k == IG_LIST) { return try listed(k, end, why, data); }
+        if (k == IG_REQUESTS) {
+            if (end != IG_FINE) { return true; }                            // the rest works without them
+            if (try IgKept::cold() != null) { return false; }
+            if (!walking) { for (IgChat@ g in IgChat) { try g.listed = false; } }
+            if (!(try walked(try IgRead::get(try IgRead::get(data, "pendingMailbox"), "threads_by_folder"), 1))) { return false; }
+            for (IgChat@ g in IgChat) { if (try g.folder == 1 && !(try g.listed) && try g.channel != App::chat) { try IgMe::drop(g); IgMe::changed = true; } }
+            return true;
+        }
+        if (k == IG_REEL || k == IG_SEARCH) { if (k == IG_REEL) { try IgReels::answered(c, end, why); } else { try IgSearch::answered(end, why, data); } return true; }
+        IgChat@ g = try IgMe::of(try Model::channel(try c.about));
+        if (g == null) { return true; }
+        if (k == IG_THREAD || k == IG_OLDER) { try messages(c, g, end, why, data); } else { try IgSend::answered(c, g, end, why, src, data); }
+        return true;
+    }
+
+    bool listed(IgAsk k, IgEnd end, const byte[] why, int data) {
+        if (end != IG_FINE) { try failure(end, why); return true; }
+        int box = try IgRead::get(data, k == IG_INBOX ? "get_slide_mailbox_for_iris_subscription" : "fetch__SlideMailbox"); int list = try IgRead::get(box, "threads_by_folder");
+        if (!(try IgRead::there(box, "threads_by_folder"))) { try failure(IG_ODD, "Instagram inbox format is unsupported."); return true; }
+        if (k == IG_INBOX && !walking) {
+            int first = try IgRead::get(try IgRead::get(try IgRead::first(try IgRead::get(list, "edges")), "node"), "as_ig_direct_thread");
+            int viewer = try IgRead::get(try IgRead::get(first, "viewer"), "id"); if (!(try IgRead::some(viewer))) { viewer = try IgRead::get(first, "viewer_id"); }
+            if (at == IG_CONNECTING && try IgRead::some(viewer)) { byte pk[64]; int m = try IgWire::list[viewer].n > 40 ? 0 : try IgRead::put(pk, 0, viewer); if (m > 0) { try is_account(pk, m); } }
+        }
+        if (try IgKept::cold() != null) { return false; }
+        if (!(try walked(list, 0))) { return false; }
+        if (k == IG_LIST) {
+            paging = false; pages++; if (!(try waiting())) { tries = 0; }
+            int before_it = cursor; cursor = 0; try goes_on(list);
+            if (try same(before_it, cursor)) { try Store::drop(cursor); cursor = 0; }
+            try Store::drop(before_it);
+            try page_later();
+            return true;
+        }
+        if (try IgRead::some(try IgRead::get(box, "id"))) { try IgRead::text(box, "id", mailbox); }
+        if (try IgRead::some(try IgRead::get(box, "iris_inactive_subscription_uq_seq_id"))) { try IgRead::text(box, "iris_inactive_subscription_uq_seq_id", sequence); }
+        IgMe::changed = true;
+        bool first_time = at == IG_CONNECTING; at = IG_CONNECTED; retrying = false;
+        if (first_time) {
+            joined = true; tries = 0; pages = 0; polls = 0;
+            try goes_on(list);
+            try nobody_waits();
+            if (telling) { telling = false; try App::tell("Instagram connected.", TONE_MUTED); }
+        }
+        try IgSend::adopt();
+        if (first_time || polls % 10 == 0) { try ask_requests(); }
+        if (!first_time) { polls++; }
+        IgChat@ open = try IgMe::of(Live::shown);
+        refreshed = 0;
+        if (open != null && try open.folder != 3) { try detail(open); if (try IgWire::any(IG_THREAD, try open.channel.id)) { refreshed = try open.channel.id; } }
+        if (first_time || refreshed == 0) { try over(); }
+        return true;
+    }
+    bool same(int a, int b) {
+        if (a == 0 || b == 0 || try Store::size(a) != try Store::size(b)) { return false; }
+        int n = try Store::get(a, some_cursor, 0, len(some_cursor)); byte other[8192]; try Store::get(b, other, 0, 8192);
+        return try Bytes::same(some_cursor, 0, other, 0, n);
+    }
+    // Whether messages are being asked for.
+    bool waiting() { for (IgCall@ c in IgCall) { if (try c.what == IG_THREAD || try c.what == IG_OLDER) { return true; } } return false; }
+    // Everything a refresh asks for is here; the next is in 30 s.
+    void over() {
+        refreshing = false; refreshed = 0; poll_at = time_ms() + 30000;
+        if (cursor == 0 || pages >= 12) { if (!(try waiting())) { tries = 0; } }
+        try page_later();
+    }
+
+    // A page of a chat's messages.
+    void messages(IgCall@ c, IgChat@ g, IgEnd end, const byte[] why, int data) {
+        bool newest = try c.what == IG_THREAD; Channel@ ch = try g.channel; long from = try c.more;
+        if (end == IG_FINE) {
+            int v = try IgRead::get(try IgRead::get(data, newest ? "get_slide_thread_nullable" : "fetch__SlideThread"), "as_ig_direct_thread");
+            if (try IgRead::first(v) == 0) { end = IG_ODD; try failure(IG_ODD, newest ? "Instagram couldn't open this chat." : "Instagram history format is unsupported."); }
+            else { try page_of(g, v, newest, from); }
+        } else { try failure(end, why); }
+        if (alive(ch) && try ch.asking && !(try more_of(ch))) { try Discord::no_page(ch, try ch.asked); }
+        if (refreshing && newest && refreshed == try c.about) { try over(); }
+    }
+    bool more_of(Channel@ ch) { for (IgCall@ c in IgCall) { if ((try c.what == IG_THREAD || try c.what == IG_OLDER) && try c.about == try ch.id && !(try c.going)) { return true; } } return false; }
+
+    void page_of(IgChat@ g, int v, bool newest, long from) {
+        Channel@ ch = try g.channel; int page = try IgRead::get(v, "slide_messages");
+        if (newest) { if (try IgMe::take(v, 2) == null || try IgText::back[1].kind != JSON_ARRAY) { return; } }
+        else if (!(try IgText::read(IgRead::out, try IgRead::page(page, g, false)))) { return; }
+        int info = try IgRead::get(page, "page_info"); int next = try IgRead::get(info, "end_cursor");
+        bool more = try IgRead::yes(info, "has_next_page") && try IgRead::some(next) && try IgRead::first(try IgRead::get(page, "edges")) != 0;
+        if (IgRead::count_of == 0 && more) {                    // only lines about reactions: those before them
+            int n = try IgRead::put(some_cursor, 0, next);
+            Message@ m = try Model::message(from); if (alive(m)) { try IgText::put(m, "cursor", some_cursor, n); }
+            empties++;
+            if (empties < 6) { try before(g, from, some_cursor, n); }
+            return;
+        }
+        if (from == 0) { newest = true; }
+        try Discord::page(ch, IgText::back, IgRead::out, newest ? CALL_NEWEST : CALL_OLDER, from, !more);
+        if (newest && try g.cut) {
+            long low = 0; for (int e = try Json::first(IgText::back, 1); e != 0; e = try Json::next(IgText::back, e)) { low = try Json::id(IgText::back, IgRead::out, try Json::get(IgText::back, IgRead::out, e, "id")); }
+            while (low != 0 && try ch.oldest != null && try ch.oldest.id < low) { try Model::drop_message(try ch.oldest); }
+            if (more && try ch.oldest != null) { try ch.oldest.gap = true; }
+        }
+        if (newest) { try g.cut = false; try IgMe::landed(g); }
+        try IgMe::settle(g);
+        try g.dirty = true;
+    }
+
+    // ---- what the user does ----
+
+    void login(const byte[] rest, int n) { try IgLogin::begin(rest, n); }
+    // With the cookies in IgWire::jar.
+    pub void logged_in() {
+        int kept_jar = try Store::put(IgWire::jar, 0, try Bytes::length(IgWire::jar));
+        try stop();
+        fill(IgWire::jar, 0); try Store::get(kept_jar, IgWire::jar, 0, len(IgWire::jar)); try Store::drop(kept_jar);
+        try IgKept::keep_session();
+        try account();
+        try connect();
+        telling = true;
+    }
+    // Everything under way ends; the chats stay.
+    pub void stop() { begun = true; try hang_up(); at = IG_CONNECTING; Model::changed++; }
+    pub void login_failed(const byte[] why) { at = IG_ERROR; retrying = false; try say_error(why); }
+
+    void logout() {
+        try hang_up(); try forget_chats();
+        at = IG_IDLE; begun = true;
+        try IgKept::keep_session();                     // of nobody
+        try App::tell("Instagram disconnected from Record (browser session unchanged).", TONE_MUTED);
+    }
+    void turn(bool yes) {
+        asked = true;
+        if (yes) { used = true; begun = false; at = IG_CONNECTING; return; }
+        try hang_up(); try forget_chats(); try IgLogin::stop();
+        used = false; begun = false; at = IG_IDLE; watched = 0;
+    }
+
+    void read(Channel@ c) { try IgSend::read(try IgMe::of(c)); }
+    void mute(Channel@ c, bool yes) {
+        IgChat@ g = try IgMe::of(c);
+        if (g == null) { return; }
+        try IgKept::mute(g, yes); try IgMe::settle(g); IgMe::changed = true;
+        try App::tell(yes ? "Chat muted locally in Record." : "Chat unmuted locally in Record.", TONE_MUTED);
+    }
+    bool may_send(Channel@ c, int n, int files, byte[] why) { return try IgSend::may(try IgMe::of(c), files, why); }
+    void post(Message@ m) { try IgSend::post(m); }
+    void dropped(Message@ m) { IgChat@ g = try IgMe::of(try m.channel); if (g != null) { try g.dirty = true; } try App::tell("Unsent Instagram message discarded.", TONE_MUTED); }
+    void react(Message@ m, const byte[] emoji, int n, bool yes) { try IgSend::react(m, emoji, n, yes); }
+    void fetch(Fetch@ f) { try IgReels::fetch(f); }
+    // Instagram's website has neither for messages of others or our own, as far as we know.
+    void edit(Message@ m, const byte[] words, int n, int was) { try Discord::not_edited(was, try m.id); try Store::drop(was); }
+    void delete(Channel@ c, long id, int was) { try Discord::not_deleted(c, was, id); try Store::drop(was); try App::tell("Deleting external messages is not supported yet.", TONE_WARNING); }
+    void typing(Channel@ c) { }
+}
+
+// Reading its answers, and the next of its questions, must not wait for a key.
+module IgWork : Works(24) { void begin() { } void step() { } int due() { return try Instagram::due(); } }

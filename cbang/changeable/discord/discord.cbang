@@ -389,19 +389,22 @@ module Discord {
         return try Bytes::put_number(path, at, try m.id);
     }
 
-    // id is 0 for an ordinary emoji, whose name is itself.
-    pub void react(Message@ m, long id, const byte[] name, int n, bool on) {
+    // Shows a reaction of ours, or that it is gone. A service does it itself, by its own rules, see Services::react.
+    pub void reacted(Message@ m, long id, const byte[] name, int n, bool on) {
         int at = try Bytes::put(text, 0, "{\"id\":");
         if (id == 0) { at = try Bytes::put(text, at, "null"); }
         else { at = try Bytes::put(text, at, "\""); at = try Bytes::put_number(text, at, id); at = try Bytes::put(text, at, "\""); }
         at = try Bytes::put(text, at, ",\"name\":");
         at = try Json::put(text, at, name, 0, n);
-        at = try Bytes::put(text, at, "}");
-        try read_small(at);
+        try read_small(try Bytes::put(text, at, "}"));
         try Model::reacted(m, small, text, 1, on ? 1 : -1, true);
+    }
+    // id is 0 for an ordinary emoji, whose name is itself.
+    pub void react(Message@ m, long id, const byte[] name, int n, bool on) {
         int s = try Homes::service(try m.channel);
         if (s >= 0) { try Services::react(s, m, name, n, on); return; }
-        at = try message_route(m);
+        try reacted(m, id, name, n, on);
+        int at = try message_route(m);
         at = try Bytes::put(path, at, "/reactions/");
         for (int i = 0; i < n; i++) {
             int c = try name[i];

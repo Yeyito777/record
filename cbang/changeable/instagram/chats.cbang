@@ -1,0 +1,357 @@
+// The chats of Instagram and who is in them. What Instagram says of a chat becomes its `face`: the JSON it is a
+// Channel by, with a few names of this service's own in it, so that it can be kept and read again as it is.
+
+struct IgChat {
+    Channel@ channel;
+    int face;                           // a text
+    int thread; int legacy;             // its two numbers there, texts
+    int pk;                             // the number of the other one, if there are two of us
+    int folder;                         // 0 inbox, 1 message requests, 3 not there yet: the first message makes it
+    bool can_send; bool quiet;          // quiet: muted on Instagram
+    bool marked;                        // as not read
+    long seen; long active;             // what we have read and when something last happened, in ms
+    long own;                           // what was read here
+    long was_last; long was_active;     // as settle() left it
+    bool warm; bool dirty;              // its kept messages are here; they are to be kept again
+    bool cut;                           // what is older than the page that comes is not to stay
+    bool listed;
+}
+struct IgNick { IgChat@ chat; long who; int name; }
+
+// JSON that is written here, and JSON that is read again.
+module IgText {
+    pub byte t[2097152]; pub int n; pub byte raw[262144];
+    pub Json1 back[100000]; JsonReader@ reader;
+
+    pub void begin(const byte[] first) { n = try Bytes::put(t, 0, first); }
+    pub void add(const byte[] what) { n = try Bytes::put(t, n, what); }
+    pub void num(const byte[] name, long x) { n = try Bytes::put_number(t, try Bytes::put(t, n, name), x); }
+    pub void str(const byte[] name, const byte[] src, int m) { n = try Json::put(t, try Bytes::put(t, n, name), src, 0, m); }
+    pub void kept(const byte[] name, int id) { int m = try Store::get(id, raw, 0, len(raw)); try str(name, raw, m); }
+    pub void yes(const byte[] name, bool x) { try add(name); try add(x ? "true" : "false"); }
+    pub void part(const byte[] src, int at, int m) { try Bytes::move(t, n, src, at, m); n += m; }
+
+    // Reads src[0..m) into `back`; false if it is not JSON.
+    pub bool read(const byte[] src, int m) {
+        Json1 none; back[0] = none; back[1] = none;
+        if (m <= 0) { return false; }
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, m);
+        bool over = false; bool good = true;
+        while (!over) { over = Json::parse(reader, src, back, 20000) catch (e) { if (e == OutOfBudget) { fail e; } good = false; over = true; } }
+        if (!good) { back[0] = none; back[1] = none; }
+        return good;
+    }
+    // Reads a message, into `back` over `raw`.
+    pub bool open(Message@ m) { return try read(raw, try Store::get(try m.raw, raw, 0, len(raw))); }
+    // Something that is kept in a message. Returns its length.
+    pub int of(Message@ m, const byte[] name, byte[] dst) {
+        fill(dst, 0);
+        if (!(try open(m))) { return 0; }
+        return try Json::text(back, raw, try Json::get(back, raw, 1, name), dst, 0, len(dst));
+    }
+    // Keeps something in it.
+    pub void put(Message@ m, const byte[] name, const byte[] src, int k) {
+        try begin("{\"id\":\""); try num("", try m.id); try add("\",\""); try add(name); try str("\":", src, k); try add("}");
+        if (try read(t, n)) { try Model::patch(back, t, 1); }
+    }
+}
+
+// Us, and the chats.
+module IgMe {
+    pub byte pk[64]; pub byte fbid[64]; pub byte user[128]; pub byte shown[256]; pub long id; long our_fbid; long our_pk;
+    pub bool changed;                   // something is to be kept
+    byte words[4096]; byte name[4096];
+
+    // ---- us ----
+
+    pub void is(const byte[] number, int n) {
+        fill(pk, 0); fill(fbid, 0); fill(user, 0); fill(shown, 0); id = 0; our_fbid = 0; our_pk = 0;
+        if (n == 0 || n > 40) { return; }
+        try Bytes::move(pk, 0, number, 0, n);
+        our_pk = try Homes::hash(pk, 0, n); id = try Homes::id(HOME_INSTAGRAM, our_pk);
+        try show();
+    }
+    pub void show() {
+        if (id == 0) { return; }
+        int f = try Bytes::length(fbid); our_fbid = f > 0 ? try Homes::hash(fbid, 0, f) : 0L;
+        try IgText::begin("{\"id\":\""); try IgText::num("", id); try IgText::str("\",\"username\":", user, try Bytes::length(user));
+        if (shown[0] != 0) { try calls(shown); } else { try calls(user); } try IgText::add("}");
+        if (try IgText::read(IgText::t, IgText::n)) { try Model::user(IgText::back, IgText::t, 1); }
+    }
+    void calls(const byte[] me) { int k = try Bytes::length(me); if (k > 0) { try IgText::str(",\"global_name\":", me, k); } else { try IgText::add(",\"global_name\":\"Me\""); } }
+    // What a chat says of whoever looks at it.
+    void learn(int v) {
+        int f = fbid[0] == 0 ? try IgRead::text(v, "interop_messaging_user_fbid", fbid) : 0;
+        int u = 0; int s = 0;
+        if (user[0] == 0) { u = try IgRead::label(user, 0, try IgRead::get(v, "username")); }
+        if (shown[0] == 0) { s = try IgRead::label(shown, 0, try IgRead::get(v, "full_name")); }
+        if (f + u + s > 0) { try show(); changed = true; }
+    }
+    pub int username(byte[] dst) { return try Bytes::put(dst, 0, user); }
+    pub bool is_me(long who) { return who != 0 && (who == our_fbid || who == our_pk); }
+
+    // Whoever sent a message.
+    pub long sender_hash(int v) {
+        int f = try IgRead::get(v, "sender_fbid");
+        if (!(try IgRead::some(f))) { f = try IgRead::get(try IgRead::get(v, "sender"), "id"); }
+        return try IgRead::some(f) ? try IgRead::hash(f) : 1L;
+    }
+    pub long sender(int v) { long h = try sender_hash(v); return try is_me(h) ? id : try Homes::id(HOME_INSTAGRAM, h); }
+    pub int name_of(IgChat@ g, int v, byte[] dst, int at) {
+        long who = try sender(v); int k = try nick(g, who);
+        if (k != 0) { return try Store::get(k, dst, at, len(dst)); }
+        User@ u = try Model::person(who);
+        if (alive(u) && try u.name != 0) { return try Model::user_name(u, dst, at, len(dst)); }
+        return try IgRead::label(dst, at, try IgRead::get(try IgRead::get(v, "sender"), "name"));
+    }
+
+    // ---- the chats ----
+
+    pub IgChat@ of(Channel@ c) { if (alive(c)) { for (IgChat@ g in IgChat) { if (try g.channel == c) { return g; } } } return null; }
+    pub long chat_id(const byte[] thread, int n) { return try Homes::id(HOME_INSTAGRAM, try Homes::hash(thread, 0, n)); }
+    pub int nick(IgChat@ g, long who) { for (IgNick@ k in IgNick) { if (try k.chat == g && try k.who == who) { return try k.name; } } return 0; }
+    // The message whose id is made from the same name.
+    pub Message@ kept(IgChat@ g, long h) {
+        Message@ m = try g.channel.newest;
+        while (m != null && ((try m.id ^ h) & 0x3fffff) != 0) { m = try m.older; }
+        return m;
+    }
+
+    // A chat by its face; the one we have, or a new one.
+    pub IgChat@ apply(const Json1[] list, const byte[] src, int v) {
+        Channel@ c = try Model::channel_from(null, list, src, v);
+        if (c == null) { return null; }
+        IgChat@ g = try of(c);
+        if (g == null) {
+            g = try new IgChat;
+            try g.channel = c;
+            try c.held = true; try c.stale = true;              // what there is of it can be shown at once
+        }
+        try Store::drop(try g.thread); try Store::drop(try g.legacy); try Store::drop(try g.pk);
+        try g.face = try Model::keep_json(try g.face, list, src, v);
+        try g.thread = try word(list, src, v, "thread"); try g.legacy = try word(list, src, v, "legacy"); try g.pk = 0;
+        try g.folder = try Json::number(list, src, try Json::get(list, src, v, "folder"));
+        try g.can_send = try Json::yes(list, try Json::get(list, src, v, "can_send"));
+        try g.quiet = try Json::yes(list, try Json::get(list, src, v, "quiet"));
+        try forget_nicks(g);
+        int people = 0;
+        for (int p = try Json::first(list, try Json::get(list, src, v, "recipients")); p != 0; p = try Json::next(list, p)) {
+            people++;
+            if (people > 10) { try Model::user(list, src, p); }                      // a channel has no more, but they write too
+            if (people == 1 && try c.kind == 1) { try g.pk = try word(list, src, p, "pk"); }
+            int k = try word(list, src, p, "nick");
+            if (k != 0) { IgNick@ o = try new IgNick; try o.chat = g; try o.who = try Json::id(list, src, try Json::get(list, src, p, "id")); try o.name = k; }
+        }
+        try c.muted = try IgKept::muted(try c.id, try g.quiet);
+        return g;
+    }
+    int word(const Json1[] list, const byte[] src, int v, const byte[] what) { return try Store::put(words, 0, try Json::text(list, src, try Json::get(list, src, v, what), words, 0, len(words))); }
+    void forget_nicks(IgChat@ g) { for (IgNick@ k in IgNick) { if (try k.chat == g) { try Store::drop(try k.name); try free k; } } }
+
+    pub void drop(IgChat@ g) {
+        try forget_nicks(g);
+        try Store::drop(try g.face); try Store::drop(try g.thread); try Store::drop(try g.legacy); try Store::drop(try g.pk);
+        if (alive(try g.channel)) { try Model::drop_channel(try g.channel); }
+        try free g;
+    }
+
+    // ---- what Instagram says of one ----
+
+    // Takes a chat in. `from`: 0 a list of chats, 1 the list of requests, 2 the chat itself. Null if it is not to be seen.
+    pub IgChat@ take(int v, int from) {
+        int t = try IgRead::get(v, "thread_fbid");
+        if (!(try IgRead::some(t))) { t = try IgRead::get(v, "id"); }
+        byte thread[64]; int n = try IgWire::list[t].n > 40 ? 0 : try IgRead::put(thread, 0, t);
+        if (!(try IgRead::digits(thread, n))) { return null; }
+        int viewer = try IgRead::get(v, "viewer"); try learn(viewer);
+        IgChat@ g = try of(try Model::channel(try chat_id(thread, n)));
+        int folder = from == 1 ? 1 : try tagged(v, "SPAM") ? 2 : try tagged(v, "PENDING") ? 1 : 0;
+        if (from == 2 && g != null && folder == 0) { folder = try g.folder; }          // the chat itself may not say so
+        if (folder == 2) { if (g != null) { try drop(g); } return null; }
+        if (g != null && from == 0 && try g.folder != folder) { changed = true; }
+        if (g == null || try IgRead::first(try IgRead::get(v, "users")) != 0) {
+            try draw(v, thread, n, folder, g);
+            if (!(try IgText::read(IgText::t, IgText::n))) { return null; }
+            g = try apply(IgText::back, IgText::t, 1);
+            if (g == null) { return null; }
+        }
+        long before = try g.active;
+        try g.marked = try IgRead::yes(v, "marked_as_unread");
+        for (int r = try IgRead::first(try IgRead::get(v, "slide_read_receipts")); r != 0; r = try IgRead::next(r)) {
+            if (try is_me(try IgRead::hash(try IgRead::get(r, "participant_fbid")))) { long at = try IgRead::number(r, "watermark_timestamp_ms"); if (at > try g.seen) { try g.seen = at; } }
+        }
+        int page = try IgRead::get(v, "slide_messages");
+        int end = try IgRead::page(page, g, from != 2);
+        long active = try IgRead::number(v, "last_activity_timestamp_ms");
+        if (active == 0) { active = IgRead::newest > IgRead::noticed ? IgRead::newest : IgRead::noticed; }
+        if (IgRead::noticed > IgRead::newest && active <= IgRead::noticed) {        // a line about a reaction is nothing new
+            long kept_at = IgRead::newest > before ? IgRead::newest : before;
+            if (kept_at > 0 && kept_at < active) { active = kept_at; }
+        }
+        try g.active = active;
+        if (try IgText::read(IgRead::out, end) && from != 2) { try previews(g); try landed(g); try settle(g); }
+        try g.dirty = true;
+        return g;
+    }
+    bool tagged(int v, const byte[] what) {
+        fill(words, 0); int n = try IgRead::put(words, 0, try IgRead::get(v, "messaging_folder_tag")); n = try IgRead::put(words, n, try IgRead::get(v, "system_folder"));
+        for (int i = 0; i < n; i++) { int c = try words[i]; if (c >= 'a' && c <= 'z') { try words[i] = (byte)(c - 32); } }
+        return try Bytes::has(words, n, what);
+    }
+
+    int nname;
+    void more(const byte[] what) { nname = try Bytes::put(name, nname, what); }
+    // What somebody is called, in `name`: by their name, or by the one for an account.
+    void called(int u) { int from = nname; nname = try IgRead::label(name, nname, try IgRead::get(u, "full_name")); if (nname == from) { nname = try IgRead::label(name, nname, try IgRead::get(u, "username")); } }
+    int number_of(int u) { int x = try IgRead::get(u, "id"); return try IgRead::some(x) ? x : try IgRead::get(u, "pk"); }
+    bool other(int u) { fill(words, 0); int n = try IgRead::put(words, 0, try number_of(u)); return try IgRead::digits(words, n) && !(n == try Bytes::length(pk) && try Bytes::same(words, 0, pk, 0, n)); }
+    int nick_in(int v, int u) {
+        for (int e = try IgRead::first(try IgRead::get(v, "nicknames")); e != 0; e = try IgRead::next(e)) { if (try IgRead::hash(try IgRead::get(e, "igid")) == try IgRead::hash(try number_of(u))) { return try IgRead::get(e, "nickname"); } }
+        return 0;
+    }
+
+    // Writes its face.
+    void draw(int v, const byte[] thread, int n, int folder, IgChat@ g) {
+        byte kind[128]; int k = try IgRead::text(v, "thread_subtype", kind);
+        bool group = try IgRead::yes(v, "is_group") || try Bytes::has(kind, k, "GROUP");
+        int one = 0; int people = 0;
+        for (int u = try IgRead::first(try IgRead::get(v, "users")); u != 0; u = try IgRead::next(u)) { if (try other(u)) { if (one == 0) { one = u; } people++; } }
+        nname = 0;
+        if (folder == 1) { try more("Request · "); }
+        int from = nname; int raw_title = try IgRead::get(v, "thread_title");
+        if (group || one == 0) { nname = try IgRead::label(name, nname, raw_title); }
+        if (group && nname == from) {
+            int i = 0;
+            for (int u = try IgRead::first(try IgRead::get(v, "users")); u != 0 && i < 3; u = try IgRead::next(u)) {
+                if (!(try other(u))) { continue; }
+                if (i > 0) { try more(", "); }
+                int a = nname; try called(u); int end = nname; nname = a;
+                while (nname < end && try name[nname] != ' ') { nname++; }          // the first of their names
+                i++;
+            }
+            if (people > i) { try more(" and "); nname = try Bytes::put_number(name, nname, people - i); try more(people - i == 1 ? " other" : " others"); }
+            if (nname == from) { try more("Group chat"); }
+        }
+        if (!group && one != 0) {
+            nname = try IgRead::label(name, nname, try nick_in(v, one));
+            if (nname == from && folder == 1) { try called(one); }
+        }
+        if (nname == from && (group || one == 0 || folder == 1)) { try more("Instagram user"); }
+
+        try IgText::begin("{\"id\":\""); try IgText::num("", try chat_id(thread, n));
+        try IgText::add(group ? "\",\"type\":3" : "\",\"type\":1");
+        if (nname > from || folder == 1) { try IgText::str(",\"name\":", name, nname); }
+        if (!group && one != 0) { int m = try IgRead::media(words, try IgRead::get(one, "profile_pic_url")); if (m > 0) { try IgText::str(",\"icon\":", words, m); } }
+        try IgText::num(",\"position\":", folder); try IgText::num(",\"folder\":", folder);
+        try IgText::str(",\"thread\":", thread, n);
+        k = try IgRead::text(v, "thread_id", kind); if (k > 0) { try IgText::str(",\"legacy\":", kind, k); } else if (g != null) { try IgText::kept(",\"legacy\":", try g.legacy); }
+        try IgText::yes(",\"can_send\":", try IgRead::number(v, "input_mode") == 0); try IgText::yes(",\"quiet\":", try IgRead::yes(v, "is_muted"));
+        try IgText::add(",\"recipients\":["); bool some = false;
+        for (int u = try IgRead::first(try IgRead::get(v, "users")); u != 0; u = try IgRead::next(u)) {
+            if (!(try other(u))) { continue; }
+            if (some) { try IgText::add(","); }
+            try person(u); some = true;
+            nname = 0; nname = try IgRead::label(name, 0, try nick_in(v, u)); if (nname > 0) { try IgText::str(",\"nick\":", name, nname); }
+            try IgText::add("}");
+        }
+        try IgText::add("]}");
+    }
+    // Somebody as Discord says it, without the bracket at the end.
+    void person(int u) {
+        int f = try IgRead::get(u, "interop_messaging_user_fbid"); if (!(try IgRead::some(f))) { f = try number_of(u); }
+        try IgText::add("{\"id\":\""); try IgText::num("", try Homes::id(HOME_INSTAGRAM, try IgRead::hash(f)));
+        fill(words, 0); int n = try IgRead::put(words, 0, try number_of(u)); try IgText::str("\",\"pk\":", words, n);
+        nname = try IgRead::label(name, 0, try IgRead::get(u, "username")); if (nname == 0) { nname = try IgRead::put(name, 0, try number_of(u)); }
+        try IgText::str(",\"username\":", name, nname);
+        int m = nname; nname = 0; try called(u);
+        if (nname > 0) { try IgText::str(",\"global_name\":", name, nname); } else { try IgText::str(",\"global_name\":", words, n); }
+    }
+    // A chat that is not there until something is written in it, with somebody that was looked for.
+    pub IgChat@ begin_with(int u) {
+        byte number[64]; int n = try IgRead::put(number, 1, try number_of(u)) - 1; number[0] = 'u';
+        try IgText::begin("{\"id\":\""); try IgText::num("", try chat_id(number, n + 1)); try IgText::str("\",\"type\":1,\"position\":2,\"folder\":3,\"can_send\":true,\"topic\":\"New chat — your first message creates it.\",\"thread\":", number, n + 1);
+        nname = 0; try more("New · "); nname = try IgRead::label(name, nname, try IgRead::get(u, "username")); try IgText::str(",\"name\":", name, nname);
+        int m = try IgRead::media(words, try IgRead::get(u, "profile_pic_url")); if (m > 0) { try IgText::str(",\"icon\":", words, m); }
+        try IgText::add(",\"recipients\":["); try person(u); try IgText::add("}]}");
+        if (!(try IgText::read(IgText::t, IgText::n))) { return null; }
+        IgChat@ g = try apply(IgText::back, IgText::t, 1);
+        if (g != null) { try g.warm = true; try g.channel.stale = false; }
+        return g;
+    }
+
+    // The messages a list of chats has of one, in IgText::back. Those we have stay as they are.
+    void previews(IgChat@ g) {
+        bool met = false; Message@ low = null;
+        for (int e = try Json::first(IgText::back, 1); e != 0; e = try Json::next(IgText::back, e)) {
+            Message@ m = try kept(g, try Json::id(IgText::back, IgRead::out, try Json::get(IgText::back, IgRead::out, e, "id")));
+            if (m != null) { met = true; continue; }
+            m = try Model::message_from(IgText::back, IgRead::out, e);
+            if (m != null) { low = m; try g.channel.stale = true; }
+        }
+        if (low != null && !met) { try low.gap = true; }
+    }
+    // One that may not have been sent has been, if it is among those in IgText::back.
+    pub void landed(IgChat@ g) {
+        long ids[16]; int n = 0; byte mark[32];
+        for (Message@ m = try g.channel.newest; m != null && n < 16; m = try m.older) { if (try m.state == MESSAGE_FAILED || try m.state == MESSAGE_UNSURE) { try ids[n] = m.id; n++; } }
+        for (int i = 0; i < n; i++) {
+            Message@ m = try Model::message(try ids[i]);
+            byte raw[8192]; int k = try Store::get(try m.raw, raw, 0, 8192); int at = 0;            // `otid` was put in front
+            while (at + 8 < k && !(try Bytes::same(raw, at, "\"otid\":\"", 0, 8))) { at++; }
+            int end = at + 8; while (end < k && try raw[end] != '"') { end++; }
+            if (end >= k || end - at - 8 > 30) { continue; }
+            fill(mark, 0); try Bytes::move(mark, 0, raw, at + 8, end - at - 8);
+            for (int e = try Json::first(IgText::back, 1); e != 0; e = try Json::next(IgText::back, e)) {
+                Json1 j = try IgText::back[try Json::get(IgText::back, IgRead::out, e, "otid")];
+                if (j.kind == JSON_TEXT && j.n == end - at - 8 && try Bytes::same(IgRead::out, j.at, mark, 0, j.n)) { try Model::drop_message(m); break; }
+            }
+        }
+    }
+
+    // A request that was accepted is a chat like the others.
+    pub void accepted(IgChat@ g) {
+        int k = try Store::get(try g.face, IgText::raw, 0, len(IgText::raw));
+        if (!(try IgText::read(IgText::raw, k))) { return; }
+        try IgText::begin("{\"folder\":0,\"position\":0");
+        for (int v = try Json::first(IgText::back, 1); v != 0; v = try Json::next(IgText::back, v)) {
+            if (try Json::key_is(IgText::back, IgText::raw, v, "folder") || try Json::key_is(IgText::back, IgText::raw, v, "position")) { continue; }
+            Json1 j = try IgText::back[v]; int from = j.kind == JSON_TEXT ? j.at - 1 : j.at;
+            try IgText::add(",\""); try IgText::part(IgText::raw, j.key_at, j.key_n); try IgText::add("\":");
+            if (try Json::key_is(IgText::back, IgText::raw, v, "name") && j.n > 11 && try Bytes::is(IgText::raw, j.at, 11, "Request · ")) { try IgText::add("\""); try IgText::part(IgText::raw, j.at + 11, j.n - 11); try IgText::add("\""); continue; }
+            try IgText::part(IgText::raw, from, try Model::span(IgText::back, IgText::raw, v) - from);
+        }
+        try IgText::add("}");
+        if (try IgText::read(IgText::t, IgText::n)) { try apply(IgText::back, IgText::t, 1); }
+        try settle(g); try g.dirty = true;
+    }
+
+    // ---- what is new in it ----
+
+    pub long time(long message) { return (message >> 22) + 1420070400000L; }
+    // Works out what is unread, from what Instagram and we know to be read.
+    pub void settle(IgChat@ g) {
+        Channel@ c = try g.channel;
+        if (try g.was_last != 0 && try c.read >= try g.was_last && try g.was_active > try g.own) { try g.own = g.was_active; }
+        long read = try g.seen > try g.own ? try g.seen : try g.own;
+        Message@ m = try c.newest; while (m != null && try m.state != MESSAGE_SENT) { m = try m.older; }
+        long newest = m == null ? 0L : try time(try m.id); int n = 0; long upto = newest;
+        bool ours = m != null && try Homes::us(try m.author);
+        if (try g.folder == 0 && !ours && read > 0) {
+            for (; m != null && try time(try m.id) > read; m = try m.older) {
+                if (try m.state != MESSAGE_SENT || try Homes::us(try m.author)) { continue; }
+                if (try m.kind == 1000) { int k = try Store::get(try m.raw, IgText::raw, 0, len(IgText::raw)); if (!(try Bytes::has(IgText::raw, k, "\"tells\":true"))) { continue; } }
+                n++;
+            }
+        }
+        if (try g.active < newest) { try g.active = newest; }
+        long last = try g.active == 0 ? 0L : try Homes::when(try g.active, 0x3fffffL);
+        if (n > 0) { upto = read; } else { upto = try g.active; }
+        if (try g.marked && try g.folder == 0 && n == 0) { n = 1; upto = newest - 1; }
+        long to = upto <= 0 ? 0L : try Homes::when(upto, 0x3fffffL);
+        if (n > 0 && to >= last) { to = last - 1; }
+        int shown_as = try c.muted ? 0 : n;
+        if (try c.last != last || try c.read != to || try c.mentions != shown_as) { try c.last = last; try c.read = to; try c.mentions = shown_as; Model::changed++; }
+        try g.was_last = last; try g.was_active = g.active;
+    }
+}

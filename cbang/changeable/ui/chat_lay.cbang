@@ -375,6 +375,7 @@ module Lay {
     bool told(const Json1[] list, const byte[] src, int v, User@ by, Pen p) {
         int author = try Json::get(list, src, v, "author");
         int name = try Json::get(list, src, author, "global_name");
+        User@ of_it = try Model::person(try Json::id(list, src, try Json::get(list, src, author, "id"))); if (alive(of_it)) { by = of_it; }      // a service names only whom we do not know
         if (!(try Json::there(list, name))) { name = try Json::get(list, src, author, "username"); }
         int n = try Json::there(list, name) ? try Json::text(list, src, name, words, 0, 400) : alive(by) ? try Model::user_name(by, words, 0, 400) : 0;
         try Rich::raw(words, 0, n, p);

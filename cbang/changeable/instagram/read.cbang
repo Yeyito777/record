@@ -1,0 +1,689 @@
+// What Instagram says of chats and messages, turned into what Discord would say of them, in `out`.
+// It is read from the answer in IgWire::list. A few things more are kept in a message, for this service itself:
+//
+//     mid, otid       what Instagram, and whoever sent it, call it
+//     list            it is only what the list of chats says of it, until the chat itself is asked for
+//     cursor          on the oldest message of a page: what the ones before it are asked for by
+//     tells           a line that tells of a call, which counts as something new
+
+enum IgKind { SAY_TEXT, SAY_HEART, SAY_DEED, SAY_CALL, SAY_MEDIA, SAY_VOICE, SAY_MOVING, SAY_STICKER, SAY_ONCE, SAY_SHARE, SAY_MUSIC, SAY_GONE, SAY_ODD }
+enum IgShare { SHARE_NOTHING, SHARE_POST, SHARE_REEL, SHARE_STORY, SHARE_PROFILE, SHARE_LINK }
+
+struct IgSaid {
+    IgKind kind;
+    int v;                          // the value it is about: its text, the voice message, what is shared
+    bool film;
+    int odd;                        // which of the words for what is not understood
+    IgShare share; bool over;       // over: a story that is gone
+    int story;                      // 0 shared, 1 answered, 2 a reaction to it, 3 it names us
+    bool upright; int note;         // note: the text sent with it, a value
+}
+
+module IgRead {
+    pub int b;                      // the body that is read: IgWire::bodies[b]
+    pub byte out[2097152];
+    byte sort[128]; int nsort;      // what kind of message it is said to be
+    byte words[131072]; int nwords; byte more[131072]; byte note[65536];
+    byte files[65536]; int nfiles; int many;    // attachments as JSON, how many there are,
+    byte cards[16384]; int ncards;
+    byte url[8192]; int nurl; byte code[256]; int ncode; byte whose[256]; int nwhose;     // where a share leads
+    int items[32]; bool films[32]; int nitems;
+    int nodes[64]; long ids[64]; int nnodes;    // the messages of a page, the newest first
+    pub int count_of; pub long newest; pub long noticed; pub int end_of;    // how many messages were written, when the newest of them was sent, and the newest line about a reaction
+
+    // ---- small things ----
+
+    pub int get(int v, const byte[] name) { return try Json::get(IgWire::list, IgWire::bodies[b], v, name); }
+    pub int first(int v) { return try Json::first(IgWire::list, v); }
+    pub int next(int v) { return try Json::next(IgWire::list, v); }
+    pub bool there(int v, const byte[] name) { return try Json::there(IgWire::list, try get(v, name)); }
+    pub bool is(int v, const byte[] name, const byte[] what) { return try Json::is(IgWire::list, IgWire::bodies[b], try get(v, name), what); }
+    pub long number(int v, const byte[] name) { return try Json::id(IgWire::list, IgWire::bodies[b], try get(v, name)); }
+    // A text or a number, as it is written.
+    pub int put(byte[] dst, int at, int v) {
+        if (try IgWire::list[v].kind != JSON_NUMBER) { return try Json::text(IgWire::list, IgWire::bodies[b], v, dst, at, len(dst)); }
+        int n = try IgWire::list[v].n; try Bytes::move(dst, at, IgWire::bodies[b], try IgWire::list[v].at, n); return at + n;
+    }
+    pub int text(int v, const byte[] name, byte[] dst) { fill(dst, 0); return try put(dst, 0, try get(v, name)); }
+    pub bool some(int v) { Json1 j = try IgWire::list[v]; return j.kind != JSON_NONE && j.kind != JSON_NULL && !(j.kind == JSON_TEXT && j.n == 0); }
+    pub bool yes(int v, const byte[] name) { return try IgWire::is_so(IgWire::bodies[b], try get(v, name)); }
+    pub bool digits(const byte[] src, int n) { for (int i = 0; i < n; i++) { if (try src[i] < '0' || try src[i] > '9') { return false; } } return n > 0 && n <= 40; }
+    pub long hash(int v) { byte name[1024]; return try Homes::hash(name, 0, try put(name, 0, v)); }
+
+    // Copies text without what a terminal would obey. A label is one line, without blanks at its ends or marks that turn the direction.
+    pub int clean(byte[] dst, int to, const byte[] src, int at, int end, bool label) {
+        int from = to;
+        while (at < end && to + 4 < len(dst)) {
+            int c = try src[at]; int n = c < 128 ? 1 : c < 224 ? 2 : c < 240 ? 3 : 4;
+            if (at + n > end) { break; }
+            int two = n > 1 ? try src[at + 1] : 0; int three = n > 2 ? try src[at + 2] : 0;
+            if (c == 27) {
+                int next_one = at + 1 < end ? try src[at + 1] : 0;
+                at += 2;
+                if (next_one == '[') { while (at < end && (try src[at] < 64 || try src[at] > 126)) { at++; } at++; }
+                else if (next_one == ']' || next_one == 'P' || next_one == 'X' || next_one == '^' || next_one == '_') { while (at < end && try src[at] != 7 && try src[at] != 27) { at++; } if (at < end && try src[at] == 27) { at++; } at++; }
+                continue;
+            }
+            bool blank = c == ' ' || c == 9 || (label && (c == '\n' || c == Bytes::CR || (c == 0xc2 && two == 0xa0) || (c == 0xe2 && two == 0x80 && three >= 0xa8 && three <= 0xa9)));
+            if (blank) { if (!label || (to > from && try dst[to - 1] != ' ')) { try dst[to] = ' '; to++; } at += n; continue; }
+            if ((c < 32 && c != '\n') || c == 127 || (c == 0xc2 && two < 0xa0)) { at += n; continue; }
+            if (label && ((c == 0xd8 && two == 0x9c) || (c == 0xe2 && ((two == 0x80 && (three == 0x8e || three == 0x8f || (three >= 0xaa && three <= 0xae))) || (two == 0x81 && three >= 0xa6 && three <= 0xa9))))) { at += n; continue; }
+            for (int i = 0; i < n; i++) { try dst[to + i] = try src[at + i]; }
+            at += n; to += n;
+        }
+        while (label && to > from && try dst[to - 1] == ' ') { to--; }
+        return to;
+    }
+    // The same of a value.
+    pub int label(byte[] dst, int to, int v) { return try clean(dst, to, more, 0, try put(more, 0, v), true); }
+    // So many characters of it at most.
+    int cut(const byte[] src, int at, int end, int most) { while (at < end && most > 0) { int c = try src[at]; at += c < 128 ? 1 : c < 224 ? 2 : c < 240 ? 3 : 4; most--; } return at < end ? at : end; }
+
+    void say(const byte[] what) { nwords = try Bytes::put(words, nwords, what); }
+    void say_label(int v) { nwords = try label(words, nwords, v); }
+    void say_lines(int v) { nwords = try clean(words, nwords, more, 0, try put(more, 0, v), false); }
+    void line() { if (nwords > 0) { try say("\n"); } }
+
+    // The address of a picture or a film, if it is on Instagram's own servers.
+    pub int media(byte[] dst, int v) {
+        if (try IgWire::list[v].kind != JSON_TEXT) { return 0; }
+        int n = try put(dst, 0, v);
+        if (n < 12 || n > 4000 || !(try Bytes::is(dst, 0, 8, "https://"))) { return 0; }
+        int end = 8;
+        while (end < n && try dst[end] != '/' && try dst[end] != '?' && try dst[end] != '#') { if (try dst[end] == '@' || try dst[end] == ':') { return 0; } end++; }
+        for (int i = 0; i < n; i++) { if (try dst[i] <= ' ' || try dst[i] == '"' || try dst[i] == '\\') { return 0; } }
+        return try below(dst, 8, end, "cdninstagram.com") || try below(dst, 8, end, "fbcdn.net") || try below(dst, 8, end, "instagram.com") ? n : 0;
+    }
+    bool below(const byte[] src, int at, int end, const byte[] host) {
+        int from = end - len(host);
+        return from >= at && try Bytes::is(src, from, len(host), host) && (from == at || try src[from - 1] == '.');
+    }
+    int media_of(int v, const byte[] a, const byte[] c) { int n = try media(url, try get(v, a)); return n > 0 ? n : try media(url, try get(v, c)); }
+
+    // ---- what a message says ----
+
+    bool sort_has(const byte[] what) { return try Bytes::has(sort, nsort, what); }
+    // The words of a line Instagram wrote itself, in `more`.
+    int fragments(int content) {
+        int n = 0;
+        for (int f = try first(try get(content, "text_fragments")); f != 0; f = try next(f)) { n = try put(more, n, try get(f, "plaintext")); }
+        return n;
+    }
+
+    // One picture or film; false if there is nothing to show.
+    void item(int v, bool film) {
+        if (nitems == 32) { return; }
+        if (try media_of(v, "preview_cdn_url", "preview_cdn_fallback_url") == 0 && try media_of(v, "attachment_cdn_url", "attachment_cdn_fallback_url") == 0) { return; }
+        try items[nitems] = v; try films[nitems] = film; nitems++;
+    }
+
+    pub IgSaid said(int v) {
+        IgSaid s; IgSaid odd; odd.kind = SAY_ODD;
+        int c = try get(v, "content"); int body = try get(v, "text_body");
+        nsort = try put(sort, 0, try get(v, "content_type"));
+        for (int i = 0; i < nsort; i++) { int x = try sort[i]; if (x >= 'a' && x <= 'z') { try sort[i] = (byte)(x - 32); } }
+        long until = try number(v, "expiration_timestamp_ms");
+        nitems = 0;
+        if (try there(v, "tombstone_reason") || (until > 0 && until < utc_ms())) { s.kind = SAY_GONE; return s; }
+        if (try sort_has("LIKE_HEART") || try sort_has("HOT_LIKE") || try Bytes::is(sort, 0, nsort, "LIKE")) { s.kind = SAY_HEART; return s; }
+        bool told = try is(c, "__typename", "SlideMessageAdminText");
+        if (try sort_has("CALL") && !(try sort_has("CALL_TO_ACTION")) && (told || !(try some(try get(c, "__typename"))))) { s.kind = SAY_CALL; s.v = c; return s; }
+        if (try is(c, "__typename", "SlideMessageText")) {
+            s.v = try get(c, "text_body");
+            if (!(try some(s.v))) { s.v = body; }
+            if (!(try some(s.v))) { return odd; }
+            return s;
+        }
+        if (told) { s.kind = SAY_DEED; s.v = c; return s; }
+        s.kind = SAY_MEDIA; s.v = c;
+        if (try is(c, "__typename", "SlideMessageImageContent")) { for (int i = try first(try get(c, "attachments")); i != 0; i = try next(i)) { try item(i, false); } odd.odd = 1; return nitems > 0 ? s : odd; }
+        if (try is(c, "__typename", "SlideMessageVideosContent")) { for (int i = try first(try get(c, "videos")); i != 0; i = try next(i)) { try item(i, true); } odd.odd = 2; return nitems > 0 ? s : odd; }
+        if (try is(c, "__typename", "SlideMessageMultiMediaContent")) {
+            for (int i = try first(try get(c, "ordered_photo_video_attachments")); i != 0; i = try next(i)) { try item(i, try there(i, "dash_manifest") || try named(i, "video")); }
+            odd.odd = 3; return nitems > 0 ? s : odd;
+        }
+        if (try is(c, "__typename", "SlideMessageAudiosContent")) { s.kind = SAY_VOICE; s.v = try first(try get(c, "audio_attachments")); odd.odd = 4; return s.v != 0 ? s : odd; }
+        if (try is(c, "__typename", "SlideMessageAnimatedMediaContent")) {
+            int m = try get(c, "animated_media"); int one = try IgWire::list[m].kind == JSON_ARRAY ? try first(m) : m;
+            s.kind = SAY_MOVING; s.v = one; odd.odd = 5;
+            return try media(url, try get(one, "attachment_mp4_url")) > 0 || try media_of(one, "attachment_webp_url", "preview_cdn_url") > 0 ? s : odd;
+        }
+        if (try is(c, "__typename", "SlideMessageRavenImageContent")) { s.kind = SAY_ONCE; return s; }
+        if (try is(c, "__typename", "SlideMessageRavenVideoContent")) { s.kind = SAY_ONCE; s.film = true; return s; }
+        if (try is(c, "__typename", "SlideMessageXMAContent")) { return try shared(v, c, body); }
+        if (try is(c, "__typename", "SlideMessageMusicStickerXMAContent")) { s.kind = SAY_MUSIC; return s; }
+        if (try named(c, "Sticker")) { s.kind = SAY_STICKER; return s; }
+        s.kind = SAY_TEXT; s.v = body; odd.odd = 7;
+        return try some(body) ? s : odd;
+    }
+    // Whether the name of its type has this in it.
+    bool named(int v, const byte[] what) { byte name[128]; int n = try text(v, "__typename", name); return try Bytes::has(name, n, what) || (what[0] == 'v' && try Bytes::has(name, n, "Video")); }
+
+    // ---- shares ----
+
+    int first_of(int x, const byte[] a, const byte[] c) { int v = try get(x, a); return try some(v) ? v : try get(x, c); }
+    int title(int x) { return try first_of(x, "title_text", "xmaTitle"); }
+    int caption(int x) { return try first_of(x, "caption_body_text", "subtitle_text"); }
+    int author(int x) { return try first_of(x, "header_title_text", "xmaHeaderTitle"); }
+    int image(int x) { int v = try get(x, "preview_image"); return try first(v) != 0 ? v : try get(x, "xmaPreviewImage"); }
+
+    IgSaid shared(int v, int c, int body) {
+        IgSaid s; s.kind = SAY_SHARE; s.v = try get(c, "xma"); int given = try get(c, "xma_text_body");
+        s.upright = try is(s.v, "__typename", "SlideMessagePortraitXMA");
+        nurl = 0; ncode = 0; nwhose = 0;
+        if (try is(s.v, "__typename", "SlideMessagePlaceholderXMA")) { s.over = true; return s; }
+        if (try is(s.v, "__typename", "SlideMessageExpiredPlaceholderXMA")) { s.share = SHARE_STORY; s.over = true; s.note = given; s.story = try story(try some(given)); return s; }
+        nurl = try put(url, 0, try get(s.v, "target_url"));
+        fill(note, 0); try Bytes::move(note, 0, url, 0, nurl); int target = nurl;
+        s.share = try leads();
+        int k = try put(more, 0, given);
+        bool other = k > 0 && !(k == target && try Bytes::same(more, 0, note, 0, k)) && !(s.share == SHARE_LINK && k == nurl && try Bytes::same(more, 0, url, 0, k));
+        if (other) { s.note = given; }
+        if (s.share == SHARE_STORY) {
+            k = try put(more, 0, body);
+            if (s.note == 0 && k > 0 && !(k == target && try Bytes::same(more, 0, note, 0, k))) { s.note = body; }
+            s.story = try story(s.note != 0);
+        }
+        if (s.share == SHARE_NOTHING) {
+            bool seen = try media_of(try image(s.v), "url", "fallback_url") > 0;
+            nurl = 0;
+            if (!seen && !(try some(try title(s.v)))) {
+                IgSaid t; t.v = body;
+                if (!(try some(body))) { t.kind = SAY_ODD; t.odd = 6; }
+                return t;
+            }
+            if (try sort_has("STORY") || s.upright) {
+                s.share = SHARE_STORY; nwhose = try put(whose, 0, try author(s.v));
+                s.story = try story(s.note != 0);
+            }
+        }
+        return s;
+    }
+    int story(bool words_too) { return try sort_has("MENTION") ? 3 : try sort_has("REACTION") ? 2 : try sort_has("REPLY") || words_too ? 1 : 0; }
+
+    // What the address in `url` leads to; it becomes the plain one of that.
+    IgShare leads() {
+        int at = try Bytes::is(url, 0, nurl < 8 ? nurl : 8, "https://") ? 8 : try Bytes::is(url, 0, nurl < 7 ? nurl : 7, "http://") ? 7 : 0;
+        if (at == 0) { return SHARE_NOTHING; }
+        int end = at; while (end < nurl && try url[end] != '/' && try url[end] != '?' && try url[end] != '#') { end++; }
+        if (try Bytes::is(url, at, end - at, "l.instagram.com")) {
+            int u = end; while (u + 3 < nurl && !((try url[u] == '?' || try url[u] == '&') && try url[u + 1] == 'u' && try url[u + 2] == '=')) { u++; }
+            if (u + 3 < nurl) {
+                int n = 0; int i = u + 3;
+                while (i < nurl && try url[i] != '&' && try url[i] != '#') {
+                    int c = try url[i];
+                    if (c == '%' && i + 2 < nurl) { c = try Json::hex(url, i + 1, 2); i += 2; } else if (c == '+') { c = ' '; }
+                    try url[n] = (byte)c; n++; i++;
+                }
+                if (try Bytes::is(url, 0, n < 8 ? n : 8, "https://") || try Bytes::is(url, 0, n < 7 ? n : 7, "http://")) { nurl = n; return SHARE_LINK; }
+                return SHARE_NOTHING;
+            }
+        }
+        if (!(try below(url, at, end, "instagram.com"))) { return SHARE_LINK; }
+        int from[8]; int to[8]; int n = 0; int i = end;
+        while (i < nurl && n < 8 && try url[i] != '?' && try url[i] != '#') {
+            i++; int start = i;
+            while (i < nurl && try url[i] != '/' && try url[i] != '?' && try url[i] != '#') { i++; }
+            if (i > start) { try from[n] = start; try to[n] = i; n++; }
+        }
+        for (int k = 0; k + 1 < n; k++) {
+            bool post = try part(from[k], to[k], "p") || try part(from[k], to[k], "tv");
+            if (!post && !(try part(from[k], to[k], "reel")) && !(try part(from[k], to[k], "reels"))) { continue; }
+            ncode = try to[k + 1] - try from[k + 1];
+            if (ncode > 200) { ncode = 0; return SHARE_LINK; }
+            try Bytes::move(code, 0, url, try from[k + 1], ncode);
+            nurl = try Bytes::put(url, 0, post ? "https://www.instagram.com/p/" : "https://www.instagram.com/reel/");
+            try Bytes::move(url, nurl, code, 0, ncode); nurl = try Bytes::put(url, nurl + ncode, "/");
+            return post ? SHARE_POST : SHARE_REEL;
+        }
+        if (n >= 2 && try part(from[0], to[0], "stories") && to[1] - from[1] <= 200) { nwhose = to[1] - from[1]; try Bytes::move(whose, 0, url, from[1], nwhose); return SHARE_STORY; }
+        if (n == 1 && to[0] - from[0] <= 30) {
+            bool simple = true;
+            for (int k = from[0]; k < to[0]; k++) { int c = try url[k]; if (!(try Markup::word(c)) && c != '.') { simple = false; } }
+            if (simple) {
+                nwhose = to[0] - from[0]; try Bytes::move(whose, 0, url, from[0], nwhose);
+                nurl = try Bytes::put(url, 0, "https://www.instagram.com/"); try Bytes::move(url, nurl, whose, 0, nwhose); nurl = try Bytes::put(url, nurl + nwhose, "/");
+                return SHARE_PROFILE;
+            }
+        }
+        return SHARE_LINK;
+    }
+    bool part(int a, int end, const byte[] what) { return try Bytes::is(url, a, end - a, what); }
+
+    // ---- calls ----
+
+    byte plain[1024]; int nplain; byte rang[1024]; int nrang;     // Instagram's own line, in small letters without accents, and as it is
+
+    bool any(const byte[] list_of) {                    // words with a | after each
+        int at = 0;
+        while (at < len(list_of)) {
+            int end = at; while (try list_of[end] != '|') { end++; }
+            for (int i = 0; i + end - at <= nplain; i++) { if (try Bytes::same(plain, i, list_of, at, end - at)) { return true; } }
+            at = end + 1;
+        }
+        return false;
+    }
+    // It tells of a call only in its own language: whether there was a picture, and how it ended, is seen by the words.
+    int outcome; bool filmed; int took_at; int took;    // 0 nobody knows, 1 missed, 2 over, 3 begun; how long it took, in `rang`
+    void rung(int v, int c) {
+        int n = try fragments(c);
+        if (n == 0) { n = try put(more, 0, try get(v, "text_body")); }
+        if (n == 0) { n = try put(more, 0, try get(v, "igd_snippet")); }
+        nrang = try clean(rang, 0, more, 0, n < 1000 ? n : 1000, true); nplain = 0;
+        for (int i = 0; i < nrang; i++) {
+            int x = try rang[i];
+            if (x == 0xc3 && i + 1 < nrang) {
+                i++; int y = try rang[i] & 0x1f;
+                x = y < 6 ? 'a' : y == 7 ? 'c' : y >= 8 && y < 12 ? 'e' : y >= 12 && y < 16 ? 'i' : y == 17 ? 'n' : y >= 18 && y < 23 ? 'o' : y >= 25 && y < 29 ? 'u' : ' ';
+            }
+            try plain[nplain] = (byte)(try Bytes::lower(x)); nplain++;
+        }
+        filmed = try sort_has("AUDIO") || try sort_has("VOICE") ? false : try any("video|videollamada|videochamada|visio|videoanruf|") ? true
+            : try any("audio|voice|vocale|voz|chiamata|call|llamada|chamada|appel|anruf|") ? false : try sort_has("VIDEO");
+        outcome = try any("missed|persa|perso|perdida|perdido|manque|verpasst|nao atendida|no contestada|non risposto|senza risposta|declined|rifiutat|unanswered|") ? 1
+            : try any("ended|terminat|conclus|finalizada|finalizo|termino|encerrad|termine|beendet|") ? 2
+            : try any("started|avviat|iniziat|inicio|comenzo|iniciou|demarre|gestartet|is calling|sta chiamando|") ? 3 : 0;
+        took = 0;
+        for (int way = 0; way < 2 && took == 0; way++) {
+            for (int i = 0; i < nrang && took == 0; i++) {
+                if (!(try digit(i)) || (i > 0 && try Markup::word(try rang[i - 1]))) { continue; }
+                int k = i; while (try digit(k)) { k++; }
+                if (way == 0) {
+                    if (k - i > 2 || !(try sixty(k))) { continue; }
+                    k += 3; if (try sixty(k)) { k += 3; }
+                } else {
+                    if (k < nrang && try rang[k] == ' ') { k++; }
+                    int from = k; while (k < nrang && try Markup::word(try rang[k])) { k++; }
+                    if (!(try unit(from, k))) { continue; }
+                }
+                if (k < nrang && try Markup::word(try rang[k])) { continue; }
+                took_at = i; took = k - i;
+            }
+        }
+        if (took > 0 && outcome == 0) { outcome = 2; }
+    }
+    bool digit(int i) { return i < nrang && try rang[i] >= '0' && try rang[i] <= '9'; }
+    bool sixty(int i) { return i < nrang && try rang[i] == ':' && try digit(i + 1) && try digit(i + 2); }
+    bool unit(int a, int end) {
+        return try rang_is(a, end, "min|mins|minutes|minuti|minutos|sec|secs|s|h|hr|ore|horas|");
+    }
+    bool rang_is(int a, int end, const byte[] list_of) {
+        int at = 0;
+        while (at < len(list_of)) { int stop = at; while (try list_of[stop] != '|') { stop++; } if (stop - at == end - a) { int k = 0; while (k < end - a && try Bytes::lower(try rang[a + k]) == try list_of[at + k]) { k++; } if (k == end - a) { return true; } } at = stop + 1; }
+        return false;
+    }
+    // As we have lived it: one that rang here and was not taken is missed.
+    int lived(bool mine, bool group) { return mine ? outcome : outcome == 0 || (outcome == 3 && !group) ? 1 : outcome; }
+    void call_title(int how) {
+        try say(how == 1 ? (filmed ? "Missed video call" : "Missed call") : how == 2 ? (filmed ? "Video call ended" : "Call ended") : how == 3 ? (filmed ? "Video call started" : "Call started") : filmed ? "Video call" : "Call");
+    }
+
+    // ---- in one line, for whoever answers it ----
+
+    void odd_words(int which) {
+        try say(which == 0 ? "Message" : which == 1 ? "Sent a photo" : which == 2 ? "Sent a video" : which == 3 ? "Sent media" : which == 4 ? "Sent a voice message" : which == 5 ? "Sent a GIF" : which == 6 ? "Shared content" : "This message isn't supported in Record yet");
+    }
+    void summary(int v) {
+        nwords = 0;
+        IgSaid s = try said(v); IgKind k = s.kind;
+        if (k == SAY_TEXT) { try say_label(s.v); }
+        else if (k == SAY_HEART) { try say("❤️"); }
+        else if (k == SAY_DEED) { nwords = try clean(words, 0, more, 0, try told(v, s.v), true); }
+        else if (k == SAY_CALL) { try rung(v, s.v); try call_title(outcome); }
+        else if (k == SAY_MEDIA) { if (nitems > 1) { try say("Sent "); nwords = try Bytes::put_number(words, nwords, nitems); try say(" photos"); } else { try say(try films[0] ? "Sent a video" : "Sent a photo"); } }
+        else if (k == SAY_VOICE) { try say("Sent a voice message"); }
+        else if (k == SAY_MOVING) { try say(try yes(s.v, "is_sticker") ? "Sent a sticker" : "Sent a GIF"); }
+        else if (k == SAY_STICKER) { try say("Sent a sticker"); }
+        else if (k == SAY_ONCE) { try say(s.film ? "Sent a video" : "Sent a photo"); }
+        else if (k == SAY_GONE) { try say("Message unavailable"); }
+        else if (k == SAY_MUSIC) { if (try some(try get(s.v, "title"))) { try say("🎵 "); try say_label(try get(s.v, "title")); } else { try say("Shared a song"); } }
+        else if (k == SAY_ODD) { try odd_words(s.odd); }
+        else {
+            bool story = s.share == SHARE_STORY;
+            if (s.note != 0 && (story ? s.story == 1 || s.story == 2 : s.share != SHARE_PROFILE && s.share != SHARE_NOTHING)) { try say_label(s.note); }
+            else if (s.share == SHARE_LINK && nurl > 0) { nwords = try clean(words, 0, url, 0, nurl, true); }
+            else { try say(s.share == SHARE_POST ? "Shared a post" : s.share == SHARE_REEL ? "Shared a reel" : s.share == SHARE_PROFILE ? "Shared a profile" : s.share == SHARE_LINK ? "Shared a link" : !story ? "Shared content"
+                : s.story == 3 ? "Mentioned in a story" : s.story == 0 ? "Shared a story" : "Replied to a story"); }
+        }
+        nwords = try cut(words, 0, nwords, 160);
+        if (nwords == 0) { try say("(attachment)"); }
+    }
+    // What a line of Instagram's own says, in `more`.
+    int told(int v, int c) {
+        int n = try fragments(c);
+        if (n == 0) { n = try put(more, 0, try get(v, "text_body")); }
+        return n > 0 ? n : try Bytes::put(more, 0, "Conversation updated");
+    }
+
+    // ---- lines about reactions ----
+
+    int from_word[64]; int to_word[64]; int nword; byte mark[64]; int nmark;
+    bool word_is(int i, const byte[] list_of) {
+        if (i < 0) { return false; }
+        int a = try from_word[i]; int n = try to_word[i] - a; int at = 0;
+        while (at < len(list_of)) { int stop = at; while (try list_of[stop] != '|') { stop++; } if (stop - at == n && try Bytes::same(plain, a, list_of, at, n)) { return true; } at = stop + 1; }
+        return false;
+    }
+    // Whether it is such a line: "Maya liked a message", "Reacted 😂 to your message". 0: no. 2: `mark` is the emoji. 1: nobody knows which one.
+    int notice(int v) {
+        int c = try get(v, "content"); IgSaid s = try said(v); int n = 0;
+        if (s.kind == SAY_DEED) { n = try told(v, c); }
+        else if (s.kind == SAY_ODD && try some(try get(v, "igd_snippet"))) { n = try put(more, 0, try get(v, "igd_snippet")); }
+        else { return 0; }
+        int unknown = s.kind == SAY_DEED && try yes(c, "is_reaction_action_log") ? 1 : 0;
+        nmark = 0; nword = 0; nplain = 0;
+        while (n > 0 && try more[n - 1] <= ' ') { n--; }
+        if (n > 0 && try more[n - 1] == '.') { n--; }
+        if (n > 300) { return unknown; }
+        for (int i = 0; i < n; i++) {
+            int x = try Bytes::lower(try more[i]); try plain[i] = (byte)x;
+            if (x <= ' ') { continue; }
+            if (i == 0 || try plain[i - 1] <= ' ') { if (nword == 64) { return unknown; } try from_word[nword] = i; nword++; }
+            try to_word[nword - 1] = i + 1;
+        }
+        nplain = n;
+        int end = nword - 1; int k = -1; bool heart = false;
+        if (try word_is(end, "message|") && try word_is(end - 1, "a|your|their|his|her|my|")) {
+            if (try word_is(end - 2, "liked|")) { heart = true; k = end - 2; }
+            else if (try word_is(end - 2, "to|")) { k = try reacted(end - 3, "with|", "reacted|"); }
+        } else if (try word_is(end, "mensaje|messaggio|mensagem|")) {
+            if (try word_is(end - 1, "un|uma|a|")) {
+                int i = try word_is(end - 2, "a|") ? end - 3 : end - 2;
+                if (try word_is(i, "curtiu|")) { k = i; } else if (try word_is(i, "gustó|gusta|") && try word_is(i - 1, "le|")) { k = i - 1; }
+                else if (try word_is(i, "piace|piace\"|") && try word_is(i - 1, "mi|\"mi|") && try word_is(i - 2, "messo|") && try word_is(i - 3, "ha|")) { k = i - 3; }
+                heart = k >= 0;
+            }
+            if (k < 0 && try word_is(end - 1, "tu|tuo|sua|seu|un|uma|") && try word_is(end - 2, "a|al|à|ao|")) { k = try reacted(end - 3, "con|com|", "reaccionó|reagito|reagiu|"); if (k > 0 && try word_is(k, "reagito|")) { k--; } }
+        }
+        if (k < 0 || try from_word[k] > 320) { return unknown; }
+        if (heart) { nmark = try Bytes::put(mark, 0, "❤️"); }
+        return nmark > 0 ? 2 : 1;
+    }
+    // "reacted", "reacted 😂", "reacted with 😂", up to word i: which one it begins with, or -1.
+    int reacted(int i, const byte[] with, const byte[] did) {
+        if (try word_is(i, did)) { return i; }
+        if (try word_is(i, with) && try word_is(i - 1, did)) { return i - 1; }
+        if (i < 1) { return -1; }
+        int a = try from_word[i]; int n = try to_word[i] - a; int before = try word_is(i - 1, with) ? i - 2 : i - 1;
+        if (n > 40 || !(try word_is(before, did))) { return -1; }
+        int c = try more[a];
+        if (c >= 0xe2 || !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c < 128) { try Bytes::move(mark, 0, more, a, n); nmark = n; }
+        return before;
+    }
+
+    // ---- attachments ----
+
+    void quoted_in(const byte[] name, const byte[] src, int n) { nfiles = try Bytes::put(files, nfiles, name); nfiles = try Json::put(files, nfiles, src, 0, n); }
+    void figure(const byte[] name, long x) { nfiles = try Bytes::put_number(files, try Bytes::put(files, nfiles, name), x); }
+
+    // The file at `url`. w, h: its size; if that is not known, guess says which shape such pictures have.
+    long file_id;
+    void file(const byte[] name, int number_of, const byte[] kind, int n, int w, int h, int guess) {
+        nfiles = try Bytes::put(files, nfiles, many > 0 ? ",{\"id\":\"" : "{\"id\":\""); many++;
+        nfiles = try Bytes::put_number(files, nfiles, (file_id & 0xfffffffffff0000L) + many);
+        nfiles = try Bytes::put(files, nfiles, "\",\"filename\":\""); 
+        for (int i = 0; i < len(name); i++) { if (try name[i] == '#') { nfiles = try Bytes::put_number(files, nfiles, number_of); } else { try files[nfiles] = try name[i]; nfiles++; } }
+        nfiles = try Bytes::put(files, nfiles, "\",\"content_type\":\""); nfiles = try Bytes::put(files, nfiles, kind); nfiles = try Bytes::put(files, nfiles, "\"");
+        try quoted_in(",\"url\":", url, n);
+        if (w > 0 && h > 0) { try figure(",\"width\":", w); try figure(",\"height\":", h); }
+        else if (guess > 0) { try figure(",\"placeholder_width\":", guess >> 12); try figure(",\"placeholder_height\":", guess & 4095); }
+        nfiles = try Bytes::put(files, nfiles, "}");
+    }
+    // Something more about the last one.
+    void also(const byte[] name, long x) { nfiles--; try figure(name, x); nfiles = try Bytes::put(files, nfiles, "}"); }
+    const int PORTRAIT = 1080 << 12 | 1920; const int POST = 1080 << 12 | 1350; const int PHOTO = 1080 << 12 | 1440; const int LINK = 1200 << 12 | 630; const int SQUARE = 1080 << 12 | 1080; const int STICKER = 512 << 12 | 512; const int ARTWORK = 640 << 12 | 640;
+    bool webp(int n) { for (int i = 0; i + 5 <= n; i++) { if (try url[i] == '?') { return false; } if (try Bytes::same(url, i, ".webp", 0, 5) && (i + 5 == n || try url[i + 5] == '?')) { return true; } } return false; }
+    void still(int number_of, int n, int w, int h, int guess) { if (try webp(n)) { try file("instagram-#.webp", number_of, "image/webp", n, w, h, guess); } else { try file("instagram-#.jpg", number_of, "image/jpeg", n, w, h, guess); } }
+
+    // ---- a message ----
+
+    void share(IgSaid s, bool mine) {
+        int x = s.v; int by = try author(x); int text_of = try caption(x); int shows = try image(x);
+        int kind_of = s.upright || s.share == SHARE_REEL || s.share == SHARE_STORY ? PORTRAIT : s.share == SHARE_POST ? POST : s.share == SHARE_LINK ? LINK : SQUARE;
+        bool seen = false;
+        if (s.share == SHARE_POST) {
+            try say("↪ Shared a post"); if (try some(by)) { try say(" by @"); try say_label(by); }
+            if (try some(text_of)) {
+                try say("\n"); int from = nwords; try say_lines(text_of);
+                int lines = 0; for (int i = from; i < nwords; i++) { if (try words[i] == '\n') { lines++; if (lines == 3) { nwords = i; } } }
+            }
+            try say("\n"); nwords = try clean(words, nwords, url, 0, nurl, true);
+            seen = true;
+        } else if (s.share == SHARE_REEL) {
+            try say("▶ Shared a reel"); if (try some(by)) { try say(" by @"); try say_label(by); }
+            if (try some(text_of)) { try say(": "); int from = nwords; try say_label(text_of); nwords = try cut(words, from, nwords, 120); }
+            seen = true;
+        } else if (s.share == SHARE_STORY) {
+            int n = nwhose > 0 ? nwhose : try put(whose, 0, by); byte our[64]; int k = try IgMe::username(our);
+            bool ours = n > 0 && n == k && try Bytes::same(whose, 0, our, 0, n);
+            if (s.story == 3) { try say(mine ? "You mentioned them in your story" : "Mentioned you in their story"); }
+            else {
+                try say(s.story == 1 ? (mine ? "↩ You replied to " : "↩ Replied to ") : s.story == 2 ? (mine ? "You reacted to " : "Reacted to ") : "Shared ");
+                if (ours) { try say("your story"); } else if (n > 0) { try say("@"); nwords = try clean(words, nwords, whose, 0, n, true); try say("'s story"); } else { try say("a story"); }
+            }
+            if (s.over) { try say(" (no longer available)"); }
+            seen = true;
+        } else if (s.share == SHARE_PROFILE) {
+            try say("👤 Shared a profile: @"); nwords = try clean(words, nwords, whose, 0, nwhose, true); try say("\n"); nwords = try clean(words, nwords, url, 0, nurl, true);
+        } else if (s.share == SHARE_LINK) {
+            nwords = try clean(words, nwords, url, 0, nurl, true);
+            int called = try title(x);
+            if (try some(called) || try some(text_of)) {
+                ncards = try Bytes::put(cards, 0, "{\"type\":\"link\",\"url\":"); ncards = try Json::put(cards, ncards, url, 0, nurl < 2000 ? nurl : 2000);
+                if (try some(called)) { ncards = try Bytes::put(cards, ncards, ",\"title\":"); int k = try label(note, 0, called); ncards = try Json::put(cards, ncards, note, 0, try cut(note, 0, k, 1000)); }
+                if (try some(text_of)) { ncards = try Bytes::put(cards, ncards, ",\"description\":"); int k = try label(note, 0, text_of); ncards = try Json::put(cards, ncards, note, 0, try cut(note, 0, k, 2000)); }
+                ncards = try Bytes::put(cards, ncards, "}");
+            }
+            seen = true;
+        } else { try say("["); if (try some(try title(x))) { try say_label(try title(x)); } else { try say("Shared content unavailable"); } try say("]"); }
+        if (s.note != 0) { try say("\n"); try say_lines(s.note); }
+        if (seen && !s.over) {
+            int n = try media_of(shows, "url", "fallback_url");
+            if (n > 0) { try file("instagram-preview.jpg", 0, "image/jpeg", n, (int)(try number(shows, "width")), (int)(try number(shows, "height")), kind_of); }
+        }
+        if (s.share == SHARE_REEL && ncode > 0) {               // opened as the one film it is
+            int k = try label(note, 0, by); byte name[300]; int at = try Bytes::put(name, 0, "reel"); if (k > 0) { at = try Bytes::put(name, at, "-"); at = try clean(name, at, note, 0, try cut(note, 0, k, 60), true); }
+            at = try Bytes::put(name, at, ".mp4");
+            nfiles = try Bytes::put(files, nfiles, many > 0 ? ",{\"id\":\"" : "{\"id\":\""); many++;
+            nfiles = try Bytes::put_number(files, nfiles, (file_id & 0xfffffffffff0000L) + many);
+            nfiles = try Bytes::put(files, nfiles, "\""); try quoted_in(",\"filename\":", name, at);
+            nurl = try Bytes::put(url, 0, "instagram:reel/"); try Bytes::move(url, nurl, code, 0, ncode);
+            try quoted_in(",\"content_type\":\"video/mp4\",\"url\":", url, nurl + ncode);
+            nfiles = try Bytes::put(files, nfiles, "}");
+        }
+    }
+
+    // Fills words, files and cards with it. `v`: the message, `mine`: whether it is ours, `who`: whoever sent it
+    void content(int v, IgSaid s, IgChat@ g, bool mine) {
+        IgKind k = s.kind; int c = s.v;
+        nwords = 0; nfiles = 0; many = 0; ncards = 0;
+        if (k == SAY_TEXT) { try say_lines(s.v); }
+        else if (k == SAY_HEART) { try say("❤️"); }
+        else if (k == SAY_DEED) { nwords = try clean(words, 0, more, 0, try told(v, c), false); }
+        else if (k == SAY_CALL) {
+            bool group = try g.channel.kind == 3; try rung(v, c); int how = try lived(mine, group);
+            if (how == 1 && !mine) { try say("✕ "); }
+            try say(filmed ? "📹 " : "☎ "); try call_title(how);
+            if (group || mine) {
+                int from = nwords; try say(" · "); int at = nwords;
+                if (mine) { try say("You"); } else { nwords = try IgMe::name_of(g, v, words, nwords); }
+                if (nwords == at) { nwords = from; }
+            }
+            try say(" · "); nwords = try Lay::clock_in(words, nwords, try number(v, "timestamp_ms"));
+            if (how == 2 && took > 0) { try say(" · "); try Bytes::move(words, nwords, rang, took_at, took); nwords += took; }
+        } else if (k == SAY_MEDIA) {
+            for (int i = 0; i < nitems; i++) {
+                int e = try items[i]; int w = (int)(try number(e, "preview_width")); int h = (int)(try number(e, "preview_height"));
+                if (!(try films[i])) {
+                    int n = try media_of(e, "attachment_cdn_url", "attachment_cdn_fallback_url");
+                    if (n == 0) { n = try media_of(e, "preview_cdn_url", "preview_cdn_fallback_url"); }
+                    try still(i * 2 + 1, n, w, h, PHOTO);
+                    continue;
+                }
+                int n = try media_of(e, "preview_cdn_url", "preview_cdn_fallback_url");
+                if (n > 0) { try file("video-#-preview.jpg", i + 1, "image/jpeg", n, w, h, PORTRAIT); }
+                n = try media_of(e, "attachment_cdn_url", "attachment_cdn_fallback_url");
+                if (n == 0) { n = try media_of(e, "preview_cdn_url", "preview_cdn_fallback_url"); }
+                try file("instagram-video-#.mp4", i + 1, "video/mp4", n, w, h, 0);
+            }
+        } else if (k == SAY_VOICE) {
+            int seconds = (int)((try number(c, "playable_duration_ms") + 500) / 1000);
+            try say("🎤 Voice message");
+            if (seconds > 0) { try say(" ("); nwords = try Bytes::put_number(words, nwords, seconds / 60); try say(seconds % 60 < 10 ? ":0" : ":"); nwords = try Bytes::put_number(words, nwords, seconds % 60); try say(")"); }
+            int n = try media(url, try get(c, "attachment_cdn_url"));
+            if (n > 0) { try file("voice-message.mp4", 0, "audio/mp4", n, 0, 0, 0); }
+        } else if (k == SAY_MOVING) {
+            bool stick = try yes(c, "is_sticker"); int w = (int)(try number(c, "preview_width")); int h = (int)(try number(c, "preview_height"));
+            int n = try media_of(c, "attachment_webp_url", "preview_cdn_url");
+            if (n > 0) {
+                if (stick) { try file("sticker.webp", 0, "image/webp", n, w, h, 0); try also(",\"max_rows\":", 8L); } else { try file("gif.webp", 0, "image/webp", n, w, h, 0); }
+                n = try media(url, try get(c, "attachment_mp4_url"));
+                if (n > 0) { nfiles--; try quoted_in(",\"moves\":", url, n); nfiles = try Bytes::put(files, nfiles, "}"); }
+            }
+            n = try media(url, try get(c, "attachment_mp4_url"));
+            if (n > 0 && !stick) { try file("gif.mp4", 0, "video/mp4", n, w, h, 0); }
+            if (many == 0) { try say("[GIF]"); }
+        } else if (k == SAY_STICKER) {
+            int shows = try get(c, "preview_image"); int w = (int)(try number(c, "preview_width")); int h = (int)(try number(c, "preview_height"));
+            if (w <= 0) { w = (int)(try number(shows, "width")); } if (h <= 0) { h = (int)(try number(shows, "height")); }
+            int n = try media(url, try get(c, "preview_url")); if (n == 0) { n = try media(url, try get(shows, "url")); }
+            if (n > 0) { try file("sticker.webp", 0, "image/webp", n, w, h, STICKER); try also(",\"max_rows\":", 8L); }
+            else { try say("[Sticker"); if (try some(try get(c, "alt_text"))) { try say(": "); try say_label(try get(c, "alt_text")); } try say("]"); }
+        }
+        else if (k == SAY_ONCE) { try say(s.film ? "[View-once video — open Instagram to view]" : "[View-once photo — open Instagram to view]"); }
+        else if (k == SAY_SHARE) { try share(s, mine); }
+        else if (k == SAY_MUSIC) {
+            try say("🎵 "); int at = nwords; try say_label(try get(c, "title")); if (nwords == at) { try say("Song"); }
+            if (try some(try get(c, "display_artist"))) { try say(" — "); try say_label(try get(c, "display_artist")); }
+            int n = try media(url, try get(c, "preview_url")); if (n > 0) { try file("artwork.jpg", 0, "image/jpeg", n, 0, 0, ARTWORK); }
+            n = try media(url, try get(c, "web_30s_preview_download_url")); if (n > 0) { try file("song-preview.mp4", 0, "audio/mp4", n, 0, 0, 0); }
+        }
+        else if (k == SAY_GONE) { try say("[Message unavailable]"); }
+        else {                                                  // the list of chats says it in a line of Instagram's own
+            int line_of = try get(v, "igd_snippet");
+            if (try some(line_of)) { try say_lines(line_of); } else { try say("["); try odd_words(s.odd); try say("]"); }
+        }
+    }
+
+    pub int put_id(int at, const byte[] name, long id) { at = try Bytes::put(out, at, name); at = try Bytes::put_number(out, at, id); return try Bytes::put(out, at, "\""); }
+    int put_value(int at, const byte[] name, int v) { at = try Bytes::put(out, at, name); int n = try put(note, 0, v); return try Json::put(out, at, note, 0, n); }
+
+    // Whoever sent it, as Discord says it: by the id alone if we know them, as they are called here if that is a name of their own.
+    int person(int at, IgChat@ g, int v) {
+        long id = try IgMe::sender(v);
+        at = try put_id(at, "{\"id\":\"", id);
+        int nick = try IgMe::nick(g, id);
+        if (nick != 0) { int n = try Store::get(nick, note, 0, 1000); at = try Bytes::put(out, at, ",\"global_name\":"); at = try Json::put(out, at, note, 0, n); }
+        User@ u = try Model::person(id);
+        if (!alive(u) || try u.name == 0) {
+            int n = try label(note, 0, try get(try get(v, "sender"), "name")); if (n == 0) { n = try Bytes::put(note, 0, "Instagram user"); }
+            at = try Bytes::put(out, at, ",\"username\":"); at = try Json::put(out, at, note, 0, n);
+            if (nick == 0) { at = try Bytes::put(out, at, ",\"global_name\":"); at = try Json::put(out, at, note, 0, n); }
+        }
+        return try Bytes::put(out, at, "}");
+    }
+
+    int mid(int v) { int m = try get(v, "message_id"); return try some(m) ? m : try get(v, "id"); }
+    pub long id_of(int v) { return try Homes::when(try number(v, "timestamp_ms"), try hash(try mid(v))); }
+
+    // The id of the message with this name: one of the page, or one we have. If it is neither, one that nobody has.
+    long origin(IgChat@ g, int v, long before) {
+        long h = try hash(v);
+        for (int i = 0; i < nnodes; i++) { if ((try ids[i] & 0x3fffff) == (h & 0x3fffff)) { return try ids[i]; } }
+        Message@ m = try IgMe::kept(g, h);
+        return m != null ? try m.id : try Homes::when(before - 1, h);
+    }
+
+    // The reactions to it, and those only a line of the page tells of.
+    int react_at[32]; int react_n[32]; int react_count[32]; bool react_mine[32]; int nreact; long reacted_by[64]; int nby;
+    void reaction(int at, int n, long who) {
+        bool ours = try IgMe::is_me(who); int i = 0;
+        while (i < nreact && !(try react_n[i] == n && try Bytes::same(note, try react_at[i], note, at, n))) { i++; }
+        if (i == nreact) { if (nreact == 32) { return; } try react_at[i] = at; try react_n[i] = n; try react_count[i] = 0; try react_mine[i] = false; nreact++; }
+        try react_count[i] += 1; if (ours) { try react_mine[i] = true; }
+        if (nby < 64) { try reacted_by[nby] = who; nby++; }
+    }
+    int reactions(int at, int v) {
+        int end = 0; nreact = 0; nby = 0;
+        for (int r = try first(try get(v, "reactions")); r != 0; r = try next(r)) {
+            int from = end; end = try label(note, end, try get(r, "reaction"));
+            if (end > from && end < len(note) - 200) { try reaction(from, end - from, try hash(try get(r, "sender_fbid"))); }
+        }
+        long h = try hash(try mid(v));
+        for (int i = nnodes - 1; i >= 0; i--) {
+            int o = try nodes[i]; int to = try get(o, "replied_to_message");
+            if (try first(to) == 0 || o == v || try hash(try mid(to)) != h || try notice(o) != 2) { continue; }
+            long who = try IgMe::sender_hash(o); bool had = false;
+            for (int k = 0; k < nby; k++) { if (try reacted_by[k] == who) { had = true; } }
+            if (had || end > len(note) - 200) { continue; }
+            int from = end; try Bytes::move(note, end, mark, 0, nmark); end += nmark;
+            try reaction(from, nmark, who);
+        }
+        for (int i = 0; i < nreact; i++) {
+            at = try Bytes::put(out, at, i == 0 ? ",\"reactions\":[{\"count\":" : ",{\"count\":"); at = try Bytes::put_number(out, at, try react_count[i]);
+            at = try Bytes::put(out, at, try react_mine[i] ? ",\"me\":true,\"emoji\":{\"id\":null,\"name\":" : ",\"me\":false,\"emoji\":{\"id\":null,\"name\":");
+            at = try Json::put(out, at, note, try react_at[i], try react_n[i]); at = try Bytes::put(out, at, "}}");
+        }
+        return nreact > 0 ? try Bytes::put(out, at, "]") : at;
+    }
+
+    // Writes one message at out[at]. `listed`: it is from the list of chats. `cursor`: what those before it are asked for by, or 0.
+    int message(int at, int v, IgChat@ g, bool listed, int cursor) {
+        long id = try id_of(v); IgSaid s = try said(v); bool mine = try IgMe::is_me(try IgMe::sender_hash(v));
+        file_id = try hash(try mid(v)) << 16 & 0x7fffffffffff0000L;
+        at = try put_id(at, "{\"id\":\"", id); at = try put_id(at, ",\"channel_id\":\"", try g.channel.id);
+        try content(v, s, g, mine);
+        bool deed = s.kind == SAY_DEED || s.kind == SAY_CALL;
+        at = try Bytes::put(out, at, deed ? ",\"type\":1000,\"content\":" : ",\"type\":0,\"content\":");
+        if (nwords > 0 && try yes(v, "igd_is_forwarded")) { try Bytes::move(more, 0, words, 0, nwords); int n = nwords; nwords = 0; try say("[Forwarded] "); try Bytes::move(words, nwords, more, 0, n); nwords += n; }
+        at = try Json::put(out, at, words, 0, nwords);
+        if (nfiles > 0) { at = try Bytes::put(out, at, ",\"attachments\":["); try Bytes::move(out, at, files, 0, nfiles); at = try Bytes::put(out, at + nfiles, "]"); }
+        if (ncards > 0) { at = try Bytes::put(out, at, ",\"embeds\":["); try Bytes::move(out, at, cards, 0, ncards); at = try Bytes::put(out, at + ncards, "]"); }
+        if (s.kind == SAY_CALL) { at = try Bytes::put(out, at, ",\"tells\":true"); }
+        if (s.kind == SAY_MEDIA && nitems > 1) { at = try Bytes::put(out, at, ",\"grid\":true"); }
+        if (s.kind == SAY_ODD && listed) { at = try Bytes::put(out, at, ",\"list\":true"); }
+        if (try first(try get(v, "slide_edit_history")) != 0) { at = try Bytes::put(out, at, ",\"edited_timestamp\":\"1970-01-01T00:00:00+00:00\""); }
+        at = try Bytes::put(out, at, ",\"author\":"); at = try person(at, g, v);
+        at = try reactions(at, v);
+        int to = try get(v, "replied_to_message");
+        if (try first(to) != 0) {
+            at = try put_id(at, ",\"message_reference\":{\"message_id\":\"", try origin(g, try mid(to), try number(v, "timestamp_ms"))); at = try put_id(at, ",\"channel_id\":\"", try g.channel.id);
+            at = try Bytes::put(out, at, "},\"referenced_message\":{\"author\":"); at = try person(at, g, to);
+            try summary(to);
+            at = try Bytes::put(out, at, ",\"content\":"); at = try Json::put(out, at, words, 0, nwords); at = try Bytes::put(out, at, "}");
+        }
+        at = try put_value(at, ",\"mid\":", try mid(v));
+        if (try some(try get(v, "offline_threading_id"))) { at = try put_value(at, ",\"otid\":", try get(v, "offline_threading_id")); }
+        if (cursor != 0) { at = try put_value(at, ",\"cursor\":", cursor); }
+        return try Bytes::put(out, at, "}");
+    }
+
+    // The messages of a page, the newest first and without those lines about reactions, as an array in `out`. Returns where it ends.
+    pub int page(int connection, IgChat@ g, bool listed) {
+        nnodes = 0; count_of = 0; newest = 0; noticed = 0;
+        for (int e = try first(try get(connection, "edges")); e != 0 && nnodes < 64; e = try next(e)) {
+            int v = try get(e, "node");
+            if (!(try some(try mid(v)))) { continue; }
+            long id = try id_of(v); int i = nnodes; bool twice = false;
+            for (int k = 0; k < nnodes; k++) { if (try ids[k] == id) { twice = true; } }
+            if (twice) { continue; }
+            while (i > 0 && try ids[i - 1] < id) { try ids[i] = try ids[i - 1]; try nodes[i] = try nodes[i - 1]; i--; }
+            try ids[i] = id; try nodes[i] = v; nnodes++;
+        }
+        int info = try get(connection, "page_info"); int cursor = try yes(info, "has_next_page") ? try get(info, "end_cursor") : 0;
+        if (!(try some(cursor)) || listed) { cursor = 0; }
+        int last = nnodes - 1;
+        while (last >= 0 && try notice(try nodes[last]) != 0) { last--; }
+        int at = try Bytes::put(out, 0, "[");
+        for (int i = 0; i < nnodes; i++) {
+            int v = try nodes[i]; long when = try number(v, "timestamp_ms");
+            if (try notice(v) != 0) { if (when > noticed) { noticed = when; } continue; }
+            if (newest == 0) { newest = when; }
+            if (count_of > 0) { at = try Bytes::put(out, at, ","); }
+            at = try message(at, v, g, listed, i == last ? cursor : 0);
+            count_of++;
+        }
+        end_of = try Bytes::put(out, at, "]");
+        return end_of;
+    }
+}

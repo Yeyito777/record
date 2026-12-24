@@ -27,7 +27,7 @@ fi
 [ -z "$DC_DEMO_NAME" ] || d="${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-demo/$DC_DEMO_NAME"
 a="$d/changeable/assets"
 mkdir -p "$a" "$d/data" "$d/config"
-for each in main.cbang lib discord whatsapp whatsapp_ui ui; do ln -sfn "$here/changeable/$each" "$d/changeable/$each"; done
+for each in main.cbang lib discord whatsapp whatsapp_ui instagram ui; do ln -sfn "$here/changeable/$each" "$d/changeable/$each"; done
 for each in "$here"/changeable/assets/*; do case "$each" in */roots.bin) ;; *) ln -sfn "$each" "$a/" ;; esac; done
 rm -f "$a/ready" "$a/truth.txt"
 DC_FAKE_WHATSAPP=1 "$here/tests/discord/serve" "$a" >"$d/serve.txt" 2>&1 &
@@ -41,6 +41,8 @@ cat > "$d/config/config.json" <<C
                "rules": [ { "extensions": ["gif", "png", "jpg", "jpeg", "webp", "svg", "pdf", "html", "mp3", "wav", "flac", "ogg", "opus", "m4a", "mp4", "mov", "webm", "mkv", "md", "py", "txt"],
                             "command": "true", "args": ["{path}"] } ] } }
 C
+mkdir -p "$d/data/instagram"
+echo '{"cookies":{"sessionid":"demo-session-not-real","csrftoken":"demo","ds_user_id":"17841400000000001"}}' > "$d/data/instagram/session.json"
 "$here/tools/build" "$here/tools/cbang" build "$d" || exit 1
 [ -n "$DC_DEMO_SOUND" ] || export SDL_AUDIO_DRIVER=dummy SDL_AUDIODRIVER=dummy        # calls in it are silent, and hear nothing
 export DC_SHOW="${DC_SHOW-made-up}"      # /stream shows a made-up picture, unless this is set to nothing

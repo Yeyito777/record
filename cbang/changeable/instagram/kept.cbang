@@ -1,0 +1,253 @@
+// What is kept of Instagram in data/instagram/: how to log in, what is muted here, and in a directory for each
+// account its chats, each with its last messages in a file of its own, so that they are there at once next time.
+// What there is none of yet is read where the client before this one kept it, beside config.json; nothing is written there.
+
+struct IgMuted { long id; int thread; bool on; }
+
+module IgKept {
+    pub Json1 list[200000]; JsonReader@ reader; byte box[4194304]; byte path[1200]; byte words[16384];
+    IgMuted muted_here[*];
+    const int MESSAGES = 80; const int CHATS = 100;
+    int save_at; bool saving;
+
+    // ---- files ----
+
+    int own(const byte[] name) { fill(path, 0); return try Bytes::put(path, try Bytes::put(path, 0, "instagram/"), name); }
+    // The path of a file of this account.
+    void ours(const byte[] name) { int n = try own(IgMe::pk); n = try Bytes::put(path, n, "/"); try Bytes::put(path, n, name); }
+
+    // Its text; 0 if there is none.
+    pub int read(const byte[] name, byte[] dst) {
+        try own(name);
+        int n = file_read(path, dst) catch -1;
+        return n >= 0 ? n : try before(name, dst);
+    }
+    int before(const byte[] name, byte[] dst) {
+        byte called[256]; try Bytes::put(called, try Bytes::put(called, 0, "instagram/"), name);
+        fill(path, 0); try Config::beside(path, called);
+        int at = 0;
+        while (at < len(dst)) {
+            int n = disk_read(path, at, words) catch 0;
+            if (n == 0) { break; }
+            try Bytes::move(dst, at, words, 0, n); at += n;
+        }
+        return at;
+    }
+    // Reads src[0..n) into `list`; false if it is not JSON.
+    pub bool parse(const byte[] src, int n) {
+        Json1 none; list[0] = none; list[1] = none;
+        if (n <= 0) { return false; }
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        bool over = false; bool good = true;
+        while (!over) { over = Json::parse(reader, src, list, 20000) catch (e) { if (e == OutOfBudget) { fail e; } good = false; over = true; } }
+        if (!good) { list[0] = none; list[1] = none; }
+        return good;
+    }
+
+    // ---- how to log in ----
+
+    // Brings the cookies into IgWire::jar. 1: there they are. 0: there are none. -1: what is kept is broken.
+    pub int session() {
+        int n = try read("session.json", words);
+        if (n == 0) { return 0; }
+        int all = try parse(words, n) ? try Json::get(list, words, 1, "cookies") : 0;
+        if (all != 0 && try Json::first(list, all) == 0) { return 0; }              // logged out
+        byte name[128]; byte value[8192];
+        for (int v = try Json::first(list, all); v != 0; v = try Json::next(list, v)) {
+            Json1 j = try list[v];
+            if (j.kind != JSON_TEXT || j.key_n > 128) { continue; }
+            try Bytes::move(name, 0, words, j.key_at, j.key_n);
+            int m = try Json::text(list, words, v, value, 0, len(value));
+            if (try IgCookies::fair(name, j.key_n, value, m)) { try IgWire::set(name, 0, j.key_n, value, 0, m); }
+        }
+        fill(words, 0);
+        return try IgCookies::enough() ? 1 : -1;
+    }
+    pub void keep_session() {
+        int at = try Bytes::put(box, 0, "{\"cookies\":{"); int i = 0; int end = try Bytes::length(IgWire::jar);
+        while (i < end) {
+            int is = i; while (is < end && try IgWire::jar[is] != '=') { is++; }
+            int stop = is; while (stop < end && try IgWire::jar[stop] != ';') { stop++; }
+            if (i > 0) { at = try Bytes::put(box, at, ","); }
+            at = try Json::put(box, at, IgWire::jar, i, is - i); at = try Bytes::put(box, at, ":"); at = try Json::put(box, at, IgWire::jar, is + 1, stop - is - 1);
+            i = stop + 2;
+        }
+        at = try Bytes::put(box, at, "}}");
+        try own("session.json"); try file_write_later(path, box, at);
+    }
+
+    // ---- what is muted here ----
+
+    pub bool muted(long id, bool otherwise) { for (int i = 0; i < len(muted_here); i++) { if (try muted_here[i].id == id) { return try muted_here[i].on; } } return otherwise; }
+    void add_mute(long id, const byte[] thread, int n, bool on) {
+        for (int i = 0; i < len(muted_here); i++) { if (try muted_here[i].id == id) { try muted_here[i].on = on; return; } }
+        IgMuted m; m.id = id; m.thread = try Store::put(thread, 0, n); m.on = on; try push(muted_here, m);
+    }
+    void load_mutes() {
+        for (int i = 0; i < len(muted_here); i++) { try Store::drop(try muted_here[i].thread); }
+        try resize(muted_here, 0);
+        try ours("local-mutes.json");
+        int n = file_read(path, box) catch -1;
+        if (n < 0) { byte name[128]; int k = try Bytes::put(name, 0, "accounts/"); k = try Bytes::put(name, k, IgMe::pk); try Bytes::put(name, k, "/local-mutes.json"); n = try before(name, box); }
+        if (!(try parse(box, n))) { return; }
+        byte thread[64];
+        for (int v = try Json::first(list, try Json::get(list, box, 1, "overrides")); v != 0; v = try Json::next(list, v)) {
+            Json1 j = try list[v];
+            if (j.key_n > 64) { continue; }
+            try Bytes::move(thread, 0, box, j.key_at, j.key_n); try add_mute(try IgMe::chat_id(thread, j.key_n), thread, j.key_n, j.kind == JSON_TRUE);
+        }
+    }
+    pub void mute(IgChat@ g, bool on) {
+        byte thread[64]; int n = try Store::get(try g.thread, thread, 0, 64);
+        try add_mute(try g.channel.id, thread, n, on);
+        int at = try Bytes::put(box, 0, "{\"version\":1,\"overrides\":{");
+        for (int i = 0; i < len(muted_here); i++) {
+            IgMuted m = try muted_here[i]; n = try Store::get(m.thread, thread, 0, 64);
+            at = try Bytes::put(box, at, i > 0 ? "," : ""); at = try Json::put(box, at, thread, 0, n); at = try Bytes::put(box, at, m.on ? ":true" : ":false");
+        }
+        at = try Bytes::put(box, at, "}}");
+        try ours("local-mutes.json"); try file_write_later(path, box, at);
+    }
+
+    // ---- the chats ----
+
+    // Shows the chats of this account as they were; their messages follow, those of one chat at a time.
+    pub void begin() {
+        saving = false; IgMe::changed = false;
+        if (IgMe::pk[0] == 0) { return; }
+        try load_mutes();
+        try ours("chats.json");
+        int n = file_read(path, box) catch 0;
+        if (!(try parse(box, n)) || try Json::number(list, box, try Json::get(list, box, 1, "version")) != 1) { return; }
+        try Json::text(list, box, try Json::get(list, box, 1, "fbid"), IgMe::fbid, 0, 63); try Json::text(list, box, try Json::get(list, box, 1, "username"), IgMe::user, 0, 127); try Json::text(list, box, try Json::get(list, box, 1, "name"), IgMe::shown, 0, 255);
+        try Json::text(list, box, try Json::get(list, box, 1, "mailbox"), Instagram::mailbox, 0, 63); try Json::text(list, box, try Json::get(list, box, 1, "sequence"), Instagram::sequence, 0, 63);
+        try IgMe::show();
+        for (int e = try Json::first(list, try Json::get(list, box, 1, "chats")); e != 0; e = try Json::next(list, e)) {
+            IgChat@ g = try IgMe::apply(list, box, try Json::get(list, box, e, "face"));
+            if (g == null) { continue; }
+            try g.seen = try number(e, "seen"); try g.own = try number(e, "own"); try g.active = try number(e, "active"); try g.marked = try Json::yes(list, try Json::get(list, box, e, "marked"));
+            try IgMe::settle(g);
+            int fresh = (int)(try number(e, "new"));
+            if (!(try g.channel.muted) && try g.channel.mentions != fresh) { try g.channel.mentions = fresh; }           // until its messages are here
+        }
+    }
+    long number(int v, const byte[] name) { return try Json::id(list, box, try Json::get(list, box, v, name)); }
+
+    // One whose messages are still to be read, the one on screen first; null when all are.
+    pub IgChat@ cold() {
+        IgChat@ one = null;
+        for (IgChat@ g in IgChat) { if (!(try g.warm)) { if (try g.channel == Live::shown) { return g; } if (one == null) { one = g; } } }
+        return one;
+    }
+    void file_of(IgChat@ g) { byte name[80]; int n = try Store::get(try g.thread, name, 0, 64); try Bytes::put(name, n, ".json"); try ours(name); }
+
+    pub void warm(IgChat@ g) {
+        try g.warm = true;
+        try file_of(g);
+        int n = file_read(path, box) catch 0;
+        if (!(try parse(box, n))) { return; }
+        Channel@ c = try g.channel;
+        for (int e = try Json::first(list, try Json::get(list, box, 1, "messages")); e != 0; e = try Json::next(list, e)) {
+            Message@ m = try Model::message_from(list, box, try Json::get(list, box, e, "raw"));
+            if (m == null) { continue; }
+            try m.gap = try Json::yes(list, try Json::get(list, box, e, "gap"));
+            int why = try Json::get(list, box, e, "why");
+            if (why == 0) { continue; }
+            try m.state = try Json::yes(list, try Json::get(list, box, e, "unsure")) ? MESSAGE_UNSURE : MESSAGE_FAILED;
+            try m.why = try Store::put(words, 0, try Json::text(list, box, why, words, 0, 1000));
+        }
+        try IgMe::settle(g);
+    }
+
+    void warmly(IgChat@ g) {
+        int at = try Bytes::put(box, 0, "{\"messages\":["); int n = 0;
+        for (Message@ m = try g.channel.newest; m != null && n < MESSAGES && at < len(box) - 1000000; m = try m.older) {
+            MessageState s = try m.state;
+            if (s == MESSAGE_NOTE) { continue; }
+            if (n > 0) { at = try Bytes::put(box, at, ","); }
+            n++;
+            at = try Bytes::put(box, at, try m.gap || n == MESSAGES ? "{\"gap\":true,\"raw\":" : "{\"raw\":"); at = try Store::get(try m.raw, box, at, len(box));
+            if (s == MESSAGE_SENDING) { at = try Bytes::put(box, at, ",\"unsure\":true,\"why\":\"Record quit while sending; it may have been delivered. Refresh before resending.\""); }
+            else if (s != MESSAGE_SENT) { int k = try Store::get(try m.why, words, 0, 1000); at = try Bytes::put(box, at, s == MESSAGE_UNSURE ? ",\"unsure\":true,\"why\":" : ",\"why\":"); at = try Json::put(box, at, words, 0, k); }
+            at = try Bytes::put(box, at, "}");
+        }
+        at = try Bytes::put(box, at, "]}");
+        try file_of(g); try file_write_later(path, box, at);
+    }
+    int put(int at, const byte[] name, const byte[] what) { return try Json::put(box, try Bytes::put(box, at, name), what, 0, try Bytes::length(what)); }
+    int figure(int at, const byte[] name, long x) { return try Bytes::put_number(box, try Bytes::put(box, at, name), x); }
+    void all() {
+        int at = try put(0, "{\"version\":1,\"fbid\":", IgMe::fbid); at = try put(at, ",\"username\":", IgMe::user); at = try put(at, ",\"name\":", IgMe::shown);
+        at = try put(at, ",\"mailbox\":", Instagram::mailbox); at = try put(at, ",\"sequence\":", Instagram::sequence); at = try Bytes::put(box, at, ",\"chats\":["); bool some = false;
+        for (IgChat@ g in IgChat) {
+            if (try g.folder == 3 || (try g.folder == 0 && try rank(g) >= CHATS)) { continue; }
+            at = try Bytes::put(box, at, some ? ",{\"face\":" : "{\"face\":"); some = true;
+            at = try Store::get(try g.face, box, at, len(box));
+            at = try figure(at, ",\"seen\":", try g.seen); at = try figure(at, ",\"own\":", try g.own); at = try figure(at, ",\"active\":", try g.active); at = try figure(at, ",\"new\":", (long)(try g.channel.mentions));
+            at = try Bytes::put(box, at, try g.marked ? ",\"marked\":true}" : "}");
+        }
+        at = try Bytes::put(box, at, "]}");
+        try ours("chats.json"); try file_write_later(path, box, at);
+    }
+    int rank(IgChat@ g) { int n = 0; for (IgChat@ o in IgChat) { if (try o.active > try g.active) { n++; } } return n; }
+
+    // Keeps what is new a little later, one file at a time.
+    pub void step() {
+        if (!saving) {
+            bool some = IgMe::changed;
+            for (IgChat@ g in IgChat) { if (try g.dirty) { some = true; break; } }
+            if (some) { saving = true; save_at = time_ms() + 1500; }
+            return;
+        }
+        if (time_ms() - save_at < 0) { return; }
+        for (IgChat@ g in IgChat) { if (try g.dirty) { try g.dirty = false; IgMe::changed = true; if (try g.folder != 3 && try g.warm) { try warmly(g); return; } } }
+        IgMe::changed = false; saving = false;
+        try all();
+    }
+    // At once, before the chats go.
+    pub void flush() {
+        if (!saving || IgMe::pk[0] == 0) { return; }
+        for (IgChat@ g in IgChat) { if (try g.dirty && try g.warm && try g.folder != 3) { try g.dirty = false; try warmly(g); } }
+        saving = false; try all();
+    }
+}
+
+// The cookies one logs in with.
+module IgCookies {
+    pub bool fair(const byte[] name, int n, const byte[] value, int m) {
+        if (n == 0) { return false; }
+        for (int i = 0; i < n; i++) { if (!(try Markup::word(try name[i]))) { return false; } }
+        for (int i = 0; i < m; i++) { int c = try value[i]; if (c == 10 || c == Bytes::CR || c == ';') { return false; } }
+        return true;
+    }
+    bool has(const byte[] name) { byte value[8192]; return try IgWire::cookie_of(name, value, 0) > 0; }
+    pub bool enough() { return try has("sessionid") && try has("csrftoken") && try has("ds_user_id"); }
+
+    // Reads them as a browser sends them, "a=b; c=d", perhaps in quotes or after "Cookie:". False if that is not what it is.
+    pub bool pasted(const byte[] src, int n) {
+        int a = 0; int end = n;
+        for (int i = 0; i < n; i++) { if (try src[i] < 32 || try src[i] == 127) { return false; } }
+        while (a < end && try src[a] == ' ') { a++; } while (end > a && try src[end - 1] == ' ') { end--; }
+        if (end - a > 1 && (try src[a] == '"' || try src[a] == '\'') && try src[end - 1] == try src[a]) { a++; end--; }
+        while (a < end && try src[a] == ' ') { a++; }
+        byte word[] = { 'c', 'o', 'o', 'k', 'i', 'e', ':' }; int k = 0;
+        while (k < 7 && a + k < end && try Bytes::lower(try src[a + k]) == try word[k]) { k++; }
+        if (k == 7) { a += 7; }
+        fill(IgWire::jar, 0);
+        while (a < end) {
+            int stop = a; while (stop < end && try src[stop] != ';') { stop++; }
+            int from = a; int to = stop; a = stop + 1;
+            while (from < to && try src[from] == ' ') { from++; } while (to > from && try src[to - 1] == ' ') { to--; }
+            if (from == to) { continue; }
+            int is = from; while (is < to && try Markup::word(try src[is])) { is++; }
+            if (is == from || is >= to - 1 || try src[is] != '=' || is - from > 128 || to - is > 8000) { return false; }
+            for (int i = is; i < to; i++) { if (try src[i] == ' ') { return false; } }
+            byte name[128]; byte value[8192];
+            try Bytes::move(name, 0, src, from, is - from); try Bytes::move(value, 0, src, is + 1, to - is - 1);
+            if (try IgWire::there(name, is - from)) { return false; }
+            try IgWire::set(name, 0, is - from, value, 0, to - is - 1);
+        }
+        return try enough();
+    }
+}

@@ -194,7 +194,12 @@ module Prompt {
     // Reacts with the one emoji that is written there, or takes it back.
     pub void react_with(Message@ m, const byte[] words, int from, int n, bool on, bool from_prompt) {
         if (!(try sent(m, "Wait until the message is sent before reacting."))) { if (!alive(m) || try m.state == MESSAGE_NOTE) { try App::tell("Select a message in history before reacting.", TONE_WARNING); } return; }
+        int s = try Homes::service(try m.channel);
+        if (s >= 0 && !on && n == 0) { if (from_prompt && !(try stop_reacting())) { try clear(); } try Services::react(s, m, words, 0, false); return; }     // there everybody has only one
         if (!(try EmojiText::read(words, from, n))) { try App::tell("Choose one emoji (type :name then Tab).", TONE_WARNING); return; }
+        if (s >= 0 && EmojiText::id != 0) {
+            byte note[128]; try Services::name(s, note); try Bytes::put(note, try Bytes::length(note), " reactions require a standard emoji, not a Discord custom emoji."); try App::tell(note, TONE_WARNING); return;
+        }
         if (from_prompt && !(try stop_reacting())) { try clear(); }
         try Discord::react(m, EmojiText::id, EmojiText::name, EmojiText::nname, on);
     }
@@ -312,7 +317,8 @@ module Refusals : Works(41) {
             byte note[300];
             int at = try Bytes::put(note, 0, "Message to ");
             Channel@ c = try m.channel;
-            if (try c.name != 0) { try note[at] = '#'; at = try Store::get(try c.name, note, at + 1, 200); } else { at = try Bytes::put(note, at, "another conversation"); }
+            if (try Homes::service(c) >= 0) { at = try Model::channel_name(c, note, at, 200); }
+            else if (try c.name != 0) { try note[at] = '#'; at = try Store::get(try c.name, note, at + 1, 200); } else { at = try Bytes::put(note, at, "another conversation"); }
             try Bytes::put(note, at, " failed to send; its text stays on the failed message.");
             try App::tell(note, TONE_WARNING);
         }
