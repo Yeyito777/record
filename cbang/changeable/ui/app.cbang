@@ -226,7 +226,7 @@ module App {
     void top(int col, int w) {
         byte words[1024];
         int at = try Bytes::put(words, 0, " Record ");
-        at = try Bytes::put(words, at, focus == FOCUS_SIDE ? "[servers]" : focus == FOCUS_MEMBERS ? "[members]" : focus == FOCUS_HISTORY ? "[history]" : "[prompt]");
+        at = try Bytes::put(words, at, focus == FOCUS_SIDE ? "[servers]" : focus == FOCUS_MEMBERS ? "[members]" : focus == FOCUS_HISTORY ? (Chat::pins ? "[pinned]" : "[history]") : "[prompt]");
         at = try Bytes::put(words, at, " — ");
         if (alive(chat)) {
             Guild@ g = try chat.guild;

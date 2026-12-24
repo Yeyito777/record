@@ -38,7 +38,7 @@ module ChatPaint {
             bool gap = r.part == PART_GAP;
             try Screen::ids[row] = (id * 8 + (long)(int)r.part) * 4096 + (long)r.nth + 1;
             bool among_lit = try among(id, y);
-            int ground = among_lit && !visual ? Theme::line : gap ? Theme::page : bg;
+            int ground = among_lit && !visual && !doomed ? Theme::line : gap ? Theme::page : bg;
             Cell c; c.ch = ' '; c.fg = Screen::PLAIN; c.tag = back; c.bg = ground;
             if (ground != Theme::page) { for (int x = 0; x < pane.w; x++) { try Screen::set(row, pane.col + x, c); } }
             for (int x = 0; x < r.n && x < pane.w - 1; x++) {
@@ -113,6 +113,7 @@ module ChatPaint {
         int row = Chat::bottom - (try Chat::below(ChatCursor::at) - Chat::at);
         int col = pane.col + 1 + ChatCursor::at.col;
         if (row < pane.row || row >= pane.row + h || col >= pane.col + pane.w) { return; }
+        if (try Screen::look(row, col).ch >= Screen::STAND_IN && ChatCursor::at.part != PART_PICTURE) { Pen p; p.bg = Theme::cursor; try Screen::block(row, col, 1, 2, p); }
         if (visual && ChatCursor::at.part != PART_PICTURE) {
             Cell c = try Screen::look(row, col);
             c.fg = 0; c.bg = Theme::cursor;
