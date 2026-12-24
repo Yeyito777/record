@@ -14,6 +14,8 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 - `changeable/whatsapp/`: WhatsApp without a screen. `cable` is the connection: linking, joining, coming back. It is made of `nodes` (what is said, `assets/whatsapp-tokens.txt` by `tools/tokens`), `noise` (its encryption) and `linked` (which device we are); `keep` has on disk what must not be lost, `proto` reads and writes protobufs, `signal*` encrypts between devices: `signal` has our keys and who is who, `signal_sessions` is with one device, `signal_groups` in groups, `signal_sync` between the account's own devices (app state), `signal_media` for files.
   `tests/lib-whatsapp.ts` is a fake WhatsApp made of baileys' own code; `tests/wire` tells it the same story with the current client and compares what both said. No test and no demo speaks to the real one. In `tests/signal` everybody else is baileys and libsignal; `SIGNAL_PARTS`, `SIGNAL_SEED` and `SIGNAL_ROUNDS` say which part, which chances and how long.
 - `changeable/whatsapp_ui/`: WhatsApp as one of the `services`, and the window with the QR code.
+- `changeable/instagram/`: Instagram as one of the `services`. `line` asks its web page's questions, one each 250 ms at most, and knows what a refusal means and where the questions' numbers and the tokens are; `read` makes messages of what it answers, `chats` the chats; `instagram` says what is asked when (every 30 s, and what is opened), `send` sends, reacts and says what was read, `login` takes cookies, `kept` has it all on disk under `instagram/` in the data directory (session, numbers and mutes of the current client are taken over the first time).
+  `tests/lib-instagram.ts` is a fake Instagram with the current client's demo chats. It complains of whatever that client would have said otherwise; `tests/instagram` ends with none. No test and no demo speaks to the real one.
 - `changeable/ui/`: the screen. `app` puts the parts together and starts with how they meet.
 - `changeable/assets/roots.bin`: the trusted roots, written by `tools/roots`. `quiet.bin`: the weights of RNNoise, from the crate nnnoiseless, under the licence in `quiet-licence.txt`. `lib/widthtable.cbang` is written by `tools/widths`, `sounds.bin` by `tools/sounds.ts` from `../assets/sounds`.
 
@@ -32,6 +34,8 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 ## Trying calls and streams
 
 In the demo, `curl -sk -X POST -H "authorization: $(cat DIR/changeable/assets/token.txt)" https://127.0.0.1:PORT/api/v9/test/TRICK` has the fake Discord do something; `tricks` in `tests/discord/serve.ts` lists what: `rings`, `comes`, `goes`, `moves`, `shows` (somebody shows their screen), `leaky` (packets get lost), ... `DC_DEMO_CLIP=1920x1080,60,8000,8` says what is shown (size, pictures a second, kbit/s, seconds). Calls in it are silent, and `DC_DEMO_SOUND=1` uses this computer's speakers and microphone: only for a sound server of its own, as `tests/hear.py` starts one, which listens to a whole call.
+
+Instagram in the demo is logged in. `ig-says`, `ig-reacts`, `ig-down`, `ig-refuses`, `ig-stranger` (the session is over), ... in `tricks` have it do something.
 
 WhatsApp in the demo: `/login whatsapp` shows a code; `zbarimg -q --raw SCREENSHOT` reads it, and posting that to `https://127.0.0.1:WAPORT/test/scan` is the phone scanning it (WAPORT is in `DIR/changeable/assets/whatsapp.txt`). `/test/cut`, `/test/replace` and `/test/unlink` cut the connection, take it over and throw the device out.
 

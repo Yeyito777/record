@@ -56,7 +56,7 @@ module PictureFiles {
             at += 32;
         }
         try put_int(table, 0, VERSION); try put_int(table, 4, nfiles);
-        try file_write("pictures/index", table, at);
+        try file_write_later("pictures/index", table, at);
     }
 
     // If its file is here, the picture is ready.

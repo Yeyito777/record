@@ -155,7 +155,7 @@ module Config {
         at += 1 + n;
         try next_mine[at] = '}';
         at++;
-        try file_write("settings.json", next_mine, at);
+        try file_write_later("settings.json", next_mine, at);
         try Bytes::move(mine, 0, next_mine, 0, at);
         nmine = at;
         try parse(mine, nmine, set);
