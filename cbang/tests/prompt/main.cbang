@@ -196,7 +196,12 @@ module Test {
                 try Look::next();
             case 15:
                 if (!(try App::chat.held)) { return; }
+                try Chat::say("a note", 6, TONE_MUTED);
+                try Prompt::reply(try newest(), true);
+                try Look::check(!alive(Prompt::reply_to) && try Bytes::has(App::notice, 200, "Select a message to reply."), "a note is no message to answer");
+                try Prompt::leave();
                 try Uploads::pasted_one("/etc/hostname", "here.png", "png");
+                try Look::check(Prompt::mode == MODE_INSERT, "a pasted picture is there to be written about");
                 try enter("");
                 try Look::next();
             case 16:
@@ -396,6 +401,7 @@ module Test {
             case 51:
                 if (App::chat == was) { return; }
                 try Look::check(try App::chat.sort == SORT_THREAD && try App::chat.parent == was.id, "a new thread is open");
+                try Look::check(try Look::shows(" / 🧵 plans for it"), "and named above");
                 try Look::tap(Keys::ESCAPE, 0);
                 try Look::press("K", 0);
                 try Look::next();

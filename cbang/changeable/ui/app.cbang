@@ -249,9 +249,9 @@ module App {
         try Screen::short_text(0, col, words, 0, at, w, p);
     }
 
-    // A channel's name as it is shown: with # before it in a server.
+    // A channel's name as it is shown: in a server with a sign before it.
     pub int title(Channel@ c, byte[] dst, int at, int limit) {
-        if (alive(try c.guild) && try c.sort != SORT_VOICE && try c.sort != SORT_CATEGORY) { try dst[at] = '#'; at++; }
+        if (alive(try c.guild) && try c.sort != SORT_CATEGORY) { at = try Bytes::put(dst, at, try c.sort == SORT_THREAD ? "🧵 " : try c.sort == SORT_VOICE ? "🔊 " : "#"); }
         return try Model::channel_name(c, dst, at, limit);
     }
 

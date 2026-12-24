@@ -371,10 +371,10 @@ module Chat {
     pub bool cancel() { return try ChatKeys::spare(); }         // Ctrl-Q; whether there was anything to cancel
     pub bool busy() { return try ChatKeys::busy(); }            // a command is half typed, or something is selected
 
-    // A line among the messages that only we see.
+    // A line among the messages that only we see, as an answer to what we did: it comes into view.
     pub void say(const byte[] what, int n, Tone tone) {
         Channel@ c = App::chat;
-        if (!alive(c)) { fill(words, 0); try Bytes::move(words, 0, what, 0, n); try App::tell(words, tone); return; }
+        if (!alive(c) || pins) { fill(words, 0); try Bytes::move(words, 0, what, 0, n); try App::tell(words, tone); return; }
         long id = (utc_ms() - 1420070400000L) << 22;
         if (id <= last_note) { id = last_note + 1; }
         last_note = id;
@@ -390,6 +390,7 @@ module Chat {
         Message@ m = try Model::message_from(Lay::parts, Lay::raw, 1);
         try c.last = before;                                    // it is none of Discord's
         if (m != null) { try m.state = MESSAGE_NOTE; }
+        if (!following) { try to_bottom(); }
     }
 
     // Shows the pinned ones, or all again.

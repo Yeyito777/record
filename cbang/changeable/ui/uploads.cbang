@@ -124,7 +124,7 @@ module Uploads {
         try list[count] = u; count++;
         try measure(count - 1);
         try App::tell("", TONE_MUTED);
-        if (App::focus != FOCUS_PROMPT) { try Prompt::focus(false); }
+        if (App::focus != FOCUS_PROMPT || Prompt::mode != MODE_INSERT) { try Prompt::focus(false); }
         try App::redraw();
     }
 

@@ -512,6 +512,8 @@ module Test {
             print("a step of the cursor through 2000 messages took", (int)(cost * 100), "us");
             try Look::check(cost < 150, "a frame is quick among 2000 messages");
             try Look::check(Chat::up > 0, "the cursor takes the view along");
+            try Chat::say("an answer", 9, TONE_MUTED);
+            try Look::check(Chat::up == 0, "the answer to a command comes into view");
             try Look::done();
         }
     }
