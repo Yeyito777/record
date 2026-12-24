@@ -1,0 +1,73 @@
+// Values that are written, changed and removed at random, against a plain list of what they should be; and
+// runs that end at any moment, played by forgetting all and reading the files again.
+module Test {
+    const int NAMES = 300;
+    int good; int bad; int round; pub int s;
+    byte want[NAMES][600]; int size[NAMES]; byte some[600];         // as they are now, -1 for none
+    byte held[NAMES][600]; int held_size[NAMES];                    // as they were when last saved
+    int saves;
+
+    void check(bool right, const byte[] what) { if (right) { good++; } else { bad++; print("WRONG:", what, "in round", round); } }
+    void name(int i, byte[] dst) { fill(dst, 0); try Bytes::put_number(dst, try Bytes::put(dst, 0, i % 2 == 0 ? "session.49-" : "prekey."), i); }
+    int pick(int n) { return (rand() >> 4) % n catch 0; }
+
+    void shake(int many) {
+        byte who[24];
+        for (int j = 0; j < many; j++) {
+            int i = try pick(try pick(4) == 0 ? NAMES : 20);        // a few change much more often
+            try name(i, who);
+            if (try pick(5) == 0) { try Keep::remove(who); try size[i] = -1; continue; }
+            int n = try pick(600);
+            try System::random(some, 0, 600);
+            try copy(want[i], some); try size[i] = n;
+            try Keep::write(who, some, n);
+        }
+    }
+    bool all_there() {
+        byte who[24];
+        for (int i = 0; i < NAMES; i++) {
+            try name(i, who);
+            int n = try Keep::read(who, some);
+            if (n != try size[i] || (n > 0 && !try Bytes::same(some, 0, want[i], 0, n))) { return false; }
+        }
+        return true;
+    }
+    void remember() { for (int i = 0; i < NAMES; i++) { try copy(held[i], want[i]); try held_size[i] = try size[i]; } }
+    void back() { for (int i = 0; i < NAMES; i++) { try copy(want[i], held[i]); try size[i] = try held_size[i]; } }
+
+    pub void step() {
+        try Keep::step();
+        if (s == 0) {
+            try Keep::forget();
+            for (int i = 0; i < NAMES; i++) { try size[i] = -1; }
+            try check(try all_there(), "empty"); s = 1; return;
+        }
+        if (s == 1) {
+            try shake(1 + try pick(6)); saves++;
+            try Keep::save(); try remember();
+            if (saves % 97 != 0) { return; }
+            try check(try all_there(), "all is as written");
+            s = 2;
+        }
+        else if (s == 2) {
+            if (!try Keep::saved()) { return; }
+            round++;
+            bool cut = round % 3 == 0;                              // the last save did not reach the disk whole
+            if (cut) { try shake(5); try Keep::save(); }
+            else { try shake(5); }                                  // changes not saved are as if never made
+            s = cut ? 3 : 4;
+        }
+        else if (s == 3) { if (try Keep::saved()) { try Keep::spoil(); s = 4; } }
+        else if (s == 4) {
+            try back();
+            try Keep::again_from_disk();
+            try check(try all_there(), "all is there after it was read again");
+            int files = try Keep::files();
+            try check(files > 0 && files <= 202, "the files stay few");
+            s = 1;
+            if (round == 24) { print("keep:", good, "right,", bad, "wrong"); quit(); }
+        }
+    }
+}
+void init() { }
+void tick() { Test::step() catch (e) { print("keep: stopped", e, "stage", Test::s); quit(); } }

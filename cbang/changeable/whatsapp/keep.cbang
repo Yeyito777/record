@@ -1,0 +1,227 @@
+// What is remembered of the WhatsApp account from one run to the next: values by name, all in memory too.
+//
+//     int n = try Keep::read("session.4917.3", dst);       // -1: there is none
+//     try Keep::write("session.4917.3", src, n);
+//     try Keep::remove("prekey.17");
+//     try Keep::save();
+//
+// What was written and removed since the last `save` reaches the disk together or not at all: a session and
+// the prekey it has used up cannot come apart. Wire calls `save` before anything goes out, and lets it go once
+// `saved` says that the disk has it, so nobody else needs to.
+//
+// Each save is a file of its own, wa/1, wa/2 and so on: what is in a later one goes before what is in an earlier.
+// So that they do not become many, a save takes along what still counts of the oldest file, and says in itself
+// that this one is needed no more. It is removed a minute later, when the system has surely put the new one on
+// the disk. One that was cut short does not end in its sum, and counts for nothing.
+struct Kept {
+    long hash;
+    int name; int body;         // texts of Store
+    int file;                   // the newest that has it
+    bool changed;               // since the last save
+    bool gone;                  // removed, which is remembered while an older file may still have it
+    Kept@ next;                 // in its row of `heads`
+}
+
+module Keep {
+    const int MANY = 200;       // files, before the oldest goes into the next
+    Kept@ heads[4096];
+    Kept@ dirty[*];
+    int past; int past_at;      // the oldest file on the disk, which may be needed no more, and since when the last such is not
+    int first; int last;        // those that are needed
+    byte page[8000000];
+    bool loaded;
+    int waits;                  // the first file that is still on its way to the disk, 0 if they all have arrived
+    int again;                  // that failed: when to try again
+    pub bool failing;           // the disk does not take it
+
+    Kept@ find(const byte[] name, int n, bool make) {
+        long h = try Homes::hash(name, 0, n);
+        Kept@ k = try heads[(int)h & 4095];
+        byte have[128];
+        while (k != null) {
+            if (try k.hash == h && try Store::size(k.name) == n) {
+                try Store::get(k.name, have, 0, 128);
+                if (try Bytes::same(have, 0, name, 0, n)) { return k; }
+            }
+            k = try k.next;
+        }
+        if (!make) { return null; }
+        if (n < 1 || n > 128) { fail BadName; }
+        k = try new Kept;
+        try k.hash = h; try k.name = try Store::put(name, 0, n);
+        try k.next = try heads[(int)h & 4095]; try heads[(int)h & 4095] = k;
+        return k;
+    }
+
+    void lose(Kept@ k) {
+        int row = (int)(try k.hash) & 4095;
+        Kept@ at = try heads[row];
+        if (at == k) { try heads[row] = try k.next; }
+        else { while (try at.next != k) { at = try at.next; } try at.next = try k.next; }
+        try Store::drop(k.name); try Store::drop(k.body);
+        try free k;
+    }
+
+    pub int size(const byte[] name) { try load(); Kept@ k = try find(name, try Bytes::length(name), false); return k == null || try k.gone ? -1 : try Store::size(k.body); }
+    pub int read(const byte[] name, byte[] dst) {
+        int n = try size(name);
+        if (n > len(dst)) { fail TooBig; }
+        if (n > 0) { try Store::get(try (try find(name, try Bytes::length(name), false)).body, dst, 0, n); }
+        return n;
+    }
+    pub void write(const byte[] name, const byte[] src, int n) {
+        if (n < 0 || n > 4000000) { fail TooBig; }
+        try load();
+        Kept@ k = try find(name, try Bytes::length(name), true);
+        int was = try k.body;
+        try k.body = try Store::put(src, 0, n); try k.gone = false;
+        try Store::drop(was);
+        try change(k);
+    }
+    pub void remove(const byte[] name) {
+        try load();
+        Kept@ k = try find(name, try Bytes::length(name), false);
+        if (k == null || try k.gone) { return; }
+        try Store::drop(k.body); try k.body = 0; try k.gone = true;
+        try change(k);
+    }
+    void change(Kept@ k) { if (!try k.changed) { try k.changed = true; try push(dirty, k); } }
+
+    int path(byte[] dst, int file) { fill(dst, 0); return try Bytes::put_number(dst, try Bytes::put(dst, 0, "wa/"), file); }
+
+    // Of the first n bytes of the page, in fours.
+    long sum(int n) {
+        long h = n;
+        while ((n & 3) != 0) { try page[n] = 0; n++; }
+        for (int i = 0; i < n; i += 4) { h = (h ^ try get_int(page, i)) * 0x9e3779b97f4a7c15L; h = h ^ (h >> 29 & 0x7ffffffffL); }
+        return h;
+    }
+
+    // Puts one value at `at` of the page, and returns where it ends; -1 if there is no room.
+    int place(Kept@ k, int at) {
+        int n = try Store::size(k.name); int m = try Store::size(k.body);
+        if (at + n + m + 9 + 12 > len(page)) { return -1; }
+        try put_int(page, at, n); try put_int(page, at + 4, m); try page[at + 8] = try k.gone ? (byte)1 : (byte)0;
+        try k.file = last; try k.changed = false;
+        at = try Store::get(k.name, page, at + 9, at + 9 + n);
+        return try Store::get(k.body, page, at, at + m);
+    }
+
+    pub void save() {
+        int i = 0;
+        while (i < len(dirty)) {
+            last++;
+            int at = 8;
+            while (i < len(dirty)) {
+                int end = try place(try dirty[i], at);
+                if (end < 0) { break; }
+                at = end; i++;
+            }
+            int was = 0;
+            while (i == len(dirty) && last - first >= MANY && was != first) { was = first; at = try fold(at); }
+            try put_int(page, 0, 0x314b6364); try put_int(page, 4, first);
+            long h = try sum(at);
+            try put_int(page, at, (int)h); try put_int(page, at + 4, (int)(h >> 32));
+            byte name[24]; try path(name, last);
+            if (waits == 0) { waits = last; }
+            file_write_later(name, page, at + 8) catch { failing = true; }
+        }
+        try resize(dirty, 0);
+    }
+
+    // What still counts of the oldest file goes along. That something is gone need not be said any longer: no file is older.
+    int fold(int at) {
+        for (Kept@ k in Kept) {
+            if (try k.file != first) { continue; }
+            if (try k.gone) { try lose(k); continue; }
+            int end = try place(k, at);
+            if (end < 0) { return at; }
+            at = end;
+        }
+        first++; past_at = time_ms();
+        return at;
+    }
+
+    // Whether the disk has all of it.
+    pub bool saved() { return waits == 0 && len(dirty) == 0; }
+
+    // Each tick.
+    pub void step() {
+        if (waits != 0 && !failing) {
+            int left = file_writes_left() catch { failing = true; }
+            if (!failing && left == 0) { waits = 0; }
+        }
+        if (failing && again == 0) { again = time_ms() + 2000; }
+        if (failing && time_ms() >= again) {                // all that is in those files goes into a new one
+            failing = false; again = 0;
+            for (Kept@ k in Kept) { if (try k.file >= waits) { try change(k); } }
+            try save();
+        }
+        if (waits == 0 && past < first && time_ms() - past_at > 60000) {
+            byte name[24]; try path(name, past);
+            file_remove(name) catch { }
+            past++;
+        }
+    }
+
+    // The files there are, by number: the oldest and the newest.
+    void look() {
+        int n = file_names(page);
+        if (n > len(page)) { fail TooBig; }
+        for (int i = 0; i < n; i++) {
+            int end = i;
+            while (end < n && try page[end] != '\n') { end++; }
+            int number = 0; bool ours = end - i > 3 && end - i < 13 && try Bytes::same(page, i, "wa/", 0, 3);
+            for (int j = i + 3; j < end && ours; j++) { int c = try page[j]; ours = c >= '0' && c <= '9'; number = number * 10 + c - '0'; }
+            if (ours) { if (past == 0 || number < past) { past = number; } if (number > last) { last = number; } }
+            i = end;
+        }
+    }
+
+    // One file into the page: where what it says ends, 0 if it is not there or not whole.
+    int fetch(int file) {
+        byte name[24]; try path(name, file);
+        int n = file_read(name, page) catch 0;
+        if (n < 16 || try get_int(page, 0) != 0x314b6364) { return 0; }
+        long want = try get_int(page, n - 8) & 0xffffffffL | (long)(try get_int(page, n - 4)) << 32;
+        return want == try sum(n - 8) ? n - 8 : 0;
+    }
+
+    void load() {
+        if (loaded) { return; }
+        loaded = true;
+        try look();
+        first = last + 1; past_at = time_ms();
+        if (past == 0) { past = first; }
+        for (int f = last; f >= past; f--) { if (try fetch(f) > 0) { first = try get_int(page, 4); break; } }
+        for (int f = first; f <= last; f++) {
+            int end = try fetch(f); int at = 8;
+            while (at < end) {
+                int n = try get_int(page, at); int m = try get_int(page, at + 4);
+                byte name[128];
+                copy(name, 0, page, at + 9, n);
+                Kept@ k = try find(name, n, true);
+                try Store::drop(k.body);
+                try k.body = try Store::put(page, at + 9 + n, m); try k.file = f; try k.gone = try page[at + 8] == 1;
+                at += 9 + n + m;
+            }
+        }
+    }
+
+    // Everything, at logging out.
+    pub void forget() {
+        try load();
+        for (Kept@ k in Kept) { try lose(k); }
+        try resize(dirty, 0);
+        for (int f = past; f <= last; f++) { byte name[24]; try path(name, f); file_remove(name) catch { } }
+        first = last + 1; past = first; waits = 0; failing = false; again = 0;
+    }
+
+    // For its test: as if dc had been started again, and as if the last file had been cut short.
+    pub void again_from_disk() {
+        for (Kept@ k in Kept) { try lose(k); }
+        try resize(dirty, 0); loaded = false; past = 0; last = 0; waits = 0;
+    }
+    pub void spoil() { byte name[24]; try path(name, last); int n = try file_read(name, page); try file_write(name, page, n - 1 - n / 3); }
+    pub int files() { return last - first + 1; }
+}

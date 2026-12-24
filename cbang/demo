@@ -24,7 +24,7 @@ fi
 [ -z "$DC_DEMO_NAME" ] || d="${XDG_CACHE_HOME:-$HOME/.cache}/dc-cbang-demo/$DC_DEMO_NAME"
 a="$d/changeable/assets"
 mkdir -p "$a" "$d/data" "$d/config"
-for each in main.cbang lib discord ui; do ln -sfn "$here/changeable/$each" "$d/changeable/$each"; done
+for each in main.cbang lib discord whatsapp ui; do ln -sfn "$here/changeable/$each" "$d/changeable/$each"; done
 for each in "$here"/changeable/assets/*; do case "$each" in */roots.bin) ;; *) ln -sfn "$each" "$a/" ;; esac; done
 rm -f "$a/ready" "$a/truth.txt"
 "$here/tests/discord/serve" "$a" >"$d/serve.txt" 2>&1 &

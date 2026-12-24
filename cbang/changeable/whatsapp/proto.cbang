@@ -1,0 +1,115 @@
+// Protocol buffers, as WhatsApp writes nearly everything. Fields go by their numbers, which are in
+// WAProto.proto of baileys (../node_modules/@whiskeysockets/baileys/WAProto).
+//
+// Written into one long buffer that is used as a stack, in the order of their numbers, as others do:
+//
+//     int from = Proto::n;
+//     try Proto::number(1, 5); try Proto::text(2, "words"); try Proto::bytes(3, key, 0, 32);
+//     int at = try Proto::open(4); ...; try Proto::close(at);          // a message in the message
+//     ... Proto::b[from .. Proto::n) ...
+//     Proto::n = from;                                                  // and it is gone
+//
+// Read from any array, where it is:
+//
+//     Field m = try Proto::whole(at, n);
+//     Field f = try Proto::field(src, m, 3);           // the bytes src[f.at .. f.at + f.n), or f.value. f.id is 0 if it is not there
+//     Field g = try Proto::field(src, f, 1);           // in the message that f is. In none, there is none
+//     for (Field f = try Proto::first(src, m); f.id != 0; f = try Proto::next(src, f)) { ... }
+//
+// BadProto if it is no such message.
+struct Field {
+    int id; int kind;           // kind: 0 a number, 1 eight bytes, 2 bytes, 5 four bytes
+    long value;                 // the number; for eight and four bytes, their bits
+    int at; int n;
+    int end;                    // of the message it is in
+}
+
+error BadProto;
+
+module Proto {
+    pub byte b[8000000];
+    pub int n;
+
+    pub void varint(long v) {
+        while ((v & ~127L) != 0) { try b[n] = (byte)((int)v & 127 | 128); n++; v = v >> 7 & 0x1ffffffffffffffL; }
+        try b[n] = (byte)(int)v; n++;
+    }
+    pub void number(int id, long v) { try varint(id << 3); try varint(v); }
+    pub void flag(int id, bool on) { try number(id, on ? 1 : 0); }
+    pub void bytes(int id, const byte[] src, int from, int many) {
+        try varint(id << 3 | 2); try varint(many);
+        if (from < 0 || many < 0 || from + many > len(src) || n + many > len(b)) { fail OutOfBounds; }
+        copy(b, n, src, from, many); n += many;
+    }
+    pub void text(int id, const byte[] words) { try bytes(id, words, 0, try Bytes::length(words)); }
+    pub void four(int id, int v) { try varint(id << 3 | 5); try put_int(b, n, v); n += 4; }
+    pub void eight(int id, long v) { try varint(id << 3 | 1); try put_int(b, n, (int)v); try put_int(b, n + 4, (int)(v >> 32)); n += 8; }
+    pub void packed(int id, const int[] list, int many) { int at = try open(id); for (int i = 0; i < many; i++) { try varint(try list[i]); } try close(at); }
+
+    pub int open(int id) { try varint(id << 3 | 2); return n; }
+    pub void close(int from) {
+        int many = n - from; int k = 1;
+        while ((many >> 7 * k) != 0) { k++; }
+        if (n + k > len(b)) { fail OutOfBounds; }
+        copy(b, from + k, b, from, many);
+        n = from; try varint(many); n += many;
+    }
+
+    pub Field whole(int at, int many) { Field f; f.id = -1; f.kind = 2; f.at = at; f.n = many; f.end = at + many; return f; }
+
+    pub Field first(const byte[] src, Field m) {
+        Field f; f.kind = 2;
+        if (m.id == 0) { return f; }
+        if (m.kind != 2) { fail BadProto; }
+        f.at = m.at; f.end = m.at + m.n;
+        return try next(src, f);
+    }
+
+    // A number alone: its value, and in `at` where it ends.
+    pub Field varint_at(const byte[] src, int at, int end) {
+        Field f; f.end = end;
+        for (int by = 0; by < 70; by += 7) {
+            if (at >= end) { fail BadProto; }
+            int c = try src[at]; at++;
+            f.value = f.value | (long)(c & 127) << by;
+            if (c < 128) { f.at = at; return f; }
+        }
+        fail BadProto;
+    }
+
+    pub Field next(const byte[] src, Field f) {
+        int at = f.at + f.n; int end = f.end;
+        Field none;
+        if (at >= end) { return none; }
+        Field g = try varint_at(src, at, end);
+        g.id = (int)(g.value >> 3); g.kind = (int)g.value & 7;
+        if (g.id <= 0) { fail BadProto; }
+        if (g.kind == 0) { Field v = try varint_at(src, g.at, end); g.value = v.value; g.at = v.at; }
+        else if (g.kind == 2) {
+            Field v = try varint_at(src, g.at, end);
+            if (v.value < 0 || v.value > end - v.at) { fail BadProto; }
+            g.at = v.at; g.n = (int)v.value; g.value = 0;
+        }
+        else if (g.kind == 1 || g.kind == 5) {
+            g.n = g.kind == 1 ? 8 : 4;
+            if (g.n > end - g.at) { fail BadProto; }
+            g.value = try get_int(src, g.at);
+            if (g.kind == 1) { g.value = g.value & 0xffffffffL | (long)(try get_int(src, g.at + 4)) << 32; }
+        }
+        else { fail BadProto; }
+        return g;
+    }
+
+    pub Field field(const byte[] src, Field m, int id) {
+        Field found;
+        for (Field f = try first(src, m); f.id != 0; f = try next(src, f)) { if (f.id == id) { found = f; } }
+        return found;
+    }
+
+    // Copies its bytes, and returns where they end.
+    pub int take(const byte[] src, Field f, byte[] dst, int at) {
+        if (f.n > len(dst) - at) { fail BadProto; }
+        copy(dst, at, src, f.at, f.n);
+        return at + f.n;
+    }
+}
