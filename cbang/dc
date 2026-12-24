@@ -4,4 +4,8 @@
 [ "$1" != --look ] || export DC_LOOK=1
 umask 077        # what it keeps includes how to log in
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+# after a change it is compiled first, which takes a while
+{ sleep 0.5; echo "Building…"; } & says=$!
+built=$("$here/tools/cbang" build "$here" 2>&1) || { kill $says 2>/dev/null; echo "$built"; exit 1; }
+kill $says 2>/dev/null
 DC_ZONE="$("$here/tools/zone")" DC_CLOCK="$("$here/tools/clock")" DC_DATA="$here/data" exec "$here/tools/cbang" --terminal --allow files,pty,microphone "$here" -- "${XDG_CONFIG_HOME:-$HOME/.config}/record"
