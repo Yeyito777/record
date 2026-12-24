@@ -1,0 +1,339 @@
+// App state: what the devices of an account tell each other of chats and contacts (names, archived, muted, pinned,
+// read). It is five collections; each is a table that patches change, and a sum over the whole table (LTHash)
+// shows that nobody has left anything out.
+//
+//     try AppState::add_key(id, nid, src, at, n);      the AppStateSyncKeyData the phone has shared; the last one is what we write with
+//     int v = try AppState::version(name);             what we have of a collection, for the question to the server. 0: nothing, so ask for a snapshot
+//
+//     try AppState::snapshot(name, src, from, n);      a SyncdSnapshot, or
+//     try AppState::patch(name, src, from, n, v);      a SyncdPatch; v is its version if it does not say
+//     while (try AppState::next()) { ... }             one change each: in AppState::text stands its index (JSON, as `index` says) and
+//                                                      its SyncActionValue (`action`); `removed`: it is no longer so. Some hundred a tick
+//     try AppState::finish();                          only now is anything kept. `doubtful`: the sum is wrong, something is missing
+//
+// A patch whose changes were too many has them in a file of their own: `patch` then returns true, `outside` is where
+// in AppState::held its ExternalBlobReference stands, and what is in that file goes to `more` before `next`.
+//
+//     int n = try AppState::encode(name, set, index, src, from, n, version, dst, at);     a patch with one change of ours
+//     try AppState::finish();                                                             once the server has taken it
+//
+// NoSyncKey: it is made with a key we have not got; its id is AppState::missing[0..nmissing). BadMac: it is not
+// genuine; that patch is passed over. One thing at a time: a new one forgets what the last had begun.
+
+struct SyncEntry { byte index[32]; byte value[32]; int next; bool gone; }
+
+struct SyncKeys { byte id[64]; int nid; byte index[32]; byte cipher[32]; byte value[32]; byte snapshot[32]; byte patch[32]; }
+
+error NoSyncKey;
+
+module AppState {
+    pub byte held[16000000]; int nheld;         // what is being read: the patch, and its file
+    pub byte text[2000000];
+    pub Field index; pub Field action; pub bool removed; pub bool doubtful;
+    pub Field outside;
+    pub byte missing[64]; pub int nmissing;
+
+    byte name[64]; int number;                  // which collection, and its version
+    byte sum[128];
+    SyncEntry entries[*]; int first[4096];      // by the lowest bits of the index, each a place + 1
+    bool changed[64];                           // the parts of the table that Keep has otherwise
+    bool whole;                                 // a snapshot: nothing of what was counts
+    Field main; Field at; bool in_file;         // where `next` is
+    SyncKeys keys;                              // of the key used last
+    byte want[32]; byte want_key[64]; int nwant_key; bool sure;       // the MAC the table must have in the end, and by which key
+
+    // Keys.
+    void key_name(const byte[] id, int from, int n, byte[] dst) {
+        if (n < 1 || n > 48) { fail BadProto; }
+        fill(dst, 0);
+        int to = try Bytes::put(dst, 0, "synckey.");
+        for (int i = 0; i < n; i++) {
+            int c = try id[from + i];
+            try dst[to + 2 * i] = "0123456789abcdef"[c >> 4]; try dst[to + 2 * i + 1] = "0123456789abcdef"[c & 15];
+        }
+    }
+
+    pub void add_key(const byte[] id, int id_at, int nid, const byte[] src, int from, int n) {
+        byte called[128]; byte b[1024];
+        if (n < 1 || n > len(b)) { fail BadProto; }
+        try key_name(id, id_at, nid, called);
+        try Bytes::move(b, 0, src, from, n);
+        try Keep::write(called, b, n);
+        try Bytes::move(b, 0, id, id_at, nid);
+        try Keep::write("synckey", b, nid);
+    }
+
+    void use_key(const byte[] id, int from, int n) {
+        if (n == keys.nid && n > 0 && try Bytes::same(id, from, keys.id, 0, n)) { return; }
+        byte called[128]; byte b[1024];
+        try key_name(id, from, n, called);
+        int have = try Keep::read(called, b);
+        if (have < 0) { nmissing = n; try Bytes::move(missing, 0, id, from, n); fail NoSyncKey; }
+        Field data = try Proto::field(b, try Proto::whole(0, have), 1);
+        if (data.n == 0 || data.n > 256) { fail BadProto; }
+        byte key[256]; byte all[160]; byte none[32];
+        copy(key, 0, b, data.at, data.n);
+        try Hmac::hkdf(none, 32, key, data.n, "WhatsApp Mutation Keys", all, 160);
+        copy(keys.index, 0, all, 0, 32); copy(keys.cipher, 0, all, 32, 32); copy(keys.value, 0, all, 64, 32);
+        copy(keys.snapshot, 0, all, 96, 32); copy(keys.patch, 0, all, 128, 32);
+        try Bytes::move(keys.id, 0, id, from, n); keys.nid = n;
+    }
+
+    // The table. In Keep it is 64 values, by the highest bits of the index, so that a patch writes only a few of them.
+    void part_name(int part, byte[] dst) {
+        fill(dst, 0);
+        int to = try Bytes::put(dst, try Bytes::put(dst, 0, "sync."), name);
+        if (part >= 0) { try dst[to] = '.'; try Bytes::put_number(dst, to + 1, part); }
+    }
+
+    pub int version(const byte[] collection) {
+        byte called[128]; byte head[140];
+        fill(name, 0); try Bytes::put(name, 0, collection);
+        try part_name(-1, called);
+        return try Keep::read(called, head) == 132 ? try get_int(head, 0) : 0;
+    }
+
+    void begin(const byte[] collection, bool fresh) {
+        number = try version(collection);
+        whole = fresh || number == 0;
+        fill(sum, 0); fill(first, 0); fill(changed, false);
+        try resize(entries, 0);
+        nheld = 0; doubtful = false; sure = false; in_file = false;
+        keys.nid = 0;                                       // it may have been shared again
+        Field none; at = none; outside = none; main = none;
+        if (whole) { return; }
+        byte called[128]; byte head[140];
+        try part_name(-1, called);
+        try Keep::read(called, head);
+        copy(sum, 0, head, 4, 128);
+        for (int p = 0; p < 64; p++) {
+            try part_name(p, called);
+            int n = try Keep::read(called, text);
+            for (int i = 0; i + 64 <= n; i += 64) {
+                SyncEntry e; copy(e.index, 0, text, i, 32); copy(e.value, 0, text, i + 32, 32);
+                try insert(e);
+            }
+        }
+    }
+    int row(const byte[] mac) { return try mac[0] | (try mac[1] & 15) << 8; }
+    void insert(SyncEntry e) { int r = try row(e.index); e.next = try first[r]; try push(entries, e); try first[r] = len(entries); }
+
+    // The sums are 64 numbers of 16 bits, each of its own.
+    void count(const byte[] mac, int sign) {
+        byte more[128]; byte none[32];
+        try Hmac::hkdf(none, 32, mac, 32, "WhatsApp Patch Integrity", more, 128);
+        for (int i = 0; i < 128; i += 2) { try put_short(sum, i, (try get_short(sum, i) + sign * try get_short(more, i)) & 0xffff); }
+    }
+
+    void change(const byte[] mac, const byte[] value, bool gone) {
+        int i = try first[try row(mac)]; SyncEntry was;
+        while (i != 0) {
+            was = try entries[i - 1];
+            if (try Bytes::same(was.index, 0, mac, 0, 32)) { break; }
+            i = was.next;
+        }
+        try changed[try mac[0] >> 2] = true;
+        if (i == 0) {
+            if (gone) { return; }                           // the sum will tell
+            SyncEntry e; copy(e.index, mac); copy(e.value, value);
+            try insert(e);
+        } else {
+            if (!was.gone) { try count(was.value, -1); }
+            try entries[i - 1].gone = gone; try copy(entries[i - 1].value, value);
+        }
+        if (!gone) { try count(value, 1); }
+    }
+
+    // The MACs.
+    void value_mac(bool gone, const byte[] id, int id_at, int nid, const byte[] src, int from, int n, byte[] mac) {
+        byte op[1]; byte size[8]; byte long_mac[64];
+        op[0] = (byte)(gone ? 2 : 1); size[7] = (byte)(nid + 1);
+        Mac m = try Hmac::add(try Hmac::start(SHA512, keys.value, 32), op, 0, 1);
+        m = try Hmac::add(try Hmac::add(m, id, id_at, nid), src, from, n);
+        try Hmac::finish(try Hmac::add(m, size, 0, 8), long_mac, 0);
+        copy(mac, 0, long_mac, 0, 32);
+    }
+    Mac add_end(Mac m, int v) {
+        byte eight[8];
+        try Bytes::put16(eight, 4, v >> 16); try Bytes::put16(eight, 6, v);
+        return try Hmac::add(try Hmac::add(m, eight, 0, 8), name, 0, try Bytes::length(name));
+    }
+    void table_mac(byte[] mac) {
+        Mac m = try Hmac::add(try Hmac::start(SHA256, keys.snapshot, 32), sum, 0, 128);
+        try Hmac::finish(try add_end(m, number), mac, 0);
+    }
+    void take_mac(Field mac, Field key) {
+        Field id = try Proto::field(held, key, 1);
+        if (mac.n != 32 || id.n < 1 || id.n > 48) { fail BadProto; }
+        copy(want, 0, held, mac.at, 32);
+        copy(want_key, 0, held, id.at, id.n); nwant_key = id.n;
+        sure = true;
+        try use_key(want_key, 0, nwant_key);                // if we have not got it, say so now
+    }
+
+    void hold(const byte[] src, int from, int n) {
+        if (n < 0 || from < 0 || from + n > len(src) || n > len(held) - nheld) { fail TooBig; }
+        copy(held, nheld, src, from, n);
+        nheld += n;
+    }
+
+    pub void snapshot(const byte[] collection, const byte[] src, int from, int n) {
+        try begin(collection, true);
+        try hold(src, from, n);
+        main = try Proto::whole(0, n);
+        number = (int)(try Proto::field(held, try Proto::field(held, main, 1), 1)).value;
+        try take_mac(try Proto::field(held, main, 3), try Proto::field(held, main, 4));
+        at = try Proto::first(held, main);
+    }
+
+    pub bool patch(const byte[] collection, const byte[] src, int from, int n, int v) {
+        try begin(collection, false);
+        try hold(src, from, n);
+        main = try Proto::whole(0, n);
+        Field says = try Proto::field(held, try Proto::field(held, main, 1), 1);
+        number = says.id != 0 ? (int)says.value : v;
+        try take_mac(try Proto::field(held, main, 4), try Proto::field(held, main, 6));
+        outside = try Proto::field(held, main, 3);
+        if (outside.id == 0) { try check_patch(); }
+        return outside.id != 0;
+    }
+
+    // The SyncdMutations of the file, decrypted.
+    pub void more(const byte[] src, int from, int n) { try hold(src, from, n); try check_patch(); }
+
+    Mac add_values(Mac m, Field list, int id) {
+        for (Field f = try Proto::first(held, list); f.id != 0; f = try Proto::next(held, f)) {
+            if (f.id != id) { continue; }
+            Field blob = try Proto::field(held, try Proto::field(held, try Proto::field(held, f, 2), 2), 1);
+            if (blob.n < 32) { fail BadProto; }
+            m = try Hmac::add(m, held, blob.at + blob.n - 32, 32);
+        }
+        return m;
+    }
+
+    void check_patch() {
+        byte mac[32];
+        Mac m = try Hmac::add(try Hmac::start(SHA256, keys.patch, 32), want, 0, 32);
+        m = try add_values(m, main, 2);
+        if (nheld > main.n) { m = try add_values(m, try Proto::whole(main.n, nheld - main.n), 1); }
+        try Hmac::finish(try add_end(m, number), mac, 0);
+        Field says = try Proto::field(held, main, 5);
+        if (says.n != 32 || !(try Bytes::same(mac, 0, held, says.at, 32))) {
+            try write_head();                               // passed over, as the current client does, and not asked for again
+            fail BadMac;
+        }
+        at = try Proto::first(held, main);
+    }
+
+    // Changes that are not genuine or cannot be read are left out, and then the sum tells.
+    pub bool next() {
+        while (true) {
+            if (at.id == 0) {
+                if (in_file || nheld == main.n) { return false; }
+                in_file = true;
+                at = try Proto::first(held, try Proto::whole(main.n, nheld - main.n));
+                continue;
+            }
+            Field f = at; bool ok = false;
+            if (f.id == (in_file ? 1 : 2)) { ok = one(f) catch (e) { if (e == NoSyncKey || e == OutOfBudget) { fail e; } } }
+            at = try Proto::next(held, f);
+            if (ok) { return true; }
+        }
+        return false;
+    }
+
+    bool one(Field f) {
+        Field record = f; removed = false;
+        if (!whole) { removed = (try Proto::field(held, f, 1)).value == 1; record = try Proto::field(held, f, 2); }
+        Field mac = try Proto::field(held, try Proto::field(held, record, 1), 1);
+        Field blob = try Proto::field(held, try Proto::field(held, record, 2), 1);
+        Field id = try Proto::field(held, try Proto::field(held, record, 3), 1);
+        if (mac.n != 32 || blob.n < 64 || id.n < 1) { return false; }
+        try use_key(held, id.at, id.n);
+        byte right[32]; byte value[32]; byte place[32]; byte iv[16];
+        copy(value, 0, held, blob.at + blob.n - 32, 32);
+        try value_mac(removed, held, id.at, id.n, held, blob.at, blob.n - 32, right);
+        if (!(try Bytes::same(right, 0, value, 0, 32))) { return false; }
+        copy(iv, 0, held, blob.at, 16);
+        int n = try Aes::open(try Aes::key(keys.cipher, 0, 32), iv, held, blob.at + 16, blob.n - 48, text, 0);
+        Field all = try Proto::whole(0, n);
+        index = try Proto::field(text, all, 1); action = try Proto::field(text, all, 2);
+        try Hmac::of(keys.index, 32, text, index.at, index.n, right, 0);
+        if (!(try Bytes::same(right, 0, held, mac.at, 32))) { return false; }
+        copy(place, 0, held, mac.at, 32);
+        try change(place, value, removed);
+        return true;
+    }
+
+    void write_head() {
+        byte called[128]; byte head[132];
+        try put_int(head, 0, number); copy(head, 4, sum, 0, 128);
+        try part_name(-1, called);
+        try Keep::write(called, head, 132);
+    }
+
+    pub void finish() {
+        if (sure) {
+            byte mac[32];
+            try use_key(want_key, 0, nwant_key);
+            try table_mac(mac);
+            doubtful = !(try Bytes::same(mac, 0, want, 0, 32));
+        }
+        byte called[128];
+        for (int p = 0; p < 64; p++) {
+            if (!whole && !(try changed[p])) { continue; }
+            int n = 0;
+            for (int low = 0; low < 4 * 16; low++) {        // the rows whose first byte is p * 4 to p * 4 + 3
+                int i = try first[p * 4 + (low & 3) | (low >> 2) << 8];
+                while (i != 0) {
+                    SyncEntry e = try entries[i - 1];
+                    if (!e.gone) {
+                        if (n + 64 > len(text)) { fail TooBig; }
+                        copy(text, n, e.index, 0, 32); copy(text, n + 32, e.value, 0, 32); n += 64;
+                    }
+                    i = e.next;
+                }
+            }
+            try part_name(p, called);
+            if (n > 0) { try Keep::write(called, text, n); } else { try Keep::remove(called); }
+        }
+        try write_head();
+    }
+
+    // `src` is the SyncActionValue, `says` how new this kind of action is.
+    pub int encode(const byte[] collection, bool set, const byte[] words, const byte[] src, int from, int n, int says, byte[] dst, int at_dst) {
+        byte id[64]; byte iv[16]; byte mac[32]; byte value[32]; byte table[32]; byte whole_mac[32];
+        int nid = try Keep::read("synckey", id);
+        if (nid < 1) { nmissing = 0; fail NoSyncKey; }
+        try begin(collection, false);
+        try use_key(id, 0, nid);
+        int here = Proto::n;
+        try Proto::text(1, words); try Proto::bytes(2, src, from, n); try Proto::bytes(3, src, 0, 0); try Proto::number(4, says);
+        try System::random(iv, 0, 16);
+        copy(text, 0, iv, 0, 16);
+        int size = 16 + try Aes::seal(try Aes::key(keys.cipher, 0, 32), iv, Proto::b, here, Proto::n - here, text, 16);
+        Proto::n = here;
+        try value_mac(!set, id, 0, nid, text, 0, size, value);
+        copy(text, size, value, 0, 32);
+        try Hmac::of(keys.index, 32, words, 0, try Bytes::length(words), mac, 0);
+        try change(mac, value, !set);
+        number++;
+        try table_mac(table);
+        Mac m = try Hmac::add(try Hmac::start(SHA256, keys.patch, 32), table, 0, 32);
+        try Hmac::finish(try add_end(try Hmac::add(m, value, 0, 32), number), whole_mac, 0);
+
+        int one = try Proto::open(2);
+        try Proto::number(1, set ? 0 : 1);
+        int record = try Proto::open(2);
+        int part = try Proto::open(1); try Proto::bytes(1, mac, 0, 32); try Proto::close(part);
+        part = try Proto::open(2); try Proto::bytes(1, text, 0, size + 32); try Proto::close(part);
+        part = try Proto::open(3); try Proto::bytes(1, id, 0, nid); try Proto::close(part);
+        try Proto::close(record); try Proto::close(one);
+        try Proto::bytes(4, table, 0, 32); try Proto::bytes(5, whole_mac, 0, 32);
+        part = try Proto::open(6); try Proto::bytes(1, id, 0, nid); try Proto::close(part);
+        size = Proto::n - here;
+        Proto::n = here;
+        if (copy(dst, at_dst, Proto::b, here, size) != size) { fail TooBig; }
+        return size;
+    }
+}

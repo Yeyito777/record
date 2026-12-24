@@ -1,0 +1,151 @@
+// WhatsApp's encryption, asked for by serve.ts, which is everybody else: baileys and libsignal. A question is its
+// length, one letter and its parts, each behind its length; the answer is the same, with an error's name in place of the letter's.
+module Test {
+    int line; byte held[16000000]; int nheld; byte some[60000];
+    byte queue[16000000]; int nqueue; int sent;
+    int part_at[40]; int part_n[40]; byte out[12000000]; byte jid[128]; byte jid2[128];
+    long slowest[128]; MediaFile@ file;
+
+    void text(int i, byte[] dst) { fill(dst, 0); try Bytes::move(dst, 0, held, try part_at[i], try part_n[i]); }
+    int number(int i) { return try get_int(held, try part_at[i]); }
+    void give(const byte[] src, int at, int n) { try put_int(queue, nqueue, n); try Bytes::move(queue, nqueue + 4, src, at, n); nqueue += 4 + n; }
+    void give_number(int v) { byte b[4]; try put_int(b, 0, v); try give(b, 0, 4); }
+
+    bool goes_on;           // the changes of a collection are read over several ticks
+    void changes() {
+        goes_on = true;
+        for (int each = 0; each < 200; each++) {
+            if (!(try AppState::next())) { goes_on = false; try AppState::finish(); try put_int(queue, nqueue_at + 9, AppState::doubtful ? 1 : 0); return; }
+            Field i = AppState::index; Field a = AppState::action;
+            try give_number(AppState::removed ? 1 : 0); try give(AppState::text, i.at, i.n); try give(AppState::text, a.at, a.n);
+        }
+    }
+
+    void one(int kind) {
+        int a = part_at[0]; int n = part_n[0];
+        if (kind == 'I') {
+            try Signal::ready();
+            try give_number(Signal::registration); try give(Signal::identity, 0, 32);
+            try give_number(Signal::signed_id); try give(Signal::signed_public, 0, 32); try give(Signal::signed_signature, 0, 64);
+        } else if (kind == 'P') {
+            int ticks = 1;
+            while (!(try Signal::make_prekeys(try number(0)))) { ticks++; }
+            try give_number(Signal::first_new); try give_number(Signal::next_id); try give_number(ticks);
+        } else if (kind == 'k') { try Signal::prekey_public(try number(0), out, 0); try give(out, 0, 32); }
+        else if (kind == 'u') { try Signal::uploaded(); }
+        else if (kind == 'O') { try give_number(try Signal::one_prekey()); }
+        else if (kind == 'S') { try Signal::sign(held, a, n, out, 0); try give(out, 0, 64); }
+        else if (kind == 'H') { try text(0, jid); try give_number(try Sessions::has(jid) ? 1 : 0); try give_number(try Sessions::registration(jid)); }
+        else if (kind == 'X') { try text(0, jid); try Sessions::drop(jid); }
+        else if (kind == 'B') {
+            Bundle b;
+            try text(0, jid); b.registration = try number(1); b.signed_id = try number(3); b.prekey = try number(6);
+            copy(b.identity, 0, held, part_at[2], 32); copy(b.signed_key, 0, held, part_at[4], 32);
+            copy(b.signature, 0, held, part_at[5], 64); copy(b.key, 0, held, part_at[7], 32);
+            try Sessions::begin(jid, b);
+        } else if (kind == 'E') {
+            try text(0, jid);
+            int m = try Sessions::encrypt(jid, held, part_at[1], part_n[1], out, 0);
+            try give_number(Sessions::first ? 1 : 0); try give(out, 0, m);
+        } else if (kind == 'D') {
+            try text(0, jid);
+            int m = try Sessions::decrypt(jid, try number(1) == 1, held, part_at[2], part_n[2], out, 5);
+            try give(out, 5, m);
+        } else if (kind == 'M') { try text(0, jid); try text(1, jid2); try give_number(try Signal::map(jid, jid2) ? 1 : 0); }
+        else if (kind == 'L') { try text(0, jid); int m = try Signal::lid_of(jid, out); try give(out, 0, m); m = try Signal::phone_of(jid, out); try give(out, 0, m); }
+        else if (kind == 'i') { try text(0, jid); try text(1, jid2); int m = try Groups::invite(jid, jid2, out, 0); try give(out, 0, m); }
+        else if (kind == 'e') { try text(0, jid); try text(1, jid2); int m = try Groups::encrypt(jid, jid2, held, part_at[2], part_n[2], out, 0); try give(out, 0, m); }
+        else if (kind == 'l') { try text(0, jid); try text(1, jid2); try Groups::learn(jid, jid2, held, part_at[2], part_n[2]); }
+        else if (kind == 'd') { try text(0, jid); try text(1, jid2); int m = try Groups::decrypt(jid, jid2, held, part_at[2], part_n[2], out, 0); try give(out, 0, m); }
+        else if (kind == 'a') { try AppState::add_key(held, a, n, held, part_at[1], part_n[1]); }
+        else if (kind == 'v') { try text(0, jid); try give_number(try AppState::version(jid)); }
+        else if (kind == 's') { try text(0, jid); try AppState::snapshot(jid, held, part_at[1], part_n[1]); try give_number(0); try changes(); }
+        else if (kind == 'p') {
+            try text(0, jid);
+            bool outside = try AppState::patch(jid, held, part_at[1], part_n[1], try number(2));
+            if (outside) { try AppState::more(held, part_at[3], part_n[3]); }
+            try give_number(0); try changes();
+        } else if (kind == 'x') {
+            try text(0, jid); try text(2, words);
+            int m = try AppState::encode(jid, try number(1) == 1, words, held, part_at[3], part_n[3], try number(4), out, 0);
+            try give(out, 0, m);
+        } else if (kind == 'f') { try AppState::finish(); }
+        else if (kind == 'm') { try text(0, words); file = part_n[1] == 0 ? try Media::make(words) : try Media::take(words, held, part_at[1]); try give(file.key, 0, 32); }
+        else if (kind == 'r') { int m = try Media::read(file, held, a, n, out, 3); try give(out, 3, m); }
+        else if (kind == 'w') { int m = try Media::write(file, held, a, n, out, 3); try give(out, 3, m); }
+        else if (kind == 'R' || kind == 'W') {
+            int m = kind == 'R' ? try Media::read_end(file, out, 0) : try Media::write_end(file, out, 0);
+            try give(out, 0, m); try give(file.sum, 0, 32); try give(file.sealed_sum, 0, 32); try give_number((int)(try file.size));
+        } else if (kind == 'q') { byte iv[12]; try text(1, words); int m = try Media::again_seal(held, a, words, out, iv); try give(out, 0, m); try give(iv, 0, 12); }
+        else if (kind == 'Q') { byte iv[12]; try text(1, words); copy(iv, 0, held, part_at[3], 12); int m = try Media::again_open(held, a, words, held, part_at[2], part_n[2], iv, out); try give(out, 0, m); }
+        else if (kind == 'K') { try Keep::save(); }
+        else if (kind == '!') { try Keep::again_from_disk(); try Signal::forget(); }
+        else if (kind == 'T') { byte b[128]; for (int i = 0; i < 128; i++) { if (try slowest[i] > 300) { b[0] = (byte)i; print("  at most", (int)(try slowest[i]), "us for", b); } } }
+        else {
+            int good = try number(0); int bad = try number(1);
+            print("signal:", good, "right,", bad, "wrong"); quit();
+        }
+    }
+    byte words[2000]; int nqueue_at;
+
+    void answer(int kind, int at, int n) {
+        int stack = Proto::n; long began = time_us();
+        if (goes_on) { try changes(); }
+        else { try ask_one(kind, at, n, stack); }
+        if (stack != Proto::n) { print("Proto is not as it was after", kind); quit(); }
+        began = time_us() - began;
+        if (began > try slowest[kind & 127]) { try slowest[kind & 127] = began; }
+        try put_int(queue, nqueue_at, nqueue - nqueue_at - 5);
+    }
+
+    void ask_one(int kind, int at, int n, int stack) {
+        fill(part_n, 0);
+        int end = at + n;
+        for (int i = 0; at < end; i++) { int m = try get_int(held, at); try part_at[i] = at + 4; try part_n[i] = m; at += 4 + m; }
+        nqueue_at = nqueue;
+        nqueue += 5; try queue[nqueue_at + 4] = 0;
+        one(kind) catch (e) {
+            nqueue = nqueue_at + 5; try queue[nqueue_at + 4] = 1;
+            Proto::n = stack; goes_on = false;
+            if (e == Repeated) { try give("Repeated", 0, 8); } else if (e == NoSession) { try give("NoSession", 0, 9); } else if (e == BadMac) { try give("BadMac", 0, 6); }
+            else if (e == NoPrekey) { try give("NoPrekey", 0, 8); } else if (e == BadSignature) { try give("BadSignature", 0, 12); } else if (e == TooFar) { try give("TooFar", 0, 6); }
+            else if (e == BadProto) { try give("BadProto", 0, 8); } else if (e == NoSyncKey) { try give("NoSyncKey", 0, 9); try give(AppState::missing, 0, AppState::nmissing); }
+            else if (e == BadVersion) { try give("BadVersion", 0, 10); } else if (e == BadPadding) { try give("BadPadding", 0, 10); } else if (e == BadTag) { try give("BadTag", 0, 6); } else if (e == BadKey) { try give("BadKey", 0, 6); }
+            else { print("question", kind, "ended with", e); try give("?", 0, 1); }
+        }
+    }
+
+    pub void begin() {
+        byte port[4];
+        try asset_read("port.bin", port);
+        line = try tcp_connect(try net_resolve("127.0.0.1", try get_int(port, 0)));
+        try Keep::forget();
+    }
+    pub void step() {
+        try Keep::step();
+        while (true) {
+            int n = try tcp_recv(line, some);
+            if (n <= 0) { break; }
+            copy(held, nheld, some, 0, n);
+            nheld += n;
+        }
+        if (nheld >= 5 && nheld >= 5 + try get_int(held, 0)) {
+            int n = try get_int(held, 0);
+            try answer(try held[4], 5, n);
+            if (goes_on) { return; }
+            nheld -= n + 5;
+            copy(held, 0, held, n + 5, nheld);
+        }
+        while (sent < nqueue) {
+            int m = nqueue - sent < 60000 ? nqueue - sent : 60000;
+            copy(some, 0, queue, sent, m);
+            int did = try tcp_send(line, some, m);
+            sent += did;
+            if (did < m) { break; }
+        }
+        if (sent == nqueue) { sent = 0; nqueue = 0; }
+    }
+}
+
+void init() { try Test::begin(); }
+void tick() { try Test::step(); }

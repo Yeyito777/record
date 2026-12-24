@@ -1,0 +1,229 @@
+// The encryption of groups: everybody has a key of their own for each group, and gives it to all others once, by
+// their sessions. After that a message is encrypted only once, and signed.
+//
+//     int n = try Groups::invite(group, me, dst, at);              what the others must be given (senderKeyDistributionMessage)
+//     int n = try Groups::encrypt(group, me, src, from, n, dst, at);          the "skmsg". Take the invitation first
+//     try Groups::learn(group, who, src, from, n);                 such an invitation of somebody
+//     int n = try Groups::decrypt(group, who, src, from, n, dst, at);
+//
+// `group`, `me` and `who` are jids; `me` is the one that the group knows us by. The errors are those of Sessions:
+// NoSession if we have not been given their key, BadSignature if it is not from them.
+
+struct GroupKey {                       // a key somebody has had in a group
+    int id; ChainKey chain;             // chain.their: what the signatures are checked with
+    byte secret[32]; bool ours;
+}
+
+module Groups {
+    const int OLD = 5; const int AHEAD = 2000;
+    GroupKey k; Skipped skips[*];
+    byte record[2000000]; int nrecord;
+    byte name[128];
+
+    void load(const byte[] group, Address who) {
+        byte words[128];
+        int n = try Bytes::put(words, 0, "sender.");
+        n = try Bytes::put(words, n, group);
+        try words[n] = '.';
+        try Signal::put_address(who, words, name);
+        nrecord = try Keep::read(name, record);
+        if (nrecord < 0) { nrecord = 0; }
+    }
+
+    void unpack(Field m) {
+        GroupKey fresh; k = fresh;
+        try resize(skips, 0);
+        for (Field f = try Proto::first(record, m); f.id != 0; f = try Proto::next(record, f)) {
+            switch (f.id) {
+                case 1: k.id = (int)f.value;
+                case 2: k.chain.next = (int)f.value;
+                case 3: copy(k.chain.key, 0, record, f.at, 32);
+                case 4: copy(k.chain.their, 0, record, f.at, 32);
+                case 5: copy(k.secret, 0, record, f.at, 32); k.ours = true;
+                case 6:
+                    int many = f.n / 36;
+                    try resize(skips, many);
+                    for (int i = 0; i < many; i++) {
+                        Skipped s; s.number = try get_int(record, f.at + 36 * i); copy(s.key, 0, record, f.at + 36 * i + 4, 32);
+                        try skips[i] = s;
+                    }
+            }
+        }
+    }
+
+    // Writes the record with `k` in place of the one at `was`, or as the newest if that is -1. Keys that
+    // somebody has begun again with another signature go.
+    void write(int was) {
+        int from = Proto::n; int many = 0; int i = 0;
+        for (Field f = try Proto::first(record, try Proto::whole(0, nrecord)); f.id != 0; f = try Proto::next(record, f)) { many++; }
+        for (Field f = try Proto::first(record, try Proto::whole(0, nrecord)); f.id != 0; f = try Proto::next(record, f)) {
+            i++;
+            if (f.at == was) { try pack(); continue; }
+            if (was < 0 && (i <= many + 1 - OLD || (int)(try Proto::field(record, f, 1)).value == k.id)) { continue; }
+            try Proto::bytes(1, record, f.at, f.n);
+        }
+        if (was < 0) { try pack(); }
+        nrecord = Proto::n - from;
+        copy(record, 0, Proto::b, from, nrecord);
+        Proto::n = from;
+        try Keep::write(name, record, nrecord);
+    }
+    void pack() {
+        int at = try Proto::open(1);
+        try Proto::number(1, k.id); try Proto::number(2, k.chain.next);
+        try Proto::bytes(3, k.chain.key, 0, 32); try Proto::bytes(4, k.chain.their, 0, 32);
+        if (k.ours) { try Proto::bytes(5, k.secret, 0, 32); }
+        int list = try Proto::open(6);
+        for (int i = 0; i < len(skips); i++) {
+            Skipped s = try skips[i];
+            try put_int(Proto::b, Proto::n, s.number);
+            if (copy(Proto::b, Proto::n + 4, s.key, 0, 32) != 32) { fail OutOfBounds; }
+            Proto::n += 36;
+        }
+        try Proto::close(list); try Proto::close(at);
+    }
+
+    // The key with this id, or the newest if that is -1.
+    Field find(int id) {
+        Field found;
+        for (Field f = try Proto::first(record, try Proto::whole(0, nrecord)); f.id != 0; f = try Proto::next(record, f)) {
+            if (id < 0 || (int)(try Proto::field(record, f, 1)).value == id) { found = f; }
+        }
+        if (found.id != 0) { try unpack(found); }
+        return found;
+    }
+
+    pub bool has(const byte[] group, const byte[] me) { try load(group, try Signal::address(me)); return nrecord > 0; }
+    pub void drop(const byte[] group, const byte[] me) { try load(group, try Signal::address(me)); try Keep::remove(name); }
+
+    Field mine(const byte[] group, const byte[] me) {
+        try load(group, try Signal::address(me));
+        Field f = try find(-1);
+        if (f.id != 0) { return f; }
+        GroupKey fresh; k = fresh;
+        try resize(skips, 0);
+        byte some[4];
+        try System::random(some, 0, 4);
+        k.id = try get_int(some, 0) & 0x7fffffff;
+        try System::random(k.chain.key, 0, 32);
+        byte secret[32]; byte public[32];
+        try X25519::pair(secret, public);
+        copy(k.secret, secret); copy(k.chain.their, public); k.ours = true;
+        try write(-1);
+        return try find(-1);
+    }
+
+    int out(int from, byte[] dst, int at) {
+        int n = Proto::n - from;
+        Proto::n = from;
+        if (copy(dst, at, Proto::b, from, n) != n) { fail TooBig; }
+        return n;
+    }
+
+    pub int invite(const byte[] group, const byte[] me, byte[] dst, int at) {
+        try mine(group, me);
+        int from = Proto::n;
+        byte named[33]; named[0] = 5; copy(named, 1, k.chain.their, 0, 32);
+        try Proto::b[from] = 0x33; Proto::n++;
+        try Proto::number(1, k.id); try Proto::number(2, k.chain.next);
+        try Proto::bytes(3, k.chain.key, 0, 32); try Proto::bytes(4, named, 0, 33);
+        return try out(from, dst, at);
+    }
+
+    void advance(byte[] made) {
+        byte one[] = { 1 }; byte two[] = { 2 }; byte was[32];
+        copy(was, k.chain.key);
+        try Hmac::of(was, 32, one, 0, 1, made, 0);
+        try Hmac::of(was, 32, two, 0, 1, k.chain.key, 0);
+        k.chain.next++;
+    }
+
+    // 16 bytes to begin with and 32 of key.
+    void message_keys(const byte[] made, byte[] iv, byte[] key) {
+        byte none[32]; byte both[48];
+        try Hmac::hkdf(none, 32, made, 32, "WhisperGroup", both, 48);
+        copy(iv, 0, both, 0, 16); copy(key, 0, both, 16, 32);
+    }
+
+    pub int encrypt(const byte[] group, const byte[] me, const byte[] src, int from, int n, byte[] dst, int at) {
+        Field was = try mine(group, me);
+        byte made[32]; byte iv[16]; byte key[32]; byte sig[64];
+        if (k.chain.next > 0) { try advance(made); }        // after the first message the library passes over every other number; so do we
+        int number = k.chain.next;
+        try advance(made);
+        try write(was.at);
+        try message_keys(made, iv, key);
+        int begin = Proto::n;
+        try Proto::b[begin] = 0x33; Proto::n++;
+        try Proto::number(1, k.id); try Proto::number(2, number);
+        try Padded::seal(3, key, iv, src, from, n);
+        try XEdDSA::sign(k.secret, Proto::b, begin, Proto::n - begin, sig, 0);
+        try Proto::b[Proto::n + 64] = 0;                    // there is room
+        copy(Proto::b, Proto::n, sig, 0, 64); Proto::n += 64;
+        return try out(begin, dst, at);
+    }
+
+    pub void learn(const byte[] group, const byte[] who, const byte[] src, int from, int n) {
+        if (n < 2) { fail BadProto; }
+        if (try src[from] >> 4 != 3) { fail BadVersion; }
+        Field m = try Proto::whole(from + 1, n - 1);
+        Field key = try Proto::field(src, m, 3); Field sign = try Proto::field(src, m, 4);
+        if (key.n != 32 || sign.n < 32 || sign.n > 33) { fail BadProto; }
+        int id = (int)(try Proto::field(src, m, 1)).value;
+        try load(group, try Signal::address(who));
+        // given again: what we have knows which messages it has seen, and which are missing
+        if ((try find(id)).id != 0 && try Bytes::same(k.chain.their, 0, src, sign.at + sign.n - 32, 32)) { return; }
+        GroupKey fresh; k = fresh;
+        try resize(skips, 0);
+        k.id = id; k.chain.next = (int)(try Proto::field(src, m, 2)).value;
+        copy(k.chain.key, 0, src, key.at, 32); copy(k.chain.their, 0, src, sign.at + sign.n - 32, 32);
+        try write(-1);
+    }
+
+    pub int decrypt(const byte[] group, const byte[] who, const byte[] src, int from, int n, byte[] dst, int at) {
+        if (n < 66) { fail BadProto; }
+        if (try src[from] >> 4 != 3) { fail BadVersion; }
+        Field m = try Proto::whole(from + 1, n - 65);
+        int id = (int)(try Proto::field(src, m, 1)).value;
+        Field number = try Proto::field(src, m, 2);
+        if (number.value < 0 || number.value > 0x7fffffffL) { fail BadProto; }
+        Address a = try Signal::address(who);
+        try load(group, a);
+        Field was = try find(id);
+        if (was.id == 0) {                                  // they may have given it by their other name
+            a = try Signal::other(a);
+            if (a.n != 0) { try load(group, a); was = try find(id); }
+            if (was.id == 0) { fail NoSession; }
+        }
+        if (!(try XEdDSA::verify(k.chain.their, 0, src, from, n - 64, src, from + n - 64))) { fail BadSignature; }
+        byte made[32]; byte iv[16]; byte key[32];
+        try key_for((int)number.value, made);
+        try message_keys(made, iv, key);
+        int size = try Padded::open(key, iv, src, try Proto::field(src, m, 3), dst, at);
+        try write(was.at);
+        return size;
+    }
+
+    void key_for(int number, byte[] made) {
+        if (number < k.chain.next) {
+            for (int i = 0; i < len(skips); i++) {
+                Skipped s = try skips[i];
+                if (s.number == number) { copy(made, s.key); try drop_skipped(i, 1); return; }
+            }
+            fail Repeated;
+        }
+        if (number - k.chain.next > AHEAD) { fail TooFar; }
+        while (k.chain.next < number) {
+            Skipped s; s.number = k.chain.next;
+            byte key[32];
+            try advance(key); copy(s.key, key);
+            try push(skips, s);
+        }
+        if (len(skips) > AHEAD) { try drop_skipped(0, len(skips) - AHEAD); }
+        try advance(made);
+    }
+    void drop_skipped(int i, int many) {
+        for (; i + many < len(skips); i++) { try skips[i] = try skips[i + many]; }
+        try resize(skips, len(skips) - many);
+    }
+}

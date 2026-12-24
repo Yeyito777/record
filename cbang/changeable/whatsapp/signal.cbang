@@ -1,0 +1,207 @@
+// WhatsApp's encryption between devices: who we are in it, and by which name others are known.
+// `signal_sessions` has the encryption with one device, `signal_groups` that of groups, `signal_sync` what
+// the account's devices tell each other (app state), `signal_media` pictures and files. None of it asks the
+// network for anything. All that must be remembered goes through Keep.
+//
+//     try Signal::ready();                         our keys, made the first time: `registration`, `identity`, `signed_*`
+//     if (try Signal::make_prekeys(812)) { ... }   a few each time it is called; then those from first_new to next_id - 1
+//                                                  can be sent, `prekey_public` gives them, and `uploaded` says they were
+//     int id = try Signal::one_prekey();           one for a retry receipt, which goes to nobody else
+//
+// Keys are 32 bytes everywhere here, without the 5 that Signal writes in front of public ones.
+//
+// Devices are named by their jid, as text: "4917.@s.whatsapp.net", "4917.:3@s.whatsapp.net", "81.:3@lid".
+// The same person has a phone number and a LID. Once `map` has been told which belong together, both names
+// mean the same session.
+//
+//     try Signal::map(lid, phone);                 the jids, in any order. Whether it is news
+//     int n = try Signal::lid_of(jid, dst);        the same device by its other name, 0 if it is not known
+//     int n = try Signal::phone_of(jid, dst);
+
+struct Address { byte user[64]; int n; int device; int domain; }     // domain: 0 a phone number, 1 a LID, 128 and 129 the same, hosted
+
+error NoPrekey, BadJid;
+
+module Signal {
+    pub int registration; pub byte identity[32];
+    pub int signed_id; pub byte signed_public[32]; pub byte signed_signature[64];
+    pub int first_new; pub int next_id;             // the prekeys the server has not got yet
+    byte identity_secret[32]; byte signed_secret[32];
+    bool have;
+
+    pub void ready() {
+        if (have) { return; }
+        byte b[256];
+        if (try Keep::read("signal", b) == 208) {
+            registration = try get_int(b, 0); signed_id = try get_int(b, 4); first_new = try get_int(b, 8); next_id = try get_int(b, 12);
+            copy(identity_secret, 0, b, 16, 32); copy(identity, 0, b, 48, 32);
+            copy(signed_secret, 0, b, 80, 32); copy(signed_public, 0, b, 112, 32); copy(signed_signature, 0, b, 144, 64);
+        } else {
+            byte two[2];
+            try System::random(two, 0, 2);
+            registration = (two[0] | two[1] << 8) & 16383;
+            try X25519::pair(identity_secret, identity);
+            signed_id = 1; first_new = 1; next_id = 1;
+            try X25519::pair(signed_secret, signed_public);
+            byte named[33];
+            named[0] = 5; copy(named, 1, signed_public, 0, 32);
+            try XEdDSA::sign(identity_secret, named, 0, 33, signed_signature, 0);
+            try write();
+        }
+        have = true;
+    }
+
+    void write() {
+        byte b[208];
+        try put_int(b, 0, registration); try put_int(b, 4, signed_id); try put_int(b, 8, first_new); try put_int(b, 12, next_id);
+        copy(b, 16, identity_secret, 0, 32); copy(b, 48, identity, 0, 32);
+        copy(b, 80, signed_secret, 0, 32); copy(b, 112, signed_public, 0, 32); copy(b, 144, signed_signature, 0, 64);
+        try Keep::write("signal", b, 208);
+    }
+
+    // Everything of ours, once Keep has forgotten it.
+    pub void forget() { have = false; fill(identity_secret, 0); fill(signed_secret, 0); }
+
+    pub void sign(const byte[] src, int from, int n, byte[] sig, int at) { try ready(); try XEdDSA::sign(identity_secret, src, from, n, sig, at); }
+
+    // What our identity key and that key make together.
+    pub void agree(const byte[] theirs, int at, byte[] out) { try ready(); try X25519::shared(identity_secret, theirs, at, out); }
+    // The same for the signed prekey. NoPrekey if that is not the one they mean.
+    pub void agree_signed(int id, const byte[] theirs, int at, byte[] out) {
+        try ready();
+        if (id != signed_id) { fail NoPrekey; }
+        try X25519::shared(signed_secret, theirs, at, out);
+    }
+    pub void take_signed(byte[] secret, byte[] public) { copy(secret, signed_secret); copy(public, signed_public); }
+
+    // Prekeys: each is for one new session only, and forgotten when that has been used.
+    int prekey_name(int id, byte[] dst) { fill(dst, 0); return try Bytes::put_number(dst, try Bytes::put(dst, 0, "prekey."), id); }
+
+    void make_one() {
+        byte secret[32]; byte public[32]; byte both[64]; byte name[32];
+        try X25519::pair(secret, public);
+        copy(both, 0, secret, 0, 32); copy(both, 32, public, 0, 32);
+        try prekey_name(next_id, name);
+        try Keep::write(name, both, 64);
+        next_id++;
+        fill(secret, 0); fill(both, 0);
+    }
+
+    pub bool make_prekeys(int many) {
+        try ready();
+        if (next_id - first_new >= many) { return true; }
+        for (int i = 0; i < 12 && next_id - first_new < many; i++) { try make_one(); }
+        try write();
+        return next_id - first_new >= many;
+    }
+
+    pub void uploaded() { try ready(); first_new = next_id; try write(); }
+
+    pub int one_prekey() {
+        try ready();
+        if (next_id == first_new) { try make_one(); }
+        first_new++;
+        try write();
+        return first_new - 1;
+    }
+
+    pub void prekey_public(int id, byte[] dst, int at) {
+        byte both[64]; byte name[32];
+        try prekey_name(id, name);
+        if (try Keep::read(name, both) != 64) { fail NoPrekey; }
+        try Bytes::move(dst, at, both, 32, 32);
+    }
+    pub void agree_prekey(int id, const byte[] theirs, int at, byte[] out) {
+        byte both[64]; byte name[32]; byte secret[32];
+        try prekey_name(id, name);
+        if (try Keep::read(name, both) != 64) { fail NoPrekey; }
+        copy(secret, 0, both, 0, 32);
+        try X25519::shared(secret, theirs, at, out);
+    }
+    pub void drop_prekey(int id) { byte name[32]; try prekey_name(id, name); try Keep::remove(name); }
+
+    // Names.
+    pub Address address(const byte[] jid) {
+        Address a;
+        int n = try Bytes::length(jid); int at = 0;
+        while (at < n && try jid[at] != '@') { at++; }
+        if (at == n) { fail BadJid; }
+        if (try Bytes::is(jid, at + 1, n - at - 1, "lid")) { a.domain = 1; }
+        else if (try Bytes::is(jid, at + 1, n - at - 1, "hosted")) { a.domain = 128; }
+        else if (try Bytes::is(jid, at + 1, n - at - 1, "hosted.lid")) { a.domain = 129; }
+        int i = 0;
+        while (i < at && try jid[i] != ':' && try jid[i] != '_') { if (i == 64) { fail BadJid; } try a.user[i] = try jid[i]; i++; }
+        a.n = i;
+        if (i < at && try jid[i] == '_') {
+            int agent = 0; i++;
+            while (i < at && try jid[i] != ':') { agent = agent * 10 + try jid[i] - '0'; i++; }
+            if (a.domain == 0) { a.domain = agent; }
+        }
+        for (i++; i < at; i++) { int c = try jid[i]; if (c < '0' || c > '9') { fail BadJid; } a.device = a.device * 10 + c - '0'; }
+        if (a.n == 0) { fail BadJid; }
+        return a;
+    }
+
+    int put_jid(Address a, byte[] dst) {
+        fill(dst, 0);
+        copy(dst, 0, a.user, 0, a.n);
+        int at = a.n;
+        if (a.device != 0) { try dst[at] = ':'; at = try Bytes::put_number(dst, at + 1, a.device); }
+        if (a.domain == 1) { return try Bytes::put(dst, at, "@lid"); }
+        if (a.domain == 128) { return try Bytes::put(dst, at, "@hosted"); }
+        if (a.domain == 129) { return try Bytes::put(dst, at, "@hosted.lid"); }
+        return try Bytes::put(dst, at, "@s.whatsapp.net");
+    }
+
+    // Behind some words, as Signal writes an address: 4917..3, 81.._1.3. The rest of dst is zero.
+    pub void put_address(Address a, const byte[] words, byte[] dst) {
+        fill(dst, 0);
+        int at = try Bytes::put(dst, 0, words);
+        if (at + a.n + 16 > len(dst)) { fail BadJid; }
+        copy(dst, at, a.user, 0, a.n); at += a.n;
+        if (a.domain != 0) { try dst[at] = '_'; at = try Bytes::put_number(dst, at + 1, a.domain); }
+        try dst[at] = '.';
+        try Bytes::put_number(dst, at + 1, a.device);
+    }
+
+    pub bool by_lid(Address a) { return a.domain == 1 || a.domain == 129; }
+
+    // The same device by its other name; `n` is 0 if that is not known.
+    pub Address other(Address a) {
+        bool lid = try by_lid(a);
+        byte name[80]; Address b;
+        int at = try Bytes::put(name, 0, lid ? "phone." : "lid.");
+        copy(name, at, a.user, 0, a.n);
+        int n = try Keep::read(name, b.user);
+        if (n <= 0) { return b; }
+        b.n = n; b.device = a.device;
+        b.domain = lid ? (a.domain == 1 ? 0 : 128) : (a.domain == 128 ? 129 : 1);
+        return b;
+    }
+
+    pub int lid_of(const byte[] jid, byte[] dst) {
+        Address a = try address(jid);
+        if (!(try by_lid(a))) { a = try other(a); }
+        return a.n == 0 ? 0 : try put_jid(a, dst);
+    }
+    pub int phone_of(const byte[] jid, byte[] dst) {
+        Address a = try address(jid);
+        if (try by_lid(a)) { a = try other(a); }
+        return a.n == 0 ? 0 : try put_jid(a, dst);
+    }
+
+    pub bool map(const byte[] one, const byte[] two) {
+        Address lid = try address(one); Address phone = try address(two);
+        if (try by_lid(phone)) { Address was = lid; lid = phone; phone = was; }
+        if (!(try by_lid(lid)) || try by_lid(phone)) { return false; }
+        Address known = try other(phone);
+        if (known.n == lid.n && try Bytes::same(known.user, 0, lid.user, 0, lid.n)) { return false; }
+        byte name[80];
+        int at = try Bytes::put(name, 0, "lid."); copy(name, at, phone.user, 0, phone.n);
+        try Keep::write(name, lid.user, lid.n);
+        fill(name, 0);
+        at = try Bytes::put(name, 0, "phone."); copy(name, at, lid.user, 0, lid.n);
+        try Keep::write(name, phone.user, phone.n);
+        return true;
+    }
+}

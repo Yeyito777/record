@@ -1,0 +1,447 @@
+// The encryption with one device of somebody: how a session begins (X3DH) and goes on (the double ratchet).
+//
+//     if (!(try Sessions::has(jid))) { ... ask the server for its keys ...; try Sessions::begin(jid, bundle); }
+//     int n = try Sessions::encrypt(jid, src, from, n, dst, at);       Sessions::first: it is a "pkmsg", else a "msg"
+//     int n = try Sessions::decrypt(jid, first, src, from, n, dst, at);
+//
+// The padding WhatsApp puts behind each message is put on and taken off here. Every step is written to Keep before
+// the function returns, and nothing at all is changed by one that fails. When decrypt fails:
+//     Repeated    it was decrypted before
+//     NoSession, BadMac, NoPrekey, BadKey, BadVersion, TooFar, BadProto     it is not for any session we have
+//
+// A record is all there is with one device: the session in use, and those before it, for messages that are still on
+// their way. When both sides begin one at the same time, each takes the other's, and as each message that is
+// understood makes its session the one in use, they agree after the next.
+
+struct Bundle {                     // the keys of a device, as the server or a retry receipt gives them
+    int registration; byte identity[32];
+    int signed_id; byte signed_key[32]; byte signature[64];
+    int prekey; byte key[32];       // prekey 0: it has none left
+}
+
+struct ChainKey { byte key[32]; int next; byte their[32]; }     // next: the number of the message it is for
+
+struct Session {
+    byte root[32];
+    byte our_secret[32]; byte our_public[32];       // our part of the ratchet
+    ChainKey sending; int previous;
+    ChainKey chains[5]; int nchains;                // what they send with, the newest last
+    byte identity[32]; int registration;            // theirs
+    byte base[32]; bool ours;                       // the key it began with, and whose it was
+    bool pending; int pending_signed; int pending_prekey;       // they may not have it yet, so each message says how it began
+}
+
+struct Skipped { int chain; int number; byte key[32]; }         // a message that was passed over and may still come
+
+error NoSession, Repeated, BadMac, BadVersion, TooFar;
+
+module Sessions {
+    const int OLD = 39;                 // sessions kept besides the one in use
+    const int AHEAD = 2000;             // messages that can be missing in a chain
+    pub bool first;
+    Session s; Skipped skips[*];
+    byte record[4000000]; int nrecord;
+    byte name[128];
+
+    // The record of a device into `record`: `name` is what Keep has it as.
+    void load(const byte[] jid) {
+        Address a = try Signal::address(jid); Address b = try Signal::other(a);
+        if (b.n != 0 && try Signal::by_lid(b)) { Address was = a; a = b; b = was; }
+        try Signal::put_address(a, "session.", name);
+        nrecord = try Keep::read(name, record);
+        if (nrecord < 0) { nrecord = 0; }
+        if (b.n == 0) { return; }
+        // what there is by its phone number, from before we knew that they are the same, goes behind it
+        byte old[128];
+        try Signal::put_address(b, "session.", old);
+        int n = try Keep::size(old);
+        if (n < 0) { return; }
+        int from = Proto::n;
+        try Proto::bytes(1, record, 0, nrecord);
+        copy(Proto::b, from, record, 0, nrecord);
+        Proto::n = from + nrecord;
+        bool open = (try Proto::field(record, try Proto::whole(0, nrecord), 1)).id != 0;
+        n = try Keep::read(old, record);
+        for (Field f = try Proto::first(record, try Proto::whole(0, n)); f.id != 0; f = try Proto::next(record, f)) {
+            try Proto::bytes(open ? 2 : f.id, record, f.at, f.n);
+        }
+        nrecord = Proto::n - from;
+        copy(record, 0, Proto::b, from, nrecord);
+        Proto::n = from;
+        try Keep::write(name, record, nrecord);
+        try Keep::remove(old);
+    }
+
+    void key_at(const byte[] src, Field f, byte[] dst) { if (f.n != 32) { fail BadProto; } copy(dst, 0, src, f.at, 32); }
+    ChainKey chain_at(Field m) {
+        ChainKey c;
+        try key_at(record, try Proto::field(record, m, 1), c.key); c.next = (int)(try Proto::field(record, m, 2)).value;
+        Field their = try Proto::field(record, m, 3);
+        if (their.id != 0) { try key_at(record, their, c.their); }
+        return c;
+    }
+
+    void unpack(Field m) {
+        Session fresh; s = fresh;
+        try resize(skips, 0);
+        for (Field f = try Proto::first(record, m); f.id != 0; f = try Proto::next(record, f)) {
+            switch (f.id) {
+                case 1: try key_at(record, f, s.root);
+                case 2: try key_at(record, f, s.our_secret);
+                case 3: try key_at(record, f, s.our_public);
+                case 4: s.sending = try chain_at(f);
+                case 5: s.previous = (int)f.value;
+                case 6: try s.chains[s.nchains] = try chain_at(f); s.nchains++;
+                case 7: try key_at(record, f, s.identity);
+                case 8: s.registration = (int)f.value;
+                case 9: try key_at(record, f, s.base);
+                case 10: s.ours = f.value != 0;
+                case 11: s.pending = true; s.pending_signed = (int)f.value;
+                case 12: s.pending_prekey = (int)f.value;
+                case 13:
+                    int many = f.n / 37;
+                    try resize(skips, many);
+                    for (int i = 0; i < many; i++) {
+                        Skipped k; int at = f.at + 37 * i;
+                        k.chain = try record[at]; k.number = try get_int(record, at + 1); copy(k.key, 0, record, at + 5, 32);
+                        try skips[i] = k;
+                    }
+            }
+        }
+    }
+
+    void put_chain(int id, ChainKey c, bool theirs) {
+        int at = try Proto::open(id);
+        try Proto::bytes(1, c.key, 0, 32); try Proto::number(2, c.next);
+        if (theirs) { try Proto::bytes(3, c.their, 0, 32); }
+        try Proto::close(at);
+    }
+
+    // The session in `s` as field `id` behind what is in Proto.
+    void pack(int id) {
+        int at = try Proto::open(id);
+        try Proto::bytes(1, s.root, 0, 32); try Proto::bytes(2, s.our_secret, 0, 32); try Proto::bytes(3, s.our_public, 0, 32);
+        try put_chain(4, s.sending, false); try Proto::number(5, s.previous);
+        for (int i = 0; i < s.nchains; i++) { try put_chain(6, try s.chains[i], true); }
+        try Proto::bytes(7, s.identity, 0, 32); try Proto::number(8, s.registration);
+        try Proto::bytes(9, s.base, 0, 32); try Proto::flag(10, s.ours);
+        if (s.pending) { try Proto::number(11, s.pending_signed); try Proto::number(12, s.pending_prekey); }
+        int many = len(skips);
+        if (many > 0) {
+            int list = try Proto::open(13);
+            for (int i = 0; i < many; i++) {
+                Skipped k = try skips[i]; int to = Proto::n;
+                try Proto::b[to] = (byte)k.chain; try put_int(Proto::b, to + 1, k.number);
+                if (copy(Proto::b, to + 5, k.key, 0, 32) != 32) { fail OutOfBounds; }
+                Proto::n = to + 37;
+            }
+            try Proto::close(list);
+        }
+        try Proto::close(at);
+    }
+
+    // Writes the record with `s` as the session in use, in place of the one at `was` (-1: a new one). `alone`: those
+    // before it with another identity are gone, as it is another device now.
+    void write(int was, bool alone) {
+        int from = Proto::n; int kept = 0;
+        try pack(1);
+        for (Field f = try Proto::first(record, try Proto::whole(0, nrecord)); f.id != 0; f = try Proto::next(record, f)) {
+            if (f.at == was || kept == OLD || Proto::n - from + f.n > 3000000) { continue; }
+            if (alone) {
+                Field who = try Proto::field(record, f, 7);
+                if (who.n != 32 || !(try Bytes::same(record, who.at, s.identity, 0, 32))) { continue; }
+            }
+            try Proto::bytes(2, record, f.at, f.n);
+            kept++;
+        }
+        nrecord = Proto::n - from;
+        copy(record, 0, Proto::b, from, nrecord);
+        Proto::n = from;
+        try Keep::write(name, record, nrecord);
+    }
+
+    Field open_one(const byte[] jid) {
+        try load(jid);
+        Field f = try Proto::field(record, try Proto::whole(0, nrecord), 1);
+        if (f.id != 0) { try unpack(f); }
+        return f;
+    }
+
+    pub bool has(const byte[] jid) { return (try open_one(jid)).id != 0; }
+    // Of the session in use: whether it began with this key is how a resent message is told to be stuck (32 bytes; NoSession).
+    pub void base(const byte[] jid, byte[] dst) { if (!(try has(jid))) { fail NoSession; } copy(dst, 0, s.base, 0, 32); }
+    pub int registration(const byte[] jid) { return try has(jid) ? s.registration : -1; }
+    pub void drop(const byte[] jid) { try load(jid); try Keep::remove(name); }
+
+    // The next key of a chain: what its message is encrypted with.
+    void advance(byte[] key, byte[] made) {
+        byte one[] = { 1 }; byte two[] = { 2 };
+        byte was[32];
+        copy(was, key);
+        try Hmac::of(was, 32, one, 0, 1, made, 0);
+        try Hmac::of(was, 32, two, 0, 1, key, 0);
+    }
+
+    // A step of the ratchet: what our secret and their key make goes into the root, and a new chain comes out.
+    void turn(const byte[] their, byte[] chain) {
+        byte both[32]; byte out[64]; byte root[32];
+        try X25519::shared(s.our_secret, their, 0, both);
+        copy(root, s.root);
+        try Hmac::hkdf(root, 32, both, 32, "WhisperRatchet", out, 64);
+        copy(s.root, 0, out, 0, 32); copy(chain, 0, out, 32, 32);
+    }
+
+    // The root of a new session from three or four agreements, behind the 32 bytes that always stand first.
+    void rooted(byte[] secrets, int n) {
+        byte none[32]; byte out[32];
+        for (int i = 0; i < 32; i++) { try secrets[i] = 255; }
+        try Hmac::hkdf(none, 32, secrets, n, "WhisperText", out, 32);
+        copy(s.root, out);
+        fill(secrets, 0);
+    }
+
+    pub void begin(const byte[] jid, Bundle b) {
+        byte named[33];
+        named[0] = 5; copy(named, 1, b.signed_key, 0, 32);
+        if (!(try XEdDSA::verify(b.identity, 0, named, 0, 33, b.signature, 0))) { fail BadSignature; }
+        try load(jid);
+        Session fresh; s = fresh;
+        try resize(skips, 0);
+        byte secret[32]; byte secrets[160]; byte part[32];
+        try X25519::pair(secret, s.base);
+        try Signal::agree(b.signed_key, 0, part); copy(secrets, 32, part, 0, 32);
+        try X25519::shared(secret, b.identity, 0, part); copy(secrets, 64, part, 0, 32);
+        try X25519::shared(secret, b.signed_key, 0, part); copy(secrets, 96, part, 0, 32);
+        if (b.prekey != 0) { try X25519::shared(secret, b.key, 0, part); copy(secrets, 128, part, 0, 32); }
+        try rooted(secrets, b.prekey != 0 ? 160 : 128);
+        fill(secret, 0);
+        try X25519::pair(s.our_secret, s.our_public);
+        byte chain[32];
+        try turn(b.signed_key, chain); copy(s.sending.key, chain);
+        copy(s.identity, b.identity);
+        s.registration = b.registration; s.ours = true;
+        s.pending = true; s.pending_signed = b.signed_id; s.pending_prekey = b.prekey;
+        try write(-1, false);
+    }
+
+    // The keys for one message: 32 to encrypt it, 32 for its MAC and 16 to begin with.
+    void message_keys(const byte[] made, byte[] keys) { byte none[32]; try Hmac::hkdf(none, 32, made, 32, "WhisperMessageKeys", keys, 80); }
+
+    void mac_of(const byte[] keys, bool from_us, const byte[] src, int from, int n, byte[] mac) {
+        byte head[66]; byte key[32];
+        head[0] = 5; copy(head, 1, Signal::identity, 0, 32); head[33] = 5; copy(head, 34, s.identity, 0, 32);
+        copy(key, 0, keys, 32, 32);
+        Mac m = try Hmac::start(SHA256, key, 32);
+        m = try Hmac::add(m, head, from_us ? 0 : 33, 33); m = try Hmac::add(m, head, from_us ? 33 : 0, 33);
+        try Hmac::finish(try Hmac::add(m, src, from, n), mac, 0);
+    }
+
+    void put_key(int id, const byte[] key) { byte named[33]; named[0] = 5; copy(named, 1, key, 0, 32); try Proto::bytes(id, named, 0, 33); }
+    void take_key(const byte[] src, Field f, byte[] dst) {
+        if (f.n == 33 && try src[f.at] == 5) { copy(dst, 0, src, f.at + 1, 32); }
+        else { try key_at(src, f, dst); }
+    }
+
+    pub int encrypt(const byte[] jid, const byte[] src, int from, int n, byte[] dst, int at) {
+        try Signal::ready();
+        Field was = try open_one(jid);
+        if (was.id == 0) { fail NoSession; }
+        byte made[32]; byte keys[80]; byte iv[16]; byte mac[32]; byte key[32];
+        int number = s.sending.next;
+        copy(key, s.sending.key); try advance(key, made); copy(s.sending.key, key);
+        s.sending.next++;
+        try write(was.at, false);
+
+        try message_keys(made, keys);
+        copy(iv, 0, keys, 64, 16);
+        int begin = Proto::n;
+        try put_sealed(begin, number, keys, iv, src, from, n);
+        try mac_of(keys, true, Proto::b, begin, Proto::n - begin, mac);
+        try Proto::b[Proto::n + 8] = 0;                     // there is room
+        copy(Proto::b, Proto::n, mac, 0, 8); Proto::n += 8;
+        first = s.pending;
+        if (first) {
+            int end = Proto::n;
+            try Proto::b[end] = 0x33; Proto::n++;
+            if (s.pending_prekey != 0) { try Proto::number(1, s.pending_prekey); }
+            try put_key(2, s.base); try put_key(3, Signal::identity);
+            try Proto::bytes(4, Proto::b, begin, end - begin);
+            try Proto::number(5, Signal::registration); try Proto::number(6, s.pending_signed);
+            copy(Proto::b, begin, Proto::b, end, Proto::n - end);
+            Proto::n = begin + Proto::n - end;
+        }
+        int size = Proto::n - begin;
+        Proto::n = begin;
+        if (copy(dst, at, Proto::b, begin, size) != size) { fail TooBig; }
+        return size;
+    }
+
+    // The version, and the message that has the padded text encrypted.
+    void put_sealed(int begin, int number, const byte[] keys, const byte[] iv, const byte[] src, int from, int n) {
+        try Proto::b[begin] = 0x33; Proto::n++;
+        try put_key(1, s.our_public); try Proto::number(2, number); try Proto::number(3, s.previous);
+        try Padded::seal(4, keys, iv, src, from, n);
+    }
+
+    // The key of one message of theirs. It leaves the chain behind it, and keeps the keys of those it passes over.
+    void key_for(int chain, int number, byte[] made) {
+        ChainKey c = try s.chains[chain];
+        if (number < c.next) {
+            for (int i = 0; i < len(skips); i++) {
+                Skipped k = try skips[i];
+                if (k.chain != chain || k.number != number) { continue; }
+                copy(made, k.key);
+                try drop_skipped(i);
+                return;
+            }
+            fail Repeated;
+        }
+        if (number - c.next >= AHEAD) { fail TooFar; }
+        while (c.next < number) {
+            Skipped k; k.chain = chain; k.number = c.next;
+            byte key[32];
+            try advance(c.key, key); copy(k.key, key);
+            try push(skips, k);
+            c.next++;
+        }
+        int many = 0;
+        for (int i = 0; i < len(skips); i++) { if (try skips[i].chain == chain) { many++; } }
+        for (int i = 0; many > AHEAD; ) { if (try skips[i].chain == chain) { try drop_skipped(i); many--; } else { i++; } }
+        try advance(c.key, made);
+        c.next++;
+        try s.chains[chain] = c;
+    }
+    void drop_skipped(int i) {
+        for (; i + 1 < len(skips); i++) { try skips[i] = try skips[i + 1]; }
+        try resize(skips, len(skips) - 1);
+    }
+
+    // Decrypts a message with the session in `s`, which goes on by it. Returns the length of the text in dst.
+    int attempt(const byte[] src, int from, int n, byte[] dst, int at) {
+        if (n < 10) { fail BadProto; }
+        if (try src[from] >> 4 < 3 || (try src[from] & 15) > 3) { fail BadVersion; }
+        Field m = try Proto::whole(from + 1, n - 9);
+        byte their[32]; byte made[32]; byte keys[80]; byte mac[32];
+        try take_key(src, try Proto::field(src, m, 1), their);
+        Field number = try Proto::field(src, m, 2); Field sealed = try Proto::field(src, m, 4);
+        if (number.value < 0 || number.value > 0x7fffffffL) { fail BadProto; }
+        int chain = 0;
+        for (; chain < s.nchains; chain++) { ChainKey c = try s.chains[chain]; if (try Bytes::same(c.their, 0, their, 0, 32)) { break; } }
+        bool news = chain == s.nchains;
+        if (news) {
+            if (s.nchains == 5) {                           // the oldest goes, and what was missing of it
+                for (int i = 0; i < 4; i++) { try s.chains[i] = try s.chains[i + 1]; }
+                s.nchains = 4; chain = 4;
+                for (int i = len(skips) - 1; i >= 0; i--) { if (try skips[i].chain == 0) { try drop_skipped(i); } else { try skips[i].chain--; } }
+            }
+            ChainKey c; byte key[32];
+            try turn(their, key); copy(c.key, key); copy(c.their, their);
+            try s.chains[chain] = c;
+            s.nchains++;
+        }
+        try key_for(chain, (int)number.value, made);
+        try message_keys(made, keys);
+        try mac_of(keys, false, src, from, n - 8, mac);
+        int wrong = 0;
+        for (int i = 0; i < 8; i++) { wrong |= try mac[i] ^ try src[from + n - 8 + i]; }
+        if (wrong != 0) { fail BadMac; }
+        byte iv[16];
+        copy(iv, 0, keys, 64, 16);
+        int size = try Padded::open(keys, iv, src, sealed, dst, at);
+        if (news) {                                         // now it is our turn to have a new key
+            s.previous = s.sending.next > 0 ? s.sending.next - 1 : 0;
+            byte key[32]; byte secret[32]; byte public[32];
+            try X25519::pair(secret, public);
+            copy(s.our_secret, secret); copy(s.our_public, public);
+            try turn(their, key);
+            copy(s.sending.key, key); s.sending.next = 0;
+        }
+        s.pending = false;
+        return size;
+    }
+
+    pub int decrypt(const byte[] jid, bool begins, const byte[] src, int from, int n, byte[] dst, int at) {
+        try Signal::ready();
+        try load(jid);
+        if (begins) { return try decrypt_first(src, from, n, dst, at); }
+        Error why = NoSession;
+        for (Field f = try Proto::first(record, try Proto::whole(0, nrecord)); f.id != 0; f = try Proto::next(record, f)) {
+            try unpack(f);
+            int size = attempt(src, from, n, dst, at) catch (e) {
+                if (e == OutOfBudget) { fail e; }
+                if (why != Repeated) { why = e; }
+                continue;
+            }
+            try write(f.at, false);
+            return size;
+        }
+        fail why;
+    }
+
+    // One that says how its session began, which is new to us unless this is not the first of them.
+    int decrypt_first(const byte[] src, int from, int n, byte[] dst, int at) {
+        if (n < 2) { fail BadProto; }
+        if (try src[from] >> 4 < 3 || (try src[from] & 15) > 3) { fail BadVersion; }
+        Field m = try Proto::whole(from + 1, n - 1);
+        byte base[32]; byte identity[32];
+        try take_key(src, try Proto::field(src, m, 2), base);
+        try take_key(src, try Proto::field(src, m, 3), identity);
+        Field inner = try Proto::field(src, m, 4);
+        for (Field f = try Proto::first(record, try Proto::whole(0, nrecord)); f.id != 0; f = try Proto::next(record, f)) {
+            Field b = try Proto::field(record, f, 9);
+            if (b.n != 32 || !(try Bytes::same(record, b.at, base, 0, 32)) || (try Proto::field(record, f, 10)).value != 0) { continue; }
+            try unpack(f);
+            int size = try attempt(src, inner.at, inner.n, dst, at);
+            try write(f.at, false);
+            return size;
+        }
+        int prekey = (int)(try Proto::field(src, m, 1)).value; int signed_id = (int)(try Proto::field(src, m, 6)).value;
+        Session fresh; s = fresh;
+        try resize(skips, 0);
+        byte secrets[160]; byte part[32];
+        try Signal::agree_signed(signed_id, identity, 0, part); copy(secrets, 32, part, 0, 32);
+        try Signal::agree(base, 0, part); copy(secrets, 64, part, 0, 32);
+        try Signal::agree_signed(signed_id, base, 0, part); copy(secrets, 96, part, 0, 32);
+        if (prekey != 0) { try Signal::agree_prekey(prekey, base, 0, part); copy(secrets, 128, part, 0, 32); }
+        try rooted(secrets, prekey != 0 ? 160 : 128);
+        byte secret[32]; byte public[32];
+        try Signal::take_signed(secret, public);
+        copy(s.our_secret, secret); copy(s.our_public, public);
+        copy(s.identity, identity); copy(s.base, base);
+        s.registration = (int)(try Proto::field(src, m, 5)).value;
+        int size = try attempt(src, inner.at, inner.n, dst, at);
+        try write(-1, true);
+        if (prekey != 0) { try Signal::drop_prekey(prekey); }
+        return size;
+    }
+}
+
+// What WhatsApp encrypts has 1 to 16 bytes behind it, each saying how many they are, and then the padding of AES-CBC too.
+module Padded {
+    // As field `id` in Proto. The key is the first 32 bytes of `key`.
+    pub void seal(int id, const byte[] key, const byte[] iv, const byte[] src, int from, int n) {
+        byte some[1];
+        try System::random(some, 0, 1);
+        int more = (some[0] & 15) + 1;
+        int at = try Proto::open(id);
+        int size = n + more;
+        int whole = size + 16 - size % 16;
+        if (n < 0 || from < 0 || from + n > len(src) || at + whole > len(Proto::b)) { fail TooBig; }
+        copy(Proto::b, at, src, from, n);
+        for (int i = n; i < size; i++) { try Proto::b[at + i] = (byte)more; }
+        for (int i = size; i < whole; i++) { try Proto::b[at + i] = (byte)(whole - size); }
+        byte chain[16];
+        copy(chain, iv);
+        try Aes::more(try Aes::key(key, 0, 32), chain, Proto::b, at, whole);
+        Proto::n = at + whole;
+        try Proto::close(at);
+    }
+
+    pub int open(const byte[] key, const byte[] iv, const byte[] src, Field f, byte[] dst, int at) {
+        if (f.n > len(dst) - at) { fail TooBig; }
+        int n = try Aes::open(try Aes::key(key, 0, 32), iv, src, f.at, f.n, dst, at);
+        int more = n == 0 ? 1 : try dst[at + n - 1];
+        if (more > n) { fail BadPadding; }
+        return n - more;
+    }
+}

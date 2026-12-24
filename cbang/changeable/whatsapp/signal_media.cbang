@@ -1,0 +1,153 @@
+// Pictures, files, voice, history and the like: each is encrypted with a key of its own that is in the message, and
+// lies on a server where anybody could take it. A file is worked on in pieces of any size, in as many ticks as it takes.
+//
+//     MediaFile@ m = try Media::take("Image", key, at);        to read one; key[at..at + 32) is the mediaKey of the message
+//     int n = try Media::read(m, src, from, n, dst, to);   as it comes in: returns how much of it is clear now, at most n + 32
+//     int n = try Media::read_end(m, dst, to);             the rest. BadMac if this is not the file that was sent: use nothing of it then
+//
+//     MediaFile@ m = try Media::make("Image");                 to write one, with a new m.key
+//     int n = try Media::write(m, src, from, n, dst, to);  at most n + 16 bytes
+//     int n = try Media::write_end(m, dst, to);            at most 32 more. Then m.sum (fileSha256), m.sealed_sum (fileEncSha256), m.size (fileLength)
+//     delete it when done: free m
+//
+// The kinds: Image (stickers too), Video, Audio, Document, "Image Thumbnail" and so on, "Link Thumbnail", History, "App State".
+//
+//     Media::again_seal, Media::again_open                 the question to the phone for a file that has gone, and its answer
+
+struct MediaFile {
+    byte key[32]; byte sum[32]; byte sealed_sum[32]; long size;
+    AesKey aes; byte chain[16]; Mac mac; Hash clear; Hash sealed;
+    byte rest[64]; int nrest;           // not yet a whole block, or perhaps the end
+}
+
+module Media {
+    void keys(MediaFile@ m, const byte[] kind) {
+        byte info[64]; byte all[112]; byte none[32]; byte key[32];
+        int n = try Bytes::put(info, 0, "WhatsApp ");
+        try Bytes::put(info, try Bytes::put(info, n, kind), " Keys");
+        try copy(key, 0, m.key, 0, 32);
+        try Hmac::hkdf(none, 32, key, 32, info, all, 112);
+        try copy(m.chain, 0, all, 0, 16);
+        try m.aes = try Aes::key(all, 16, 32);
+        copy(key, 0, all, 48, 32);
+        try m.mac = try Hmac::add(try Hmac::start(SHA256, key, 32), all, 0, 16);
+        try m.clear = try Sha::start(SHA256); try m.sealed = try Sha::start(SHA256);
+    }
+
+    pub MediaFile@ take(const byte[] kind, const byte[] key, int at) {
+        MediaFile@ m = try new MediaFile;
+        try Bytes::move(m.key, 0, key, at, 32);
+        try keys(m, kind);
+        return m;
+    }
+    pub MediaFile@ make(const byte[] kind) {
+        MediaFile@ m = try new MediaFile;
+        try System::random(m.key, 0, 32);
+        try keys(m, kind);
+        return m;
+    }
+
+    // What waits and what comes, as far as `many` bytes, into dst; what is left waits.
+    void gather(MediaFile@ m, const byte[] src, int from, int n, byte[] dst, int to, int many) {
+        int had = try m.nrest;
+        if (from < 0 || n < 0 || from + n > len(src) || to < 0 || many > len(dst) - to) { fail TooBig; }
+        int old = many < had ? many : had;
+        try copy(dst, to, m.rest, 0, old);
+        copy(dst, to + old, src, from, many - old);
+        try copy(m.rest, 0, m.rest, old, had - old);
+        try copy(m.rest, had - old, src, from + many - old, n - (many - old));
+        try m.nrest = had + n - many;
+    }
+
+    // Encrypted bytes on their way in or out.
+    void seen(MediaFile@ m, const byte[] b, int at, int n) {
+        try m.mac = try Hmac::add(try m.mac, b, at, n);
+        try m.sealed = try Sha::add(try m.sealed, b, at, n);
+    }
+
+    // The last 10 bytes of a file are its MAC, and the block before them has the padding: 26 always wait.
+    pub int read(MediaFile@ m, const byte[] src, int from, int n, byte[] dst, int to) {
+        int ready = try m.nrest + n - 26;
+        int many = ready > 0 ? ready - ready % 16 : 0;
+        try gather(m, src, from, n, dst, to, many);
+        if (many == 0) { return 0; }
+        try seen(m, dst, to, many);
+        try Aes::less(try m.aes, m.chain, dst, to, many);
+        try m.clear = try Sha::add(try m.clear, dst, to, many);
+        try m.size += many;
+        return many;
+    }
+
+    pub int read_end(MediaFile@ m, byte[] dst, int to) {
+        byte last[64]; byte mac[32];
+        int n = try m.nrest - 10;
+        if (n < 16 || n % 16 != 0) { fail BadMac; }
+        try copy(last, m.rest);
+        try seen(m, last, 0, n);
+        try Hmac::finish(try m.mac, mac, 0);
+        if (!(try Bytes::same(mac, 0, last, n, 10))) { fail BadMac; }
+        try Sha::finish(try Sha::add(try m.sealed, last, n, 10), m.sealed_sum, 0);
+        try Aes::less(try m.aes, m.chain, last, 0, n);
+        n -= try Aes::padding(last, n);
+        try Bytes::move(dst, to, last, 0, n);
+        try Sha::finish(try Sha::add(try m.clear, last, 0, n), m.sum, 0);
+        try m.size += n;
+        return n;
+    }
+
+    pub int write(MediaFile@ m, const byte[] src, int from, int n, byte[] dst, int to) {
+        try m.clear = try Sha::add(try m.clear, src, from, n);
+        try m.size += n;
+        int many = try m.nrest + n;
+        many -= many % 16;
+        try gather(m, src, from, n, dst, to, many);
+        try Aes::more(try m.aes, m.chain, dst, to, many);
+        try seen(m, dst, to, many);
+        return many;
+    }
+
+    pub int write_end(MediaFile@ m, byte[] dst, int to) {
+        byte last[16]; byte mac[32];
+        int n = try m.nrest;
+        try copy(last, 0, m.rest, 0, n);
+        for (int i = n; i < 16; i++) { try last[i] = (byte)(16 - n); }
+        try Aes::more(try m.aes, m.chain, last, 0, 16);
+        try seen(m, last, 0, 16);
+        try Hmac::finish(try m.mac, mac, 0);
+        try Bytes::move(dst, to, last, 0, 16); try Bytes::move(dst, to + 16, mac, 0, 10);
+        try Sha::finish(try m.clear, m.sum, 0);
+        try Sha::finish(try Sha::add(try m.sealed, mac, 0, 10), m.sealed_sum, 0);
+        return 26;
+    }
+
+    // About a file that is no longer on the server. The phone is asked to put it there again: `enc_p` is a ServerErrorReceipt
+    // with the message's id, encrypted; the answer a MediaRetryNotification. `id` is the message's, as text; key as in `take`.
+    GcmKey again_key(const byte[] key, int at) {
+        byte own[32]; byte none[32]; byte out[32];
+        try Bytes::move(own, 0, key, at, 32);
+        try Hmac::hkdf(none, 32, own, 32, "WhatsApp Media Retry Notification", out, 32);
+        return try Gcm::key256(out, 0);
+    }
+
+    // Writes enc_p to dst and enc_iv (12 bytes) to iv. Returns the length of enc_p.
+    pub int again_seal(const byte[] key, int at, const byte[] id, byte[] dst, byte[] iv) {
+        byte tag[16];
+        int from = Proto::n;
+        try System::random(iv, 0, 12);
+        try Proto::text(1, id);
+        int n = Proto::n - from;
+        Proto::n = from;
+        try Bytes::move(dst, 0, Proto::b, from, n);
+        try Gcm::seal(try again_key(key, at), iv, id, try Bytes::length(id), dst, 0, n, tag);
+        try Bytes::move(dst, n, tag, 0, 16);
+        return n + 16;
+    }
+
+    // BadTag if it is not genuine.
+    pub int again_open(const byte[] key, int at, const byte[] id, const byte[] src, int from, int n, const byte[] iv, byte[] dst) {
+        if (n < 16) { fail BadTag; }
+        try Bytes::move(dst, 0, src, from, n - 16);
+        try Gcm::open(try again_key(key, at), iv, id, try Bytes::length(id), dst, 0, n - 16, src, from + n - 16, 16);
+        return n - 16;
+    }
+}
