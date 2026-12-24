@@ -123,7 +123,7 @@ async function run() {
     if (what === "change") await server.change(goes, comes, "stays");
     else if (what === "cut") {
       // cut, with news waiting for when it is back; but not a fourth time without a heartbeat between: then it rightly gives up
-      if (++cuts > 2) { await server.next((op) => op === 3); await sleep(100); cuts = 0; }
+      if (++cuts > 2) { for (let i = 0; i < 2; i++) await server.next((op) => op === 3); cuts = 1; }          // the second says that it has the answer to the first
       const back = server.next((op) => op === 7); server.ws.terminate(); server.ws = null;
       const all = server.change(goes, comes, "stays");
       await back; await all;
