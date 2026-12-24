@@ -161,7 +161,7 @@ module App {
         if (try Shortcuts::key(e)) { return; }
         switch (focus) {
             case FOCUS_PROMPT: try Prompt::key(e);
-            case FOCUS_HISTORY: try Chat::key(e);
+            case FOCUS_HISTORY: if (try LiveView::shown()) { try LiveView::key(e); } else { try Chat::key(e); }
             case FOCUS_SIDE: try Side::key(e);
             case FOCUS_MEMBERS: try Members::key(e);
         }
@@ -178,6 +178,7 @@ module App {
         if (h.kind == HIT_MEMBERS) { try Members::mouse(e, h); }
         else if (h.kind == HIT_PROMPT) { try Prompt::mouse(e, h); }
         else if (h.kind == HIT_STATUS) { try Calls::clicked(e, h); }
+        else if (try LiveView::shown()) { try LiveView::mouse(e); }
         else { try Chat::mouse(e, h); }
     }
 
@@ -215,7 +216,8 @@ module App {
         Prompt::draw(prompt_rect, focus == FOCUS_PROMPT) catch (e) { try failed("the prompt", e); }
         chat_rect = try rect(2, left, prompt_rect.row - 3, w);
         try pane(chat_rect);
-        Chat::draw(chat_rect, focus == FOCUS_HISTORY) catch (e) { try failed("the messages", e); }
+        if (try LiveView::shown()) { LiveView::draw(chat_rect) catch (e) { try failed("the stream", e); } }
+        else { Chat::draw(chat_rect, focus == FOCUS_HISTORY) catch (e) { try failed("the messages", e); } }
         try Screen::unclip();
         Rect all = try rect(0, 0, rows, cols);
         for (int i = Overlays::count - 1; i >= 0; i--) {

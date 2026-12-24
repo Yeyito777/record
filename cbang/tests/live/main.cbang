@@ -1,0 +1,159 @@
+// A live stream in the chat's place. Without a terminal, `Decoder` below says what st would.
+// In a terminal it is to be looked at: x holds the stream up for a second, l loses some of it.
+module Decoder {
+    pub bool dead; pub bool direct;         // direct: an st that knows live=1
+    pub long clock; int was; bool going; long done; long before; long flushed; int answered;
+    pub long late;                          // how long what came last lies there before it is seen
+    byte line[256];
+
+    pub void step() {
+        int time = time_ms(); long past = (long)(time - was) * 1000L; was = time;
+        if (!alive(LiveView::screen)) { going = false; return; }
+        if (LiveView::sent < before) { going = false; flushed = 0; }
+        if (LiveView::clearing) { going = false; flushed = LiveView::sent; }
+        before = LiveView::sent;
+        if (LiveView::sent > flushed && !going) { going = true; clock = LiveView::last; }
+        if (going) { clock += past; if (clock > LiveView::last) { clock = LiveView::last; } }
+        late = LiveView::last - clock;
+        if (dead || answered == LiveView::seq) { return; }
+        answered = LiveView::seq;
+        int k = try Bytes::put(line, 0, "\e_Gi="); k = try Bytes::put_number(line, k, try LiveView::screen.id);
+        k = try Bytes::put(line, k, ";OK seq="); k = try Bytes::put_number(line, k, answered);
+        k = try Bytes::put(line, k, going ? " state=playing pos=" : " state=buffering pos="); k = try Bytes::put_number(line, k, clock);
+        long left = late * 30L / 1000000L; done = LiveView::sent - left;
+        k = try Bytes::put(line, k, " shown="); k = try Bytes::put_number(line, k, done < 0 ? 0 : done);
+        k = try Bytes::put(line, k, direct ? " dropped=0 live=1\e\\" : " dropped=0\e\\");
+        try Keys::feed(line, k);
+    }
+}
+
+module Test {
+    User@ who; long sent; int asked; int frames; bool placed;
+
+    void look() {
+        if (Screen::frames == frames) { return; }
+        frames = Screen::frames;
+        for (int i = 0; i + 6 <= Screen::nout; i++) { if (try Bytes::same(Screen::out, i, "\e_Ga=p", 0, 6)) { placed = true; } }
+    }
+
+    // How long the one that waits longest has waited, in ms.
+    int held_for() { return LiveView::nunits == 0 ? 0 : time_ms() - try LiveView::units[0].came; }
+
+    pub void step() {
+        try look();
+        int past = time_ms() - Look::since;
+        switch (Look::stage) {
+            case 0:
+                if (try Look::first()) { try App::go(try Model::channel(try Look::known("direct"))); }
+                if (!alive(App::chat) || !(try App::chat.held)) { return; }
+                if (who == null) { who = try Model::someone(try Look::known("someone")); try Look::trick("shapes"); }
+                if (!(try Look::shows("the last of them"))) { return; }
+                PictureFilms::able = true; Decoder::dead = true;
+                try Look::check(!(try LiveView::shown()), "the messages are shown");
+                try Stream::watch(who);
+                try Look::next();
+            case 1:
+                if (!(try Look::shows("Loading stream…"))) { return; }
+                byte row[2048]; int k = try Screen::row_text(2, App::SIDE, Screen::cols, row);
+                try Look::check(try Bytes::has(row, k, "Amara Silva"), "whose it is stands above it");
+                placed = false; Decoder::dead = false;
+                try Look::next();
+            case 2:
+                if (past < 1500) { return; }
+                try Look::check(placed && !(try Look::shows("Loading stream…")), "the picture took its place");
+                try Look::check(LiveView::sent > 30, "every picture went on");
+                try Look::check(Decoder::late < 100000L, "it is not late");
+                try Look::press("hello", 0);
+                Stream::held = time_ms() + 700; sent = LiveView::moved;       // a hold-up
+                try Look::next();
+            case 3:
+                if (past < 900) { return; }
+                if (Decoder::late > 150000L && past < 4000) { return; }
+                try Look::check(try Look::shows("hello") && try LiveView::shown(), "the prompt takes what is typed");
+                try Look::check(Decoder::late <= 150000L, "it caught up after a hold-up");
+                try Look::check(LiveView::moved > 400000L, "by earlier times");
+                Stream::lose = 5; sent = LiveView::sent;
+                try Look::next();
+            case 4:                                                 // until the next whole one
+                if (past < 1700) { return; }
+                try Look::check(LiveView::sent - sent > 15 && LiveView::sent - sent < 48, "what cannot be decoded is left out");
+                Decoder::dead = true; asked = Stream::asked;
+                try Look::next();
+            case 5:
+                if (!LiveView::clearing) { return; }
+                sent = LiveView::sent;
+                try Look::next();
+            case 6:
+                if (past < 1500) { return; }
+                try Look::check(LiveView::sent == sent, "nothing is sent while st is too far behind");
+                Decoder::dead = false;
+                try Look::next();
+            case 7:
+                if (LiveView::sent < sent + 20) { return; }
+                try Look::check(!LiveView::clearing && LiveView::sent == sent + 20, "and it goes on");
+                try Look::check(Stream::asked > asked, "a whole picture was asked for");
+                try Look::check(Decoder::late < 150000L, "and it is not late");
+                Stream::sound = 400000L;
+                try Look::next();
+            case 8:                                                 // the sound is 400 ms late, so the picture waits for it
+                if (past < 2500) { return; }
+                try Look::check(Decoder::late > 250000L && Decoder::late < 550000L, "it goes with the sound");
+                Decoder::direct = true;
+                try Look::next();
+            case 9:                                                 // an st that shows them at once gets them when the sound is there
+                if (past < 1000) { return; }
+                try Look::check(LiveView::direct && try held_for() >= 180 && try held_for() <= 270, "no longer than a quarter of a second");
+                Stream::sound = 100000L;
+                try Look::next();
+            case 10:
+                if (past < 1000) { return; }
+                try Look::check(try held_for() >= 30 && try held_for() <= 110, "until the sound is there");
+                Stream::sound = -1; Stream::paused = true;
+                try Look::next();
+            case 11:
+                if (past < 300) { return; }
+                try Look::check(try held_for() == 0 && try Look::shows("Amara Silva ❚❚"), "at once without sound; and it is paused");
+                Stream::paused = false;
+                try App::go(try Model::channel(try Look::known("direct")));
+                try Look::next();
+            case 12:
+                if (alive(LiveView::screen) || !(try App::chat.held)) { return; }
+                try Look::check(!(try LiveView::shown()) && Stream::on && try Look::shows("the last of them"), "the messages again");
+                try LiveView::back();
+                placed = false;
+                try Look::next();
+            case 13:
+                if (!placed) { return; }
+                try Look::press("n", Keys::CTRL); try Look::press("f", 0);
+                try Look::next();
+            case 14:
+                if (try Look::first() || past < 200) { return; }
+                try Look::check(LiveView::full && !(try Look::shows("Logged In As")), "over everything");
+                try Look::tap(Keys::ESCAPE, 0);
+                try Look::next();
+            case 15:
+                if (past < 200) { return; }
+                try Look::check(!LiveView::full && Stream::on && try Look::shows("Logged In As"), "and back in its place");
+                try Look::tap(Keys::ESCAPE, 0);
+                try Look::next();
+            case 16:
+                if (past < 200) { return; }
+                try Look::check(!Stream::on && !alive(LiveView::screen) && !(try LiveView::shown()), "Escape ends it");
+                try Look::done();
+        }
+    }
+}
+
+module Shown : Works(90) {
+    bool begun; void begin() { } int due() { return -1; }
+    void step() {
+        if (!term_ok()) { try Decoder::step(); return; }
+        if (!begun && Live::state == LIVE_ON && !Ready::busy) { begun = true; try Stream::watch(try Model::someone(try Look::known("someone"))); }
+    }
+}
+
+void init() { try Look::begin("live:", 120, 40); }
+void tick() {
+    try App::step();
+    if (!term_ok() && try Look::ready()) { try Test::step(); }
+}

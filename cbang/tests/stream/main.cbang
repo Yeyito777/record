@@ -10,7 +10,7 @@ module Test {
     int size_of(int i) { return try get_int(clip, 4 + i * 4) - (i == 0 ? 0 : try get_int(clip, i * 4)); }
     bool is_unit(int i) { return Stream::n == try size_of(i) && try Bytes::same(Stream::unit, 0, clip, try start_of(i), Stream::n); }
 
-    void look() {
+    pub void look() {
         while (try Stream::next()) {
             int step = (int)((Stream::at - was_at + 16666) / 33333);
             if (step < 0) { synced = false; }              // another server, where time begins anew
@@ -105,12 +105,12 @@ module Test {
     }
 
     pub void step() {
-        if (Look::stage > 1) { try look(); }
         if (try Look::first()) { turns = 0; try act(Look::stage); return; }
         turns++;
         if (time_ms() - Look::since > 7800) { print("stream", (int)Stream::state, "tries", Stream::tries, "line", (int)(try Rtc::state(STREAM_LINE)), try Rtc::code(STREAM_LINE), "got", got, "gaps", gaps, "came", Frames::came, "lost", Frames::lost, "waiting", Frames::waiting, "bad", Stream::bad, Discord::notice); }
         if (turns > 3 && try right(Look::stage)) { try Look::next(); }
     }
 }
-void init() { try Look::begin("stream", 120, 40); }
+module Eyes : Works(15) { void begin() { } void step() { if (Look::stage > 1) { try Test::look(); } } int due() { return -1; } }       // before LiveView takes them
+void init() { try Look::begin("stream:", 120, 40); }
 void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

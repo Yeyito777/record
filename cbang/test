@@ -17,6 +17,7 @@ one() {
     for each in $(cat "tests/$1/needs" 2>/dev/null); do rm -rf "$d/changeable/$each"; cp -r "changeable/$each" "$d/changeable/"; done
     rm -f "$d/changeable"/*.cbang
     [ ! -d "$d/changeable/ui" ] || cp tests/look.cbang "$d/changeable/"
+    for each in "tests/$1"/*.cbang; do rm -f "$d/changeable"/*/"${each##*/}"; done             # one in place of a part of dc
     cp "tests/$1"/*.cbang "$d/changeable/"
     if ! out=$(tools/build "$CB" build "$d" 2>&1); then echo "$out" | tail -n 40; echo "$1: FAILED, it does not compile"; return 1; fi
     if [ -x "tests/$1/make" ]; then "tests/$1/make" "$a" || { echo "$1: could not make its files"; return 1; }; fi

@@ -25,6 +25,7 @@ module Shortcuts {
         bool chat = App::focus == FOCUS_PROMPT || App::focus == FOCUS_HISTORY;
         if (App::focus != FOCUS_HISTORY || e.text != ' ') { try Prompt::no_space(); }
         if (e.key == Keys::ESCAPE && chat && Prompt::mode == MODE_NORMAL && try Prompt::stop_reacting()) { return true; }
+        if (e.key == Keys::ESCAPE && App::focus == FOCUS_PROMPT && Prompt::mode == MODE_NORMAL && !(try busy()) && try LiveView::shown()) { try Stream::stop(); return true; }
         if (App::focus == FOCUS_SIDE && try Side::typing()) { return false; }
         if (e.mods == Keys::CTRL) { return try with_ctrl(e.key); }
         if ((e.mods & ~Keys::SHIFT) != 0) { return false; }

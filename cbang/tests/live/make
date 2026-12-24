@@ -1,0 +1,6 @@
+#!/bin/sh
+# A stream of 30 pictures a second, 640x360 (or what LIVE_SIZE and LIVE_RATE say), as live.h264 in DIR; and how it is, as live.txt.
+size=${LIVE_SIZE:-640x360}; rate=${LIVE_RATE:-30}
+ffmpeg -v error -y -f lavfi -i "testsrc2=size=$size:rate=$rate" -t 8 -c:v libx264 -preset ultrafast -tune zerolatency -g "$rate" -b:v "${LIVE_BITS:-1M}" -maxrate "${LIVE_BITS:-1M}" -bufsize 1M \
+    -pix_fmt yuv420p -x264-params aud=1:repeat-headers=1:sliced-threads=0 -f h264 "$1/live.h264" || exit 1
+echo "$rate ${size%x*} ${size#*x} " >"$1/live.txt"

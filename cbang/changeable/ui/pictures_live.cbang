@@ -1,0 +1,256 @@
+// The live stream of somebody in the call, in the chat's place or over the whole window. Stream has it as
+// H.264, a picture at a time; st decodes it and shows it where a picture of its number is placed.
+//
+//     LiveView::shown()     it has the chat's place now
+//     LiveView::leave()     shows the messages again, while the stream goes on
+//     LiveView::back()      and the stream again
+//
+// Each picture goes to st at once, with the time it is to be seen. st stops its clock when it has nothing
+// more to show, so every hold-up on the way would leave the stream later for good. What it says of itself,
+// ten times a second, tells how long pictures lie there before they are seen: when none was needed that late,
+// later ones get earlier times. With sound they are held to what the speakers play. When st is too far behind
+// for that, nothing is sent until it has dealt with all it got, and then it goes on from the next whole picture.
+//
+// An st that knows live=1 shows each picture as soon as it can, whatever its time. To that one a picture goes
+// when the speakers have come to it.
+struct LiveAsk { int seq; int time; }
+struct LiveUnit { int from; int n; long at; bool key; bool gap; int came; }
+
+module LiveView {
+    pub const int FIRST = 0x76000000;
+    const long SPARE = 30000L; const long BEHIND = 1000000L;        // µs: what a picture may wait in st; how late st may be
+    bool on; bool away; bool rests; pub bool full; User@ whom;
+    pub Picture@ screen; int opened; int not_before;                    // screen: what stands for it among the pictures; null: not in the terminal
+    bool waiting; pub bool clearing;                                    // for a whole picture; for st to have dealt with everything
+    pub long less; pub long last; long newest; pub long moved;                  // a picture's time in st is its own less this. moved: by how much that changed
+    pub LiveUnit units[256]; pub int nunits; byte bytes[4194304]; int nbytes;       // come, and not sent yet
+    pub bool direct;                                                // st knows live=1
+    bool playing; long pos; int pos_at; long done; pub long sent; long first;   // what st says: where it is, and pictures shown or left out. first: what `done` was when it began anew
+    long times[512];                                                // of the last pictures sent
+    LiveAsk asks[16]; int nasks; int asked_at; pub int seq;
+    long spare; int spare_since; int spare_of;                      // the least a picture was early lately, since when, and of how many
+    int clicked;
+    byte code[20000]; int n; byte some[12304]; byte words[1024];
+
+    pub bool shown() { return on && !away; }
+    pub void leave() { if (try shown()) { away = true; full = false; try App::redraw(); } }
+    pub void back() { if (on && away) { away = false; try Stream::want_key(); try App::redraw(); } }
+
+    pub void step() {
+        bool now = Stream::on && alive(Stream::who);
+        if (now != on || (now && whom != Stream::who)) { try close(); on = now; away = false; full = false; whom = now ? Stream::who : null; try App::redraw(); }
+        if (!on) { return; }
+        if (Stream::paused != rests) { rests = Stream::paused; try App::redraw(); }
+        bool wanted = !away && PictureFilms::able;
+        if (!wanted) { try close(); }
+        if (alive(screen)) { try look(); }
+        while (try Stream::next()) { if (wanted) { try keep(); } }
+        int k = 0;
+        while (k < nunits && try is_due(try units[k])) { try take(try units[k]); k++; }
+        try sent_off(k);
+        if (alive(screen) && nasks < len(asks) && time_ms() - asked_at >= 100) { try ask(); }
+    }
+    pub int due() { return try shown() ? 10 : -1; }
+
+    // ---- to the terminal ----
+
+    void write() { if (term_ok()) { try term_write(code, n); } n = 0; }
+    void begin(const byte[] what) { n = try Bytes::put(code, 0, "\e_Ga=v,i="); n = try Bytes::put_number(code, n, try screen.id); n = try Bytes::put(code, n, what); }
+    void end() { n = try Bytes::put(code, n, "\e\\"); try write(); }
+
+    void open() {
+        opened++;
+        screen = try new Picture;
+        try screen.id = FIRST + opened; try screen.w = Stream::width > 0 ? Stream::width : 1920; try screen.h = Stream::height > 0 ? Stream::height : 1080; try screen.state = PICTURE_READY;
+        playing = false; done = 0; sent = 0; first = 0; nasks = 0; last = 0; clearing = false; pos = 0;
+        int k = try Bytes::put(words, 0, "video=h264 width="); k = try Bytes::put_number(words, k, try screen.w);
+        k = try Bytes::put(words, k, " height="); k = try Bytes::put_number(words, k, try screen.h); k = try Bytes::put(words, k, " prebuffer=0 live=1");
+        try begin(",k=o,q=1;"); n = try Base64::encode(words, 0, k, code, n); try end();
+    }
+
+    void close() { nunits = 0; nbytes = 0; try drop(); }
+    void drop() {
+        if (!alive(screen)) { return; }
+        n = try Bytes::put(code, 0, "\e_Ga=d,d=I,q=2,i="); n = try Bytes::put_number(code, n, try screen.id); try end();
+        try free screen;
+        waiting = true; clearing = false; nasks = 0;
+        try App::redraw();
+    }
+
+    void ask() {
+        seq++;
+        int k = try Bytes::put(words, 0, "seq="); k = try Bytes::put_number(words, k, seq);
+        try begin(",k=q;"); n = try Base64::encode(words, 0, k, code, n); try end();
+        LiveAsk a; a.seq = seq; a.time = time_ms();
+        try asks[nasks] = a; nasks++; asked_at = a.time;
+    }
+
+    // Whether another shape came than the one it was opened with.
+    bool other_shape() {
+        if (Stream::width <= 0 || Stream::height <= 0) { return false; }
+        return abs(Stream::width * try screen.h - Stream::height * try screen.w) * 50 > Stream::width * try screen.h;
+    }
+
+    // Takes the unit Stream has now.
+    void keep() {
+        if (nunits == len(units) || nbytes + Stream::n > len(bytes)) { for (int i = 0; i < nunits; i++) { try take(try units[i]); } nunits = 0; nbytes = 0; }
+        LiveUnit u; u.from = nbytes; u.n = Stream::n; u.at = Stream::at; u.key = Stream::key; u.gap = Stream::gap; u.came = time_ms();
+        try Bytes::move(bytes, nbytes, Stream::unit, 0, u.n); nbytes += u.n;
+        try units[nunits] = u; nunits++;
+    }
+
+    // Whether the sound has come to it; no more than a quarter of a second is waited for that.
+    bool is_due(LiveUnit u) {
+        if (!direct || time_ms() - u.came >= 250) { return true; }
+        long heard = try Stream::heard();
+        return heard < 0 || u.at <= heard + SPARE;
+    }
+
+    void sent_off(int k) {
+        if (k == 0) { return; }
+        int gone = k < nunits ? try units[k].from : nbytes;
+        for (int i = k; i < nunits; i++) { try units[i - k] = try units[i]; try units[i - k].from -= gone; }
+        try Bytes::move(bytes, 0, bytes, gone, nbytes - gone);
+        nunits -= k; nbytes -= gone;
+    }
+
+    void take(LiveUnit u) {
+        if (u.gap || !alive(screen)) { waiting = true; }
+        if (clearing || (waiting && !u.key) || time_ms() - not_before < 0) { return; }
+        if (alive(screen) && u.key && try other_shape()) { try drop(); }
+        try PictureSender::finish();                                // a picture under way would be cut in two
+        if (!alive(screen)) { try open(); newest = u.at; less = newest - 1000000L; }
+        long far = u.at - newest;
+        if (far < -BEHIND || far > 10L * BEHIND) { less = u.at - last - SPARE; }        // its clock was set anew
+        newest = u.at; waiting = false;
+        long when = newest - less;
+        if (when <= last) { when = last + 1; }
+        last = when;
+        try times[(int)(sent % len(times))] = newest; sent++;
+        if (playing) {
+            long early = when - try playing_now();
+            if (spare_of == 0 || early < spare) { spare = early; }
+            spare_of++;
+        }
+        try packet(u, when);
+    }
+
+    // What it is of, whether it needs no other, its time, and then its bytes; in text, at most 16384 letters to a code.
+    void packet(LiveUnit u, long when) {
+        some[0] = 0; some[1] = (byte)(u.key ? 1 : 0);
+        for (int k = 0; k < 8; k++) { try some[2 + k] = (byte)(int)(when >> (56 - 8 * k)); }
+        int at = -10; int m = 12288;
+        while (at < u.n) {
+            int lead = at < 0 ? 10 : 0; int from = at < 0 ? 0 : at;
+            m = u.n - from < 12288 - lead ? u.n - from : 12288 - lead;
+            try Bytes::move(some, lead, bytes, u.from + from, m);
+            bool more = from + m < u.n;
+            if (at < 0) { try begin(more ? ",k=d,q=2,m=1;" : ",k=d,q=2;"); } else { n = try Bytes::put(code, 0, more ? "\e_Gm=1;" : "\e_Gm=0;"); }
+            n = try Base64::encode(some, 0, lead + m, code, n);
+            try end();
+            at = from + m;
+        }
+    }
+
+    // ---- how it is doing there ----
+
+    long playing_now() { return pos + (long)(time_ms() - pos_at) * 1000L; }
+
+    // Whether it is too far behind, and its times.
+    void look() {
+        int time = time_ms();
+        if (clearing) { if (nasks > 0 && time - try asks[nasks - 1].time > 5000) { try close(); try Stream::want_key(); } return; }
+        long seen = first + done;
+        bool slow = nasks > 0 && time - try asks[0].time > 1500;
+        if (seen < sent && sent - seen < len(times) && newest - try times[(int)(seen % len(times))] > BEHIND) { slow = true; }
+        if (sent - seen >= len(times) || term_queued() > 2097152) { slow = true; }
+        if (slow) { waiting = true; clearing = true; try PictureSender::finish(); try begin(",k=f,q=2"); try end(); nasks = 0; try ask(); return; }
+        if (direct || time - spare_since < 1000 || spare_of < 5) { return; }
+        long sooner = spare > SPARE ? spare - SPARE : 0L;
+        long heard = try Stream::heard();
+        if (heard >= 0) {
+            long ahead = try playing_now() + less - heard;          // of the sound
+            if (ahead < BEHIND && -ahead < sooner) { sooner = -ahead; }
+        }
+        if (sooner > SPARE || sooner < -2L * SPARE) { less += sooner; moved += sooner; }
+        spare_of = 0; spare_since = time;
+    }
+
+    // The terminal has said something of it: see Keys::said.
+    pub void answer(int id) {
+        if (!alive(screen) || try screen.id != id) { return; }
+        if (!(try Bytes::has(Keys::said, Keys::nsaid, ";OK"))) { not_before = time_ms() + 2000; try close(); try Stream::want_key(); return; }
+        int which = (int)(try PictureFilms::field("seq=")); int gone = 0;
+        while (gone < nasks && try asks[gone].seq <= which) { gone++; }
+        for (int k = gone; k < nasks; k++) { try asks[k - gone] = try asks[k]; }
+        nasks -= gone;
+        long a = try PictureFilms::field("shown="); long b = try PictureFilms::field("dropped=");
+        if (a < 0 || b < 0) { return; }
+        if (a > 0 && !(try screen.there)) { try screen.there = true; try App::redraw(); }
+        done = a + b; direct = try Bytes::has(Keys::said, Keys::nsaid, " live=1");
+        if (clearing) { if (nasks > 0) { return; } clearing = false; playing = false; first = sent - done; spare_of = 0; try Stream::want_key(); return; }
+        if (try Bytes::has(Keys::said, Keys::nsaid, " error=")) { waiting = true; clearing = true; try begin(",k=f,q=2"); try end(); try ask(); return; }
+        bool was = playing;
+        playing = try Bytes::has(Keys::said, Keys::nsaid, "state=playing");
+        if (!was || !playing) { spare_of = 0; spare_since = time_ms(); }
+        long at = try PictureFilms::field("pos=");
+        if (at >= 0) { pos = at; pos_at = time_ms(); }
+    }
+
+    // ---- on screen ----
+
+    pub void draw(Rect r) {
+        Hit all; all.kind = HIT_OVERLAY;
+        Pen ground = try Theme::on(Theme::text, Theme::page); ground.tag = try Hits::tag(all);
+        try Screen::block(r.row, r.col, r.h, r.w, ground);
+        if (r.h < 3 || r.w < 4) { return; }
+        int k = try Model::name_in(Phone::guild, whom, words, 0, 300);
+        Pen p = try Theme::ink(Theme::accent); p.attr = Screen::BOLD; p.tag = ground.tag;
+        int to = try Screen::short_text(r.row, r.col + 1, words, 0, k, r.w - 5, p);
+        if (Stream::paused) { p.fg = Theme::muted; try Screen::say(r.row, to + 1, "❚❚", p); }
+        r.row++; r.h--;
+        try picture(r);
+    }
+
+    pub void picture(Rect r) {
+        if (!alive(screen) || !(try screen.there)) {
+            Pen p = try Theme::ink(Theme::muted);
+            if (!PictureFilms::able) { try Screen::say(r.row, r.col + 1, "This terminal cannot show video.", p); return; }
+            try App::spinner(r.row, r.col + 1, p);
+            try Screen::say(r.row, r.col + 3, "Loading stream…", p);
+            return;
+        }
+        Rect q = try Pictures::grown_box(try screen.w, try screen.h, r.w, r.h, 1000.0);
+        try Pictures::place(screen, r.row + (r.h - q.h) / 2, r.col + (r.w - q.w) / 2, q.h, q.w, false);
+    }
+
+    // With the keyboard on it.
+    pub void key(Input e) {
+        if (e.phase == KEY_UP || e.kind != IN_KEY) { return; }
+        if (e.key == Keys::ESCAPE) { try Stream::stop(); }
+        else if (e.text == 'f') { full = true; }
+        else if (e.text == 'i' || e.text == 'a') { try Prompt::focus(e.text == 'a'); }
+        try App::redraw();
+    }
+
+    // A click gives it the keyboard, two make it large.
+    pub void mouse(Input e) {
+        if (e.act != MOUSE_PRESS || e.button != 0) { return; }
+        int time = time_ms();
+        if (clicked != 0 && time - clicked < 400) { full = !full; clicked = 0; } else { clicked = time; if (!full) { try Shortcuts::to(FOCUS_HISTORY); } }
+        try App::redraw();
+    }
+}
+
+module LiveFull : Overlays(12) {
+    bool open() { return LiveView::full && try LiveView::shown(); }
+    void draw(Rect all, Rect chat, int prompt_row) {
+        Band none; Screen::pane = none; Screen::cursor_shape = 0;
+        try Screen::block(all.row, all.col, all.h, all.w, try Theme::on(Theme::text, Theme::page));
+        try LiveView::picture(all);
+    }
+    void key(Input e) { if (e.phase != KEY_UP && e.kind == IN_KEY && (e.key == Keys::ESCAPE || e.text == 'f' || e.text == 'q')) { LiveView::full = false; try App::redraw(); } }
+    void mouse(Input e, Hit h) { try LiveView::mouse(e); }
+}
+
+module LiveWork : Works(23) { void begin() { } void step() { try LiveView::step(); } int due() { return try LiveView::due(); } }

@@ -36,7 +36,7 @@ module Chat {
 
     // ---- which messages ----
 
-    pub void opened(Channel@ c) { try restart(); pins = false; }
+    pub void opened(Channel@ c) { try restart(); pins = false; try LiveView::leave(); }
     void restart() {
         Place none;
         around = null; wanted = 0; following = true; held = none; mark = none; built = -1; tried = 0; kept = 0;
@@ -208,6 +208,7 @@ module Chat {
     pub void jump(Channel@ c, long id) {
         if (App::chat != c) { try App::go(c); }
         if (App::focus != FOCUS_HISTORY) { try Shortcuts::to(FOCUS_HISTORY); }
+        try LiveView::leave();
         pins = false; built = -1;
         Message@ m = try Model::message(id);
         if (alive(m)) { try arrive(m); return; }
@@ -395,6 +396,7 @@ module Chat {
     pub void pinned() {
         if (!alive(App::chat)) { return; }
         bool on = !pins;
+        try LiveView::leave();
         try restart();
         pins = on;
         if (on) { try Discord::ask_pins(App::chat); }
