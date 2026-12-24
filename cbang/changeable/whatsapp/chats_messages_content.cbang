@@ -1,0 +1,336 @@
+// What WhatsApp's messages say, turned into the fields of ours (Written): 6 its kind, 7 its text, 8 its file, 9 what it
+// answers, 13 whom it mentions. What cannot be shown says in brackets what it is, all in the words of the current client.
+//
+//     Field m = try Content::bare(src, m);                 // without what it is wrapped in
+//     if (try Content::put(src, m, mine)) { ... }          // at the end of Proto::b; false: there is nothing in it for a reader
+//     int s = try Content::timer(src, m);                  // the chat's messages disappear after that; -1: it does not say
+module Content {
+    const int CUT = 90000;
+    byte parts[262144]; int np;                             // a text being put together
+
+    pub depth(4) Field bare(const byte[] src, Field m) {
+        int wraps[] = { 40, 37, 53, 55, 59, 58, 91, 96, 103, 74 };
+        for (int k = 0; k < 12; k++) {
+            Field inner;
+            for (int i = 0; i < 10 && inner.id == 0; i++) { inner = try Proto::field(src, m, try wraps[i]); }
+            if (inner.id == 0) { return m; }
+            m = try Proto::field(src, inner, 1);
+        }
+        return m;
+    }
+
+    // ---- texts ----
+
+    bool blank(int c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
+    // One more line, without the space around it.
+    void line(const byte[] src, int at, int n) {
+        while (n > 0 && try blank(try src[at])) { at++; n--; }
+        while (n > 0 && try blank(try src[at + n - 1])) { n--; }
+        if (n > CUT) { n = CUT; }
+        if (n == 0 || np + n + 1 > CUT) { return; }
+        if (np > 0) { try parts[np] = '\n'; np++; }
+        copy(parts, np, src, at, n); np += n;
+    }
+    void field_line(const byte[] src, Field m, int id) { Field f = try Proto::field(src, m, id); try line(src, f.at, f.n); }
+    // "[words more]", or behind the bracket.
+    void say(const byte[] words) { try line(words, 0, try Bytes::length(words)); }
+    void behind(const byte[] src, Field m, int id) {
+        Field f = try Proto::field(src, m, id); int n = f.n < 4000 ? f.n : 4000; int at = f.at;
+        while (n > 0 && try blank(try src[at])) { at++; n--; }
+        while (n > 0 && try blank(try src[at + n - 1])) { n--; }
+        if (n > 0) { try parts[np] = ' '; copy(parts, np + 1, src, at, n); np += n + 1; }
+    }
+    bool said(const byte[] otherwise) {
+        if (np == 0) { try say(otherwise); }
+        try Proto::number(6, (int)LETTER_TEXT); try Proto::bytes(7, parts, 0, np);
+        return true;
+    }
+
+    // A number as JavaScript writes it, for coordinates.
+    int number(byte[] dst, int at, double v) {
+        if (v < 0.0d) { try dst[at] = '-'; at++; v = -v; }
+        long ten = 1L; int k = 0;
+        while (k < 15 && (double)(long)(v * (double)ten + 0.5d) / (double)ten != v) { ten = ten * 10; k++; }
+        long all = (long)(v * (double)ten + 0.5d);
+        at = try Bytes::put_number(dst, at, all / ten catch 0L);
+        if (k == 0) { return at; }
+        long rest = all % ten catch 0L;
+        try dst[at] = '.'; at++;
+        for (int i = k - 1; i >= 0; i--) { try dst[at + i] = (byte)('0' + (int)(rest % 10)); rest = rest / 10; }
+        return at + k;
+    }
+    bool place(const byte[] src, Field m, bool live) {
+        try say("[Location]");
+        if (!live) { try field_line(src, m, 3); try field_line(src, m, 4); try field_line(src, m, 5); }
+        Field north = try Proto::field(src, m, 1); Field east = try Proto::field(src, m, 2);
+        if (north.id != 0 && east.id != 0) {
+            byte url[128]; int n = try Bytes::put(url, 0, "https://maps.google.com/?q=");
+            n = try number(url, n, long_double(north.value)); try url[n] = ','; n = try number(url, n + 1, long_double(east.value));
+            try line(url, 0, n);
+        }
+        return try said("[Location]");
+    }
+    // A double from its bits.
+    double long_double(long bits) {
+        int power = (int)(bits >> 52) & 2047; long m = bits & 0xfffffffffffffL;
+        if (power == 0 || power == 2047) { return 0.0d; }
+        double v = (double)(m | 0x10000000000000L);
+        for (power -= 1075; power < 0; power++) { v = v * 0.5d; }
+        for (; power > 0; power--) { v = v * 2.0d; }
+        return bits < 0 ? -v : v;
+    }
+
+    bool call(const byte[] src, Field m, bool mine) {
+        Field video = try Proto::field(src, m, 1); Field how = try Proto::field(src, m, 2); Field took = try Proto::field(src, m, 3); Field sort = try Proto::field(src, m, 4);
+        byte t[80]; int n = 0; int kind = sort.value == 2 ? 2 : video.value != 0 ? 1 : 0; int what = (int)how.value;
+        if ((what == 1 || what == 6 || what == 7) && !mine) {
+            n = try Bytes::put(t, 0, kind == 2 ? "[Missed voice chat]" : kind == 1 ? "[Missed video call]" : "[Missed voice call]");
+        } else {
+            n = try Bytes::put(t, 0, kind == 2 ? "[Voice chat]" : kind == 1 ? "[Video call]" : "[Voice call]");
+            long s = took.value;
+            if (what == 1 || what == 6 || what == 7) { n = try Bytes::put(t, n, " No answer"); }
+            else if (what == 3) { n = try Bytes::put(t, n, " Declined"); }
+            else if (what == 2) { n = try Bytes::put(t, n, " Failed"); }
+            else if (what == 4) { n = try Bytes::put(t, n, " Answered on another device"); }
+            else if (what == 5) { n = try Bytes::put(t, n, " Ongoing"); }
+            else if (s > 0) {
+                try t[n] = ' '; n++;
+                int minutes = (int)(s % 3600 / 60);
+                if (s >= 3600) { n = try Bytes::put_number(t, n, s / 3600); try t[n] = ':'; n++; if (minutes < 10) { try t[n] = '0'; n++; } }
+                n = try Bytes::put_number(t, n, minutes); try t[n] = ':'; n++;
+                if (s % 60 < 10) { try t[n] = '0'; n++; }
+                n = try Bytes::put_number(t, n, s % 60);
+            }
+        }
+        try line(t, 0, n);
+        return try said("");
+    }
+
+    // ---- files ----
+
+    // The numbers of its fields: type, text, name, size, height, width, seconds, a flag and what it means, seen once, key, path; the address is always 1.
+    void file(const byte[] src, Field m, LetterKind kind) {
+        int f[11];
+        if (kind == LETTER_IMAGE) { int is[] = { 2, 3, 0, 5, 6, 7, 0, 0, 25, 8, 11 }; copy(f, is); }
+        else if (kind == LETTER_VIDEO) { int is[] = { 2, 7, 0, 4, 9, 10, 5, 8, 20, 6, 13 }; copy(f, is); }
+        else if (kind == LETTER_AUDIO) { int is[] = { 2, 0, 0, 4, 0, 0, 5, 6, 21, 7, 9 }; copy(f, is); }
+        else if (kind == LETTER_FILE) { int is[] = { 2, 20, 8, 5, 0, 0, 0, 0, 0, 7, 10 }; copy(f, is); }
+        else { int is[] = { 5, 0, 0, 9, 6, 7, 0, 13, 0, 4, 8 }; copy(f, is); }
+        Field text; Field path = try Proto::field(src, m, f[10]); Field url = try Proto::field(src, m, 1); Field key = try Proto::field(src, m, f[9]);
+        if (f[1] != 0) { text = try Proto::field(src, m, f[1]); }
+        try Proto::number(6, (int)kind);
+        if (np > 0) { try Proto::bytes(7, parts, 0, np); }
+        else if (text.n > 0) { try Proto::bytes(7, src, text.at, try cut(src, text)); }
+        int at = try Proto::open(8);
+        try some(1, src, m, f[0], 200); try some(2, src, m, f[2], 1000);
+        for (int i = 3; i < 7; i++) {
+            if (try f[i] == 0) { continue; }
+            Field v = try Proto::field(src, m, try f[i]);
+            if (v.value > 0) { try Proto::number(i == 3 ? 3 : i == 4 ? 5 : i == 5 ? 4 : 6, v.value); }
+        }
+        int flags = 0;
+        if (f[7] != 0) { Field v = try Proto::field(src, m, f[7]); if (v.value != 0) { flags = kind == LETTER_AUDIO ? Written::VOICE : Written::LOOPS; } }
+        if (f[8] != 0) { Field v = try Proto::field(src, m, f[8]); if (v.value != 0) { flags = flags | Written::ONCE; } }
+        if (flags != 0) { try Proto::number(7, flags); }
+        if (key.n == 32 && path.n + url.n > 0) { try Proto::bytes(8, src, key.at, 32); try some(9, src, m, f[10], 4000); try some(10, src, m, 1, 4000); }
+        try Proto::close(at);
+    }
+    void some(int id, const byte[] src, Field m, int theirs, int most) { if (theirs == 0) { return; } Field f = try Proto::field(src, m, theirs); if (f.n > 0 && f.n <= most) { try Proto::bytes(id, src, f.at, f.n); } }
+    // How much of a very long text we take, not in the middle of a letter.
+    int cut(const byte[] src, Field f) {
+        if (f.n <= CUT) { return f.n; }
+        int n = CUT;
+        while (n > 0 && (try src[f.at + n] & 0xc0) == 0x80) { n--; }
+        return n;
+    }
+
+    // An order, a code to sign in with: its text, then what its buttons say; with a picture, a film or a file where a title would be.
+    bool business(const byte[] src, Field m, bool mine) {
+        Field t = try Proto::field(src, m, 4);
+        if (t.id == 0) { t = try Proto::field(src, m, 2); }
+        if (t.id == 0) {
+            Field i = try Proto::field(src, m, 5);
+            if (i.id != 0) { return try interactive(src, i); }
+            return try said("[Business message]");
+        }
+        try field_line(src, t, 2); try field_line(src, t, 6); try field_line(src, t, 7);
+        for (Field f = try Proto::first(src, t); f.id != 0; f = try Proto::next(src, f)) {
+            if (f.id != 8) { continue; }
+            for (int i = 2; i <= 4; i++) {
+                Field b = try Proto::field(src, f, i == 4 ? 1 : i); Field shown = try Proto::field(src, b, 1); Field to = try Proto::field(src, b, i == 4 ? 99 : 2);
+                if (shown.n + to.n == 0 || shown.n + to.n > 4000) { continue; }
+                byte k[4100]; int n = 1; k[0] = '[';
+                copy(k, n, src, shown.at, shown.n); n += shown.n;
+                if (shown.n > 0 && to.n > 0) { n = try Bytes::put(k, n, ": "); }
+                copy(k, n, src, to.at, to.n); n += to.n;
+                try k[n] = ']'; try line(k, 0, n + 1);
+                break;
+            }
+        }
+        Field p = try Proto::field(src, t, 3); LetterKind kind = LETTER_IMAGE;
+        if (p.id == 0) { p = try Proto::field(src, t, 4); kind = LETTER_VIDEO; }
+        if (p.id == 0) { p = try Proto::field(src, t, 1); kind = LETTER_FILE; }
+        if (p.id != 0) { try file(src, p, kind); return true; }
+        return try said("[Business message]");
+    }
+    bool interactive(const byte[] src, Field m) {
+        Field head = try Proto::field(src, m, 1);
+        try field_line(src, head, 1); try field_line(src, head, 2);
+        try field_line(src, try Proto::field(src, m, 2), 1); try field_line(src, try Proto::field(src, m, 3), 1);
+        return try said("[Interactive message]");
+    }
+
+    // ---- which kind it is ----
+
+    // The number of the field that says what it is, in the order in which the current client looks. 0: none we know to show.
+    int which(const byte[] src, Field m) {
+        int looked[] = { 1, 6, 3, 9, 8, 7, 26, 66, 4, 13, 5, 18, 42, 43, 45, 69, 25, 29, 36, 39, 28, 75, 49, 60, 64 };
+        for (int i = 0; i < 25; i++) {
+            Field f = try Proto::field(src, m, try looked[i]);
+            if (f.id == 6) { Field text = try Proto::field(src, f, 1); if (text.id == 0) { continue; } }
+            if (f.id != 0) { return f.id; }
+        }
+        return 0;
+    }
+    bool hidden(int id) {
+        int never[] = { 35, 2, 12, 46, 83, 82, 91, 102, 70, 63, 51, 50, 56, 71, 76 };
+        for (int i = 0; i < 15; i++) { if (try never[i] == id) { return true; } }
+        return false;
+    }
+    void name(int id, byte[] dst) {
+        switch (id) {
+            case 10: copy(dst, "call"); case 11: copy(dst, "chat"); case 14: copy(dst, "highlyStructuredMessage"); case 15: copy(dst, "fastRatchetKeySenderKeyDistributionMessage");
+            case 16: copy(dst, "sendPaymentMessage"); case 22: copy(dst, "requestPaymentMessage"); case 23: copy(dst, "declinePaymentRequestMessage"); case 24: copy(dst, "cancelPaymentRequestMessage");
+            case 30: copy(dst, "productMessage"); case 31: copy(dst, "deviceSentMessage"); case 38: copy(dst, "orderMessage"); case 41: copy(dst, "invoiceMessage");
+            case 44: copy(dst, "paymentInviteMessage"); case 47: copy(dst, "stickerSyncRmrMessage"); case 48: copy(dst, "interactiveResponseMessage"); case 54: copy(dst, "requestPhoneNumberMessage");
+            case 61: copy(dst, "scheduledCallCreationMessage"); case 62: copy(dst, "groupMentionedMessage"); case 65: copy(dst, "scheduledCallEditMessage"); case 67: copy(dst, "botInvokeMessage");
+            case 72: copy(dst, "bcallMessage"); case 77: copy(dst, "commentMessage"); case 78: copy(dst, "newsletterAdminInviteMessage"); case 85: copy(dst, "eventCoverImage");
+            case 86: copy(dst, "stickerPackMessage"); case 87: copy(dst, "statusMentionMessage"); case 88: copy(dst, "pollResultSnapshotMessage"); case 90: copy(dst, "pollCreationOptionImageMessage");
+            case 92: copy(dst, "groupStatusMentionMessage"); case 93: copy(dst, "pollCreationMessageV4"); case 95: copy(dst, "statusAddYours"); case 97: copy(dst, "richResponseMessage");
+            case 98: copy(dst, "statusNotificationMessage"); case 99: copy(dst, "limitSharingMessage"); case 100: copy(dst, "botTaskMessage"); case 101: copy(dst, "questionMessage");
+            case 104: copy(dst, "botForwardedMessage"); case 105: copy(dst, "statusQuestionAnswerMessage"); case 106: copy(dst, "questionReplyMessage"); case 107: copy(dst, "questionResponseMessage");
+            case 109: copy(dst, "statusQuotedMessage"); case 110: copy(dst, "statusStickerInteractionMessage"); case 111: copy(dst, "pollCreationMessageV5"); case 113: copy(dst, "newsletterFollowerInviteMessageV2");
+            case 114: copy(dst, "pollResultSnapshotMessageV3"); case 6: copy(dst, "extendedTextMessage"); case 74: copy(dst, "lottieStickerMessage");
+            default: { }
+        }
+    }
+    // One that we cannot show, unless it only changes something elsewhere.
+    bool unknown(const byte[] src, Field m) {
+        bool any = false; byte title[64];
+        for (Field f = try Proto::first(src, m); f.id != 0; f = try Proto::next(src, f)) {
+            if (try hidden(f.id)) { any = true; continue; }
+            if (f.id == 80) { try say("[Message shown only on your phone]"); break; }
+            fill(title, 0); try name(f.id, title);
+            if (title[0] != 0) { break; }
+        }
+        if (np == 0) {
+            if (any && title[0] == 0) { return false; }
+            np = try Bytes::put(parts, 0, "[Unsupported WhatsApp message: "); np = try Bytes::put(parts, np, title[0] == 0 ? "unknown" : title); np = try Bytes::put(parts, np, "]");
+        }
+        try Proto::number(6, (int)LETTER_UNKNOWN); try Proto::bytes(7, parts, 0, np);
+        return true;
+    }
+
+    // Where its ContextInfo is.
+    Field context(const byte[] src, Field m) {
+        int kind = try which(src, m); Field none;
+        if (kind == 0 || kind == 1 || kind == 49 || kind == 60 || kind == 64) { return none; }
+        int id = kind == 42 || kind == 36 ? 8 : kind == 43 || kind == 25 || kind == 29 ? 3 : kind == 45 ? 15 : kind == 39 ? 4 : kind == 28 ? 7 : kind == 75 ? 1 : 17;
+        return try Proto::field(src, try Proto::field(src, m, kind), id);
+    }
+    pub int timer(const byte[] src, Field m) {
+        Field p = try Proto::field(src, m, 12); Field t;
+        if (p.id != 0) { Field type = try Proto::field(src, p, 2); if (type.value != 3) { return -1; } t = try Proto::field(src, p, 4); return (int)t.value; }
+        t = try Proto::field(src, try context(src, m), 25);
+        return t.id == 0 ? -1 : (int)t.value;
+    }
+
+    pub bool put(const byte[] src, Field m, bool mine) {
+        int from = Proto::n;
+        int never[] = { 12, 46, 83, 82 };
+        for (int i = 0; i < 4; i++) { Field f = try Proto::field(src, m, try never[i]); if (f.id != 0) { return false; } }
+        if (!try body(src, m, mine)) { Proto::n = from; return false; }
+        Field c = try context(src, m); Field id = try Proto::field(src, c, 1);
+        if (id.n > 0 && id.n < 128) {
+            int at = try Proto::open(9);
+            try Proto::bytes(1, src, id.at, id.n);
+            Field who = try Proto::field(src, c, 2);
+            if (who.n > 0 && who.n < 128) { byte jid[128]; int n = try Known::name(src, who.at, who.n, jid); try Proto::bytes(2, jid, 0, n); }
+            try quoted(src, try bare(src, try Proto::field(src, c, 3)));
+            try Proto::close(at);
+        }
+        int many = 0;
+        for (Field f = try Proto::first(src, c); f.id != 0 && many < 1024; f = try Proto::next(src, f)) {
+            if (f.id != 15 || f.n == 0 || f.n >= 128) { continue; }
+            byte jid[128]; int n = try Known::name(src, f.at, f.n, jid); try Proto::bytes(13, jid, 0, n); many++;
+        }
+        return true;
+    }
+    // The first 160 letters of what is answered.
+    void quoted(const byte[] src, Field m) {
+        int from = Proto::n;
+        if (m.n == 0 || !try body(src, m, false)) { return; }
+        Field text = try Proto::field(Proto::b, try Proto::whole(from, Proto::n - from), 7);
+        byte t[644]; int n = 0; int letters = 0;
+        for (int i = 0; i < text.n && n < 640; i++) {
+            int c = try Proto::b[text.at + i];
+            if ((c & 0xc0) != 0x80) { letters++; if (letters > 160) { break; } }
+            try t[n] = (byte)c; n++;
+        }
+        Proto::n = from;
+        if (n > 0) { try Proto::bytes(3, t, 0, n); }
+    }
+
+    bool body(const byte[] src, Field m, bool mine) {
+        int kind = try which(src, m); Field f = try Proto::field(src, m, kind);
+        np = 0;
+        switch (kind) {
+            case 0: return try unknown(src, m);
+            case 1: { try Proto::number(6, (int)LETTER_TEXT); try Proto::bytes(7, src, f.at, try cut(src, f)); }
+            case 6: { Field t = try Proto::field(src, f, 1); try Proto::number(6, (int)LETTER_TEXT); try Proto::bytes(7, src, t.at, try cut(src, t)); }
+            case 3: try file(src, f, LETTER_IMAGE);
+            case 9, 66: try file(src, f, LETTER_VIDEO);
+            case 8: try file(src, f, LETTER_AUDIO);
+            case 7: try file(src, f, LETTER_FILE);
+            case 26: try file(src, f, LETTER_STICKER);
+            case 4: { try say("[Contact]"); try behind(src, f, 1); return try said(""); }
+            case 13: {
+                try say("[Contacts]"); try behind(src, f, 1);
+                for (Field c = try Proto::first(src, f); c.id != 0; c = try Proto::next(src, c)) { if (c.id == 2) { try field_line(src, c, 1); } }
+                return try said("");
+            }
+            case 5: return try place(src, f, false);
+            case 18: return try place(src, f, true);
+            case 42: { try field_line(src, f, 6); try field_line(src, f, 7); return try said("[Interactive message]"); }
+            case 43: { try field_line(src, f, 2); try field_line(src, f, 1); return try said("[Button response]"); }
+            case 45: return try interactive(src, f);
+            case 69: return try call(src, f, mine);
+            case 25: return try business(src, f, mine);
+            case 29: { try field_line(src, f, 2); return try said("[Button response]"); }
+            case 36: {
+                try field_line(src, f, 1); try field_line(src, f, 2); try field_line(src, f, 7);
+                Field b = try Proto::field(src, f, 3);
+                if (b.n > 0 && b.n < 1000) { byte k[1002]; k[0] = '['; copy(k, 1, src, b.at, b.n); try k[b.n + 1] = ']'; try line(k, 0, b.n + 2); }
+                return try said("[Interactive message]");
+            }
+            case 39: { try field_line(src, f, 1); try field_line(src, f, 5); return try said("[List response]"); }
+            case 28: { try say("[Group invite]"); try behind(src, f, 4); try field_line(src, f, 6); return try said(""); }
+            case 75: {
+                Field off = try Proto::field(src, f, 2);
+                try say(off.value != 0 ? "[Event, cancelled]" : "[Event]"); try behind(src, f, 3);
+                try field_line(src, f, 4); try field_line(src, try Proto::field(src, f, 5), 3); try field_line(src, f, 6);
+                return try said("");
+            }
+            default: {                                      // a poll
+                try say("[Poll]"); try behind(src, f, 2);
+                for (Field o = try Proto::first(src, f); o.id != 0; o = try Proto::next(src, o)) {
+                    Field t = try Proto::field(src, o, 1);
+                    if (o.id != 3 || t.n == 0 || t.n > 1000) { continue; }
+                    byte k[1010]; int n = try Bytes::put(k, 0, "• "); copy(k, n, src, t.at, t.n); try line(k, 0, n + t.n);
+                }
+                return try said("");
+            }
+        }
+        return true;
+    }
+}

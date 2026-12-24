@@ -1,0 +1,444 @@
+// The messages of the WhatsApp chats, on the disk and, those that are looked at, in memory.
+//
+// A chat's messages lie in sheets of up to 128 in a row, oldest first, each a file of its own: wa-chats/12. A few are
+// in memory at a time, as pages. One message is a protobuf of our own (Written knows its fields).
+//
+//     Found f = try Pages::put(c, seconds, true, body, at, n);         // one that is new; false: from the history
+//     Found f = try Pages::by_id(c, id);                               // by the id it is shown with; f.page is null if there is none
+//     Found f = try Pages::by_name(c, wa, at, n, mine, seconds);       // by WhatsApp's; seconds may be 0
+//     int k = try Pages::body(f, dst);
+//     f = try Pages::change(f, body, at, n);                           // another text for it
+//     for (Found f = try Pages::last(c); f.page != null; f = try Pages::before(f)) { ... }
+//
+// The next call may put another page in the place of the one that was found.
+//
+// A message that comes now goes into Keep with the ratchet it was decrypted with, and into its page. The page is written
+// a while later, and a minute after that, when it is surely on the disk, the message leaves Keep. If dc ends in between,
+// those in Keep are put into their pages again. History goes to its page alone: whoever puts it in does so again if dc
+// ends before `settled`.
+//
+// The id a message is shown with has its second in it, then its place among those of the same second, then its chat:
+// that is their order.
+struct Sheet { Talk@ talk; Sheet@ before; Sheet@ next; int file; long from; int count; Page@ page; bool fresh; }     // from: no message in it has a smaller id, unless it is the oldest. fresh: its file is not written yet
+struct Page {
+    Sheet@ sheet; int used; int since;      // when it was last asked for, and since when it differs from its file
+    bool dirty; bool past;                  // there is history in it that is not in its file
+    int count; int n;
+    int starts[132]; byte b[262144];        // each message: its length with this, a hash of its name, its id, the body
+}
+struct Found { Page@ page; int i; }
+struct Late { Talk@ talk; int no; long id; int written; bool loose; }   // in Keep. written: when its page went to the disk; loose: it is not in its page
+struct Gone { int file; int at; }
+
+module Pages {
+    const int MOST = 128; const int FULL = 49152; const int HEAD = 16; pub const int LONGEST = 100000; const int MANY = 16;
+    const int MAGIC = 0x31706364;
+    Late late[*]; Gone gone[*];
+    int turn; int files; int looked; int stamp;        // stamp: in all files, so that one an earlier account has left is not taken for ours
+    byte one[262144];
+    pub int soon = 10000; pub int sure = 60000;         // ms until a page is written, and until it is taken to be on the disk
+
+    void path(int file, byte[] dst) { fill(dst, 0); try Bytes::put_number(dst, try Bytes::put(dst, 0, "wa-chats/"), file); }
+    void title(int no, long id, byte[] dst) {
+        fill(dst, 0);
+        int at = try Bytes::put_number(dst, try Bytes::put(dst, 0, "msg."), no);
+        try Bytes::put_number(dst, try Bytes::put(dst, at, "."), id);
+    }
+
+    // ---- sheets and pages ----
+
+    pub void known(Talk@ c, int file, long from, int many) {
+        Sheet@ s = try new Sheet;
+        try s.talk = c; try s.file = file; try s.from = from; try s.count = many; try s.before = try c.latest;
+        if (try c.latest == null) { try c.oldest = s; } else { try c.latest.next = s; }
+        try c.latest = s; try c.count += many;
+        if (file > files) { files = file; }
+    }
+    long limit(Sheet@ s) { return try s.next == null ? 0x7fffffffffffffffL : try s.next.from; }
+
+    // What Keep has from the last time, once all chats are there.
+    pub void begin() {
+        byte b[4];
+        if (try Keep::read("chats", b) != 4) { try System::random(b, 0, 4); try Keep::write("chats", b, 4); }
+        stamp = try get_int(b, 0);
+        for (Kept@ k = try Keep::after(null, "msg."); k != null; k = try Keep::after(k, "msg.")) {
+            byte called[128]; try Keep::title(k, called);
+            Late l; int i = 4;
+            while (try called[i] != '.') { l.no = l.no * 10 + try called[i] - '0'; i++; }
+            for (i++; try called[i] != 0; i++) { l.id = l.id * 10 + try called[i] - '0'; }
+            for (Talk@ c in Talk) { if (try c.no == l.no) { l.talk = c; break; } }
+            if (l.talk == null) { l.written = 1; } else { l.loose = true; try l.talk.loose += 1; }     // of no chat: it is over
+            try push(late, l);
+        }
+        for (Kept@ k = try Keep::after(null, "drop."); k != null; k = try Keep::after(k, "drop.")) {
+            byte called[128]; try Keep::title(k, called);
+            Gone g; g.at = time_ms();
+            for (int i = 5; try called[i] != 0; i++) { g.file = g.file * 10 + try called[i] - '0'; }
+            if (g.file > files) { files = g.file; }
+            try push(gone, g);
+        }
+    }
+
+    Page@ room() {
+        if (count(Page) < MANY) { return try new Page; }
+        Page@ old = null;
+        for (Page@ p in Page) { if (old == null || try p.used - try old.used < 0) { old = p; } }
+        try flush(old);
+        if (alive(try old.sheet)) { try old.sheet.page = null; }
+        try old.sheet = null; try old.count = 0; try old.n = 0; try old.past = false;
+        return old;
+    }
+    Page@ take(Sheet@ s) {
+        Page@ p = try s.page;
+        turn++;
+        if (p != null) { try p.used = turn; return p; }
+        p = try room();
+        try p.used = turn; try p.sheet = s; try s.page = p;
+        byte name[32]; try path(try s.file, name);
+        int n = try s.fresh ? 0 : file_read(name, one) catch 0;
+        int at = HEAD; long last = 0;
+        if (n < HEAD || try get_int(one, 0) != MAGIC || try get_int(one, 4) != n || try get_int(one, 8) != try s.talk.no || try get_int(one, 12) != stamp) { n = 0; }
+        while (at + HEAD <= n) {
+            int k = try get_int(one, at); long id = try long_at(one, at + 8);
+            if (k < HEAD || k > n - at) { break; }
+            if (id > last && id < try limit(s) && (id >= try s.from || try s.before == null) && try p.count < 130) {
+                try p.starts[try p.count] = try p.n; try p.count += 1;
+                try copy(p.b, try p.n, one, at, k); try p.n += k;
+                last = id;
+            }
+            at += k;
+        }
+        try s.talk.count += try p.count - try s.count; try s.count = try p.count;
+        return p;
+    }
+    long long_at(const byte[] b, int at) { return try get_int(b, at) & 0xffffffffL | (long)(try get_int(b, at + 4)) << 32; }
+    void put_long(byte[] b, int at, long v) { try put_int(b, at, (int)v); try put_int(b, at + 4, (int)(v >> 32)); }
+
+    void flush(Page@ p) {
+        if (!try p.dirty || !alive(try p.sheet)) { return; }
+        Sheet@ s = try p.sheet;
+        int n = HEAD + try p.n;
+        try put_int(one, 0, MAGIC); try put_int(one, 4, n); try put_int(one, 8, try s.talk.no); try put_int(one, 12, stamp);
+        try copy(one, HEAD, p.b, 0, try p.n);
+        byte name[32]; try path(try s.file, name);
+        try file_write_later(name, one, n);
+        try p.dirty = false; try p.past = false; try s.fresh = false;
+        if (try p.count == 0) { return; }
+        long from = try id_at(p, 0); long to = try id_at(p, try p.count - 1);
+        for (int i = 0; i < len(late); i++) {
+            if (try late[i].talk == try s.talk && !try late[i].loose && try late[i].id >= from && try late[i].id <= to) { try late[i].written = time_ms() | 1; }
+        }
+    }
+    void touch(Page@ p, bool past) { if (!try p.dirty) { try p.dirty = true; try p.since = time_ms(); } if (past) { try p.past = true; } }
+
+    pub long id_at(Page@ p, int i) { return try long_at(p.b, try p.starts[i] + 8); }
+    int size_at(Page@ p, int i) { return try get_int(p.b, try p.starts[i]); }
+    // The first whose id is not smaller.
+    int search(Page@ p, long id) {
+        int a = 0; int z = try p.count;
+        while (a < z) { int mid = (a + z) / 2; if (try id_at(p, mid) < id) { a = mid + 1; } else { z = mid; } }
+        return a;
+    }
+    Sheet@ sheet_of(Talk@ c, long id) {
+        Sheet@ s = try c.latest;
+        while (s != null && try s.before != null && id < try s.from) { s = try s.before; }
+        return s;
+    }
+
+    void insert(Page@ p, int i, long id, int hash, const byte[] src, int at, int n) {
+        int from = i < try p.count ? try p.starts[i] : try p.n; int k = n + HEAD;
+        try copy(p.b, from + k, p.b, from, try p.n - from);
+        for (int j = try p.count; j > i; j--) { try p.starts[j] = try p.starts[j - 1] + k; }
+        try p.starts[i] = from; try p.count += 1; try p.n += k;
+        try put_int(p.b, from, k); try put_int(p.b, from + 4, hash); try put_long(p.b, from + 8, id);
+        try copy(p.b, from + HEAD, src, at, n);
+        try p.sheet.count += 1; try p.sheet.talk.count += 1;
+    }
+    void cut(Page@ p, int i) {
+        int from = try p.starts[i]; int k = try size_at(p, i);
+        try copy(p.b, from, p.b, from + k, try p.n - from - k);
+        for (int j = i + 1; j < try p.count; j++) { try p.starts[j - 1] = try p.starts[j] - k; }
+        try p.count -= 1; try p.n -= k;
+        try p.sheet.count -= 1; try p.sheet.talk.count -= 1;
+    }
+
+    // A page that is too long becomes two, each in a file of its own: until Keep says so the old one counts.
+    void split(Page@ p) {
+        if (try p.count < 2 || (try p.count <= MOST && try p.n <= FULL)) { return; }
+        Sheet@ s = try p.sheet; Talk@ c = try s.talk;
+        Page@ q = try room();                       // p was used last, so this is another
+        Sheet@ t = try new Sheet;
+        try t.talk = c; try t.before = s; try t.next = try s.next; try s.next = t;
+        if (try t.next == null) { try c.latest = t; } else { try t.next.before = t; }
+        int half = 1;
+        while (half < try p.count - 1 && half < (try p.count + 1) / 2 && try p.starts[half] < try p.n / 2) { half++; }
+        int from = try p.starts[half];
+        try copy(q.b, 0, p.b, from, try p.n - from); try q.n = try p.n - from; try q.count = try p.count - half;
+        for (int i = 0; i < try q.count; i++) { try q.starts[i] = try p.starts[half + i] - from; }
+        try p.n = from; try p.count = half;
+        try t.from = try id_at(q, 0); try t.count = try q.count; try s.count = half;
+        turn++; try q.used = turn; try q.sheet = t; try t.page = q;
+        try unused(try s.file);
+        files++; try s.file = files; files++; try t.file = files;
+        try q.dirty = true; try p.dirty = true;
+        try flush(p); try flush(q);
+        try Chats::keep(c);
+    }
+    void unused(int file) {
+        byte called[24]; fill(called, 0); try Bytes::put_number(called, try Bytes::put(called, 0, "drop."), file);
+        try Keep::write(called, called, 1);
+        Gone g; g.file = file; g.at = time_ms(); try push(gone, g);
+    }
+
+    // ---- those that wait in Keep ----
+
+    void remember(Talk@ c, long id, const byte[] src, int at, int n, bool known_one) {
+        byte called[48]; try title(try c.no, id, called);
+        try Keep::write_from(called, src, at, n);
+        for (int i = len(late) - 1; i >= 0 && known_one; i--) { if (try late[i].id == id && try late[i].talk == c) { try late[i].written = 0; return; } }
+        Late l; l.talk = c; l.no = try c.no; l.id = id;
+        try push(late, l);
+    }
+    void settle(Talk@ c) {
+        if (try c.loose == 0) { return; }
+        for (int i = 0; i < len(late); i++) {
+            if (try late[i].talk != c || !try late[i].loose) { continue; }
+            long id = try late[i].id;
+            byte called[48]; try title(try c.no, id, called);
+            int n = try Keep::read(called, two);
+            try late[i].loose = false;
+            if (n <= 0) { continue; }
+            Page@ p = try page_for(c, id); int k = try search(p, id);
+            if (k < try p.count && try id_at(p, k) == id) { try cut(p, k); }
+            try insert(p, k, id, try Written::hash(two, 0, n), two, 0, n); try touch(p, false);
+            try split(p);
+        }
+        try c.loose = 0;
+    }
+    byte two[262144];
+    Page@ page_for(Talk@ c, long id) {
+        if (try c.latest == null) { files++; try known(c, files, 0L, 0); try c.latest.fresh = true; try Chats::keep(c); }
+        return try take(try sheet_of(c, id));
+    }
+
+    // ---- what others call ----
+
+    // The id for a new one of that second: after all others of it, or before them if it is history, which comes newest first.
+    long next_id(Talk@ c, long seconds, bool live) {
+        long low = try Homes::when((seconds < 1420070401L ? 1420070401L : seconds) * 1000L, 0L);
+        long middle = low + (32000L << 16); long top = low + (64000L << 16);
+        if (try c.latest == null) { return middle | try c.no; }
+        if (live) {
+            Page@ p = try take(try sheet_of(c, top)); int i = try search(p, top) - 1;
+            if (i < 0) { return middle | try c.no; }
+            long is = try id_at(p, i);
+            return is < low ? middle | try c.no : is + 65536;
+        }
+        Sheet@ s = try sheet_of(c, low);
+        Page@ p = try take(s); int i = try search(p, low);
+        if (i == try p.count) { if (try s.next == null) { return middle | try c.no; } p = try take(try s.next); i = 0; if (try p.count == 0) { return middle | try c.no; } }
+        long is = try id_at(p, i);
+        return is >= top ? middle | try c.no : is - 65536;
+    }
+
+    pub Found put(Talk@ c, long seconds, bool live, const byte[] src, int at, int n) {
+        if (n > LONGEST) { fail TooBig; }
+        try settle(c);
+        long id = try next_id(c, seconds, live);
+        Page@ p = try page_for(c, id);
+        try insert(p, try search(p, id), id, try Written::hash(src, at, n), src, at, n);
+        try touch(p, !live);
+        if (live) { try remember(c, id, src, at, n, false); }
+        try split(p);
+        return try by_id(c, id);
+    }
+
+    pub Found by_id(Talk@ c, long id) {
+        Found f;
+        try settle(c);
+        if (try c.latest == null) { return f; }
+        Page@ p = try take(try sheet_of(c, id)); int i = try search(p, id);
+        if (i < try p.count && try id_at(p, i) == id) { f.page = p; f.i = i; }
+        return f;
+    }
+
+    pub Found by_name(Talk@ c, const byte[] wa, int at, int n, bool mine, long seconds) {
+        Found f;
+        try settle(c);
+        int h = try Written::hash_of(wa, at, n, mine);
+        long low = seconds == 0 ? 0L : try Homes::when((seconds - 86400) * 1000, 0L);
+        long high = seconds == 0 ? 0x7fffffffffffffffL : try Homes::when((seconds + 86400) * 1000, 0L);
+        for (Sheet@ s = try c.latest; s != null; s = try s.before) {
+            if (try s.from > high) { continue; }
+            Page@ p = try take(s);
+            for (int i = try p.count - 1; i >= 0; i--) {
+                int from = try p.starts[i];
+                if (try get_int(p.b, from + 4) == h && try Written::is(p.b, from + HEAD, try size_at(p, i) - HEAD, wa, at, n, mine)) { f.page = p; f.i = i; return f; }
+            }
+            if (try s.from < low) { break; }
+        }
+        return f;
+    }
+
+    // The one that f answers, if it is not too far back.
+    pub Found earlier(Found f, const byte[] wa, int at, int n) {
+        int ours = try Written::hash_of(wa, at, n, true); int theirs = try Written::hash_of(wa, at, n, false);
+        for (int k = 0; k < 400 && f.page != null; k++) {
+            int from = try f.page.starts[f.i]; int h = try get_int(f.page.b, from + 4);
+            if ((h == ours || h == theirs) && try Written::is(f.page.b, from + HEAD, try size_at(f.page, f.i) - HEAD, wa, at, n, h == ours)) { return f; }
+            f = try before(f);
+        }
+        Found none; return none;
+    }
+    // The first whose id is not smaller.
+    pub Found near(Talk@ c, long which) {
+        Found f;
+        try settle(c);
+        if (try c.latest == null) { return f; }
+        f.page = try take(try sheet_of(c, which)); f.i = try search(f.page, which) - 1;
+        return try after(f);
+    }
+
+    pub long id(Found f) { return try id_at(f.page, f.i); }
+    pub int body(Found f, byte[] dst) {
+        int n = try size_at(f.page, f.i) - HEAD;
+        try copy(dst, 0, f.page.b, try f.page.starts[f.i] + HEAD, n);
+        return n;
+    }
+
+    // `live`: through Keep, as put.
+    pub Found change(Found f, bool live, const byte[] src, int at, int n) {
+        Page@ p = f.page; long id_was = try id_at(p, f.i); Talk@ c = try p.sheet.talk;
+        if (n > LONGEST) { fail TooBig; }
+        try cut(p, f.i);
+        try insert(p, f.i, id_was, try Written::hash(src, at, n), src, at, n);
+        try touch(p, !live);
+        if (live || try waits(c, id_was)) { try remember(c, id_was, src, at, n, true); }
+        try split(p);
+        return try by_id(c, id_was);
+    }
+    bool waits(Talk@ c, long which) { for (int i = 0; i < len(late); i++) { if (try late[i].id == which && try late[i].talk == c) { return true; } } return false; }
+
+    pub Found last(Talk@ c) {
+        Found f;
+        try settle(c);
+        if (try c.latest == null) { return f; }
+        f.page = try take(try c.latest); f.i = try f.page.count;
+        return try before(f);
+    }
+    pub Found before(Found f) {
+        f.i--;
+        while (f.i < 0) {
+            Sheet@ s = try f.page.sheet.before;
+            if (s == null) { f.page = null; return f; }
+            f.page = try take(s); f.i = try f.page.count - 1;
+        }
+        return f;
+    }
+    pub Found after(Found f) {
+        f.i++;
+        while (f.i >= try f.page.count) {
+            Sheet@ s = try f.page.sheet.next;
+            if (s == null) { f.page = null; return f; }
+            f.page = try take(s); f.i = 0;
+        }
+        return f;
+    }
+    // The one at that place, 0 the oldest.
+    pub Found at(Talk@ c, int i) {
+        Found f;
+        try settle(c);
+        for (Sheet@ s = try c.oldest; s != null && i >= 0; s = try s.next) {
+            if (i >= try s.count) { i -= try s.count; continue; }
+            f.page = try take(s); f.i = i;
+            if (i < try f.page.count) { return f; }
+            i -= try f.page.count; f.page = null;
+        }
+        return f;
+    }
+
+    // All that is in one chat goes into another.
+    pub void move(Talk@ from, Talk@ to) {
+        try settle(from); try settle(to);
+        for (Sheet@ s = try from.oldest; s != null; s = try s.next) {
+            for (int i = 0; ; i++) {
+                Page@ p = try take(s);
+                if (i >= try p.count) { break; }
+                long id = try id_at(p, i) & ~0xffffL | try to.no;
+                int k = try size_at(p, i) - HEAD; int h = try get_int(p.b, try p.starts[i] + 4);
+                try copy(two, 0, p.b, try p.starts[i] + HEAD, k);
+                Field name = try Proto::field(two, try Proto::whole(0, k), 1); Field mine = try Proto::field(two, try Proto::whole(0, k), 2);
+                Found same = try by_name(to, two, name.at, name.n, mine.value != 0, (id >> 22) / 1000 + 1420070400L);
+                if (same.page != null) { continue; }
+                same = try by_id(to, id);
+                while (same.page != null) { id += 65536; same = try by_id(to, id); }
+                p = try page_for(to, id);
+                try insert(p, try search(p, id), id, h, two, 0, k); try touch(p, false);
+                if (id > try to.newest) { try to.newest = id; }
+                try split(p);
+            }
+        }
+        for (Page@ p in Page) { if (alive(try p.sheet) && try p.sheet.talk == to) { try flush(p); } }        // on their way before Keep says that the other is gone
+    }
+    // Its messages are not needed any more.
+    pub void drop(Talk@ c) {
+        for (int i = len(late) - 1; i >= 0; i--) {
+            if (try late[i].talk != c) { continue; }
+            byte called[48]; try title(try c.no, try late[i].id, called); try Keep::remove(called);
+            try no_longer(i);
+        }
+        Sheet@ s = try c.oldest;
+        while (s != null) {
+            Sheet@ then = try s.next; Page@ p = try s.page;
+            if (p != null) { try p.sheet = null; try p.dirty = false; try p.past = false; try p.used = turn - 100000; }
+            try unused(try s.file); try free s;
+            s = then;
+        }
+        try c.oldest = null; try c.latest = null; try c.count = 0;
+    }
+    void no_longer(int i) { try late[i] = try late[len(late) - 1]; try resize(late, len(late) - 1); }
+    // All files, at logging out.
+    pub void erase() {
+        byte name[32];
+        for (Sheet@ s in Sheet) { try path(try s.file, name); file_remove(name) catch { } }
+        for (int i = 0; i < len(gone); i++) { try path(try gone[i].file, name); file_remove(name) catch { } }
+    }
+    pub void let_go() {
+        try resize(late, 0); try resize(gone, 0); files = 0;
+        for (Page@ p in Page) { try free p; }
+        for (Sheet@ s in Sheet) { try free s; }
+    }
+
+    // Everything that was put in as history is on the disk.
+    pub bool settled() {
+        for (Page@ p in Page) { if (try p.past) { return false; } }
+        return (file_writes_left() catch 1) == 0 && try Keep::saved();
+    }
+    // Every page that differs from its file goes to the disk.
+    pub void write_all() { for (Page@ p in Page) { try flush(p); } }
+
+    // Each tick.
+    pub void step() {
+        for (Page@ p in Page) {
+            if (try p.dirty && (time_ms() - p.since > soon || len(late) > 1000)) { try flush(p); break; }
+        }
+        for (int i = 0; i < len(late); i++) { if (try late[i].loose) { try settle(try late[i].talk); break; } }
+        if (time_ms() - looked < 1000) { return; }
+        looked = time_ms();
+        bool news = false;
+        for (int i = len(late) - 1; i >= 0; i--) {
+            int since = try late[i].written;
+            if (since == 0 || time_ms() - since < sure) { continue; }
+            byte called[48]; try title(try late[i].no, try late[i].id, called);
+            try Keep::remove(called); try no_longer(i); news = true;
+        }
+        if (len(gone) > 0 && time_ms() - try gone[0].at > sure && (file_writes_left() catch 1) == 0) {
+            int file = try gone[0].file;
+            byte called[48]; try path(file, called); file_remove(called) catch { }
+            fill(called, 0); try Bytes::put_number(called, try Bytes::put(called, 0, "drop."), file); try Keep::remove(called);
+            for (int i = 1; i < len(gone); i++) { try gone[i - 1] = try gone[i]; }
+            try resize(gone, len(gone) - 1); news = true;
+        }
+        if (news) { try Keep::save(); }
+    }
+}

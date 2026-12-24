@@ -1,0 +1,103 @@
+// The messages of WhatsApp's chats: what comes in is decrypted, answered, kept and shown.
+module Mail {
+    byte made[262144]; byte was[262144];
+
+    // Keeps the message that stands in Proto::b from `from` on, and takes it from there. One we have stays as it is, unless
+    // this is a later edit of it, or says what we could not read before; what it lacks is filled in. `live`: it came with a
+    // key that has been used up, so it goes to the disk together with that. Whether it is new; `spot` is where it is now.
+    pub Found spot; pub bool other;                 // other: it was there, and is different now
+    pub bool keep(Talk@ c, int from, bool live) {
+        int n = Proto::n - from; Proto::n = from;
+        if (n > Pages::LONGEST) { fail TooBig; }
+        copy(made, 0, Proto::b, from, n);
+        Letter l = try Written::open(made, n);
+        other = false;
+        spot = try Pages::by_name(c, made, l.wa.at, l.wa.n, l.mine, l.at);
+        if (spot.page == null) {
+            spot = try Pages::put(c, l.at, live, made, 0, n);
+            long id = try Pages::id(spot);
+            if (id > try c.newest) { try c.newest = id; }
+            return true;
+        }
+        int m = try Pages::body(spot, was); Letter o = try Written::open(was, m);
+        if (o.gone) { return false; }
+        bool newer = l.edited > o.edited || (o.kind == LETTER_UNKNOWN && l.kind != LETTER_UNKNOWN);
+        Field key = try Proto::field(was, o.file, 8); Field theirs = try Proto::field(made, l.file, 8);
+        bool file = !newer && o.file.id != 0 && key.n == 0 && theirs.n > 0;
+        if (newer) { try Written::envelope(was, m); } else if (file) { try Written::without(was, m, 8); } else { copy(Proto::b, from, was, 0, m); Proto::n = from + m; }
+        bool changed = newer || file;
+        for (Field f = l.wa; f.id != 0; f = try Proto::next(made, f)) {
+            bool takes = newer && (f.id >= 6 && f.id <= 8 || f.id == 13) || file && f.id == 8
+                       || f.id == 5 && o.nick.id == 0 || f.id == 3 && o.from.id == 0 && !o.mine || f.id == 9 && o.quote.id == 0;
+            if (f.id == 10) { Field whose = try Proto::field(made, f, 1); takes = !try reacted_before(was, m, made, whose); }
+            if (!takes) { continue; }
+            try Proto::bytes_or_number(made, f); changed = true;
+        }
+        if (l.edited > o.edited) { try Proto::number(11, l.edited); }
+        if (o.state != LETTER_FINE && l.state == LETTER_FINE) { try Proto::number(12, 0L); changed = true; }
+        n = Proto::n - from; Proto::n = from;
+        if (!changed) { return false; }
+        spot = try Pages::change(spot, live, Proto::b, from, n); other = true;
+        return false;
+    }
+    bool reacted_before(const byte[] b, int n, const byte[] src, Field whose) {
+        for (Field f = try Proto::first(b, try Proto::whole(0, n)); f.id != 0; f = try Proto::next(b, f)) {
+            if (f.id != 10) { continue; }
+            Field w = try Proto::field(b, f, 1);
+            if (w.n == whose.n && try Bytes::same(b, w.at, src, whose.at, w.n)) { return true; }
+        }
+        return false;
+    }
+
+    // Writes one reaction, as field 10. `at` in seconds.
+    void reaction(const byte[] jid, bool mine, const byte[] src, int at, int n) {
+        int k = try Proto::open(10); try Proto::text(1, jid); if (mine) { try Proto::flag(2, true); } try Proto::bytes(3, src, at, n); try Proto::close(k);
+    }
+    // One of those that come with a message from the history.
+    pub void reaction_of(const byte[] src, Field r, Talk@ c) {
+        Field key = try Proto::field(src, r, 1); Field ours = try Proto::field(src, key, 2); Field who = try Proto::field(src, key, 4); Field emoji = try Proto::field(src, r, 2);
+        byte jid[128];
+        if (emoji.n == 0 || emoji.n > 64 || who.n >= 128) { return; }
+        if (ours.value != 0) { try Known::me(jid); } else if (who.n > 0) { try Known::name(src, who.at, who.n, jid); } else { try Chats::jid(c, jid); }
+        try reaction(jid, ours.value != 0, src, emoji.at, emoji.n);
+    }
+    // Somebody reacts to a message, or takes it back with nothing. Whether anything is different now; then `spot` is the message.
+    pub bool react(Talk@ c, const byte[] wa, int at, int n, bool to_ours, const byte[] jid, bool mine, const byte[] src, int emoji, int many) {
+        spot = try Pages::by_name(c, wa, at, n, to_ours, 0L);
+        if (spot.page == null || many > 64) { return false; }
+        int m = try Pages::body(spot, was); int from = Proto::n; bool same = false;
+        try Written::without(was, m, 10);
+        for (Field f = try Proto::first(was, try Proto::whole(0, m)); f.id != 0; f = try Proto::next(was, f)) {
+            if (f.id != 10) { continue; }
+            Field w = try Proto::field(was, f, 1); Field e = try Proto::field(was, f, 3); Field ours = try Proto::field(was, f, 2);
+            bool theirs = mine && ours.value != 0 || try Bytes::is(was, w.at, w.n, jid);
+            if (!theirs) { try Proto::bytes_or_number(was, f); } else { same = e.n == many && try Bytes::same(was, e.at, src, emoji, many); }
+        }
+        try reaction(jid, mine, src, emoji, many);
+        int k = Proto::n - from; Proto::n = from;
+        if (same) { return false; }
+        spot = try Pages::change(spot, true, Proto::b, from, k);
+        return true;
+    }
+
+    // Deletes the one at `spot`. That it was there is remembered, so that no history brings it back.
+    pub void erase(bool live) {
+        int m = try Pages::body(spot, was); int from = Proto::n;
+        Letter o = try Written::open(was, m);
+        if (o.gone) { return; }
+        try Proto::bytes(1, was, o.wa.at, o.wa.n); if (o.mine) { try Proto::flag(2, true); } try Proto::number(4, o.at); try Proto::flag(14, true);
+        int n = Proto::n - from; Proto::n = from;
+        spot = try Pages::change(spot, live, Proto::b, from, n);
+    }
+
+    // Asks our own phone for something: src is a ProtocolMessage. `id` is what its answer will name.
+    pub void peer(const byte[] src, int from, int n, byte[] id) { }
+    // The phone has sent what was before all we had, or `more` is false: there is nothing more.
+    pub void older_came(Talk@ c, bool more) { }
+}
+
+// The tokens with which people let us write to them.
+module Trust {
+    pub void keep(const byte[] jid, const byte[] src, int at, int n, long t, long sent) { }
+    pub bool add(const byte[] jid) { return false; }
+}

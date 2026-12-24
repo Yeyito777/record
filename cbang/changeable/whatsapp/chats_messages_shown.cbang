@@ -1,0 +1,231 @@
+// Our messages as the JSON of Discord's that the screen reads.
+//
+//     at = try Shown::person(dst, at, jid, nick, n);               // {"id":..., "username":...}; nick: what they call themselves, if that is known
+//     bool any = try Shown::one(f, 0);                             // a message goes to the end of Shown::text; false: it is not shown
+//     try Shown::news("MESSAGE_UPDATE", f, 0);                     // tells the screen of it; nonce: the id it was shown with while it was sent
+//     try Shown::page(c, CALL_OLDER, id, true);
+module Shown {
+    pub byte text[8000000]; pub int n;
+    Json1 list[60000]; JsonReader@ reader;
+    byte own[262144]; byte other[262144]; byte words[262144];
+    byte whom[1024][32]; int nwhom;                                 // those a message mentions, by the digits that stand in its text
+    byte who[1024][128];
+
+    void put(const byte[] t) { n = try Bytes::put(text, n, t); }
+    void number(long v) { n = try Bytes::put_number(text, n, v); }
+    void quoted(const byte[] src, int at, int k) { n = try Json::put(text, n, src, at, k); }
+    void when(long seconds) { try put("\""); n = try Discord::put_time(text, n, seconds); try put("\""); }
+
+    pub long id_of(const byte[] jid) { byte me[128]; int k = try Known::name_of(jid, me); return try Homes::id(HOME_WHATSAPP, try Homes::hash(me, 0, k)); }
+
+    pub int person(byte[] dst, int at, const byte[] jid, const byte[] nick, int k) {
+        byte t[1001]; int m = 0; bool ours = try Known::us(jid);
+        at = try Bytes::put(dst, at, "{\"id\":\""); at = try Bytes::put_number(dst, at, try id_of(jid));
+        at = try Bytes::put(dst, at, "\",\"username\":");
+        if (ours) { m = try Bytes::length(Linked::name); if (m > 200) { m = 200; } copy(t, 0, Linked::name, 0, m); if (m == 0) { m = try Bytes::put(t, 0, "Me"); } }
+        else {
+            m = try People::called(jid, t);
+            if (k > 0 && k <= 1000 && !try People::named(jid)) { copy(t, 0, nick, 0, k); m = k; }
+        }
+        at = try Json::put(dst, at, t, 0, m);
+        Person@ p = try People::get(jid);
+        if (p != null && try p.picture != 0) { m = try Store::get(try p.picture, t, 0, 1000); at = try Bytes::put(dst, at, ",\"avatar\":"); at = try Json::put(dst, at, t, 0, m); }
+        return try Bytes::put(dst, at, "}");
+    }
+
+    // The text, with <@id> where somebody is mentioned.
+    void content(const byte[] b, Letter l) {
+        nwhom = 0;
+        byte lid[128]; byte jid[128];
+        for (Field f = l.wa; f.id != 0 && nwhom < 1022; f = try Proto::next(b, f)) {
+            if (f.id != 13) { continue; }
+            fill(jid, 0); copy(jid, 0, b, f.at, f.n);
+            try digits(jid);
+            int m = try Signal::lid_of(jid, lid) catch 0;
+            if (m > 0) { try digits(lid); try copy(who[nwhom - 1], jid); }
+        }
+        int k = 0; int i = l.words.at; int end = i + l.words.n;
+        while (i < end) {
+            int c = try b[i]; int hit = -1;
+            if (c == '@' && nwhom > 0) {
+                int stop = i + 1;
+                while (stop < end && try b[stop] >= '0' && try b[stop] <= '9' && stop - i < 31) { stop++; }
+                for (int j = 0; j < nwhom && hit < 0; j++) { if (try Bytes::is(b, i + 1, stop - i - 1, whom[j])) { hit = j; } }
+                if (hit >= 0) {
+                    try copy(jid, who[hit]);
+                    k = try Bytes::put(words, k, "<@"); k = try Bytes::put_number(words, k, try id_of(jid)); k = try Bytes::put(words, k, ">");
+                    i = stop; continue;
+                }
+            }
+            if (k > len(words) - 64) { break; }
+            try words[k] = (byte)c; k++; i++;
+        }
+        try put("\"content\":"); try quoted(words, 0, k);
+        if (nwhom == 0) { return; }
+        try put(",\"mentions\":[");
+        for (int j = 0; j < nwhom; j++) {
+            try copy(jid, who[j]);
+            if (j > 0) { byte last[128]; try copy(last, who[j - 1]); if (try Bytes::same(jid, 0, last, 0, 128)) { continue; } try put(","); }
+            n = try person(text, n, jid, "", 0);
+        }
+        try put("]");
+    }
+    void digits(const byte[] jid) {
+        int k = 0;
+        while (k < 31 && try jid[k] >= '0' && try jid[k] <= '9') { k++; }
+        try fill(whom[nwhom], 0); try copy(whom[nwhom], 0, jid, 0, k); try copy(who[nwhom], jid); nwhom++;
+    }
+
+    void name_of_file(const byte[] b, Letter l) {
+        Field called = try Proto::field(b, l.file, 2);
+        if (called.n > 0) { try quoted(b, called.at, called.n); return; }
+        byte t[256]; int k = try Bytes::put(t, 0, l.kind == LETTER_IMAGE ? "whatsapp-image-" : l.kind == LETTER_VIDEO ? "whatsapp-video-" : l.kind == LETTER_AUDIO ? "whatsapp-audio-" : l.kind == LETTER_STICKER ? "whatsapp-sticker-" : "whatsapp-document-");
+        copy(t, k, b, l.wa.at, l.wa.n); k += l.wa.n;
+        k = try Bytes::put(t, k, l.kind == LETTER_IMAGE ? ".jpg" : l.kind == LETTER_VIDEO ? ".mp4" : l.kind == LETTER_AUDIO ? ".ogg" : l.kind == LETTER_STICKER ? ".webp" : ".bin");
+        try quoted(t, 0, k);
+    }
+    void attached(const byte[] b, Letter l, long id, long chat) {
+        if (l.file.id == 0) { return; }
+        Field type = try Proto::field(b, l.file, 1); Field size = try Proto::field(b, l.file, 3);
+        Field wide = try Proto::field(b, l.file, 4); Field tall = try Proto::field(b, l.file, 5); Field s = try Proto::field(b, l.file, 6); Field flags = try Proto::field(b, l.file, 7);
+        bool sticker = l.kind == LETTER_STICKER;
+        if (sticker) { try put(",\"sticker_items\":[{\"name\":\"WhatsApp sticker\",\"format_type\":1,\"id\":\""); try number(id); }
+        else {
+            if ((flags.value & Written::VOICE) != 0) { try put(",\"flags\":8192"); }
+            try put(",\"attachments\":[{\"id\":\""); try number(id);
+            try put("\",\"filename\":"); try name_of_file(b, l);
+            if (type.n > 0) { try put(",\"content_type\":"); try quoted(b, type.at, type.n); }
+            try put(",\"size\":"); try number(size.value);
+            if (wide.value > 0 && tall.value > 0) { try put(",\"width\":"); try number(wide.value); try put(",\"height\":"); try number(tall.value); }
+            if (s.id != 0) { try put(",\"duration_secs\":"); try number(s.value); }
+            if ((flags.value & Written::LOOPS) != 0) { try put(",\"flags\":32"); }
+            try put(",\"proxy_url\":\"\"");
+            try put(",\"x\":\"");
+        }
+        try put("\",\"url\":\"whatsapp:file/"); try number(chat); try put("/"); try number(id); try put("\"}]");
+    }
+
+    void reactions(const byte[] b, Letter l) {
+        bool any = false;
+        for (Field f = l.wa; f.id != 0; f = try Proto::next(b, f)) {
+            if (f.id != 10) { continue; }
+            Field e = try Proto::field(b, f, 3); int all = 0; bool me = false; bool before = false; bool past = false;
+            if (e.n == 0) { continue; }
+            for (Field g = l.wa; g.id != 0; g = try Proto::next(b, g)) {
+                if (g.id != 10) { continue; }
+                if (g.at == f.at) { past = true; }
+                Field o = try Proto::field(b, g, 3);
+                if (o.n != e.n || !try Bytes::same(b, o.at, b, e.at, e.n)) { continue; }
+                if (!past) { before = true; break; }
+                Field ours = try Proto::field(b, g, 2);
+                all++; me = me || ours.value != 0;
+            }
+            if (before) { continue; }
+            try put(any ? "," : ",\"reactions\":["); any = true;
+            try put("{\"count\":"); try number(all); try put(me ? ",\"me\":true,\"emoji\":{\"id\":null,\"name\":" : ",\"me\":false,\"emoji\":{\"id\":null,\"name\":"); try quoted(b, e.at, e.n); try put("}}");
+        }
+        if (any) { try put("]"); }
+    }
+
+    void writer(const byte[] b, Letter l, const byte[] chat) {
+        byte jid[128];
+        if (l.mine) { try Known::me(jid); } else if (l.from.n > 0) { copy(jid, 0, b, l.from.at, l.from.n); } else { copy(jid, chat); }
+        try put("\"author\":"); byte nick[1000]; copy(nick, 0, b, l.nick.at, l.nick.n);
+        n = try person(text, n, jid, nick, l.nick.n);
+    }
+
+    // `other` has the message that is answered, if it is near.
+    void answered(const byte[] b, Letter l, Found f, Talk@ c, const byte[] chat) {
+        Field wa = try Proto::field(b, l.quote, 1); Field whose = try Proto::field(b, l.quote, 2); Field said = try Proto::field(b, l.quote, 3);
+        if (wa.n == 0) { return; }
+        Found g = try Pages::earlier(f, b, wa.at, wa.n);
+        long to = g.page == null ? 0L : try Pages::id(g);
+        try put(",\"message_reference\":{\"channel_id\":\""); try number(try c.id); try put("\",\"message_id\":\""); try number(to); try put("\"},\"referenced_message\":{\"type\":0,\"id\":\""); try number(to); try put("\",");
+        if (g.page != null) {
+            int k = try Pages::body(g, other); Letter o = try Written::open(other, k);
+            if (!o.gone) {
+                try writer(other, o, chat); try put(","); try content(other, o); try attached(other, o, to, try c.id); try put("}");
+                return;
+            }
+        }
+        byte jid[128]; byte none[1];
+        if (whose.n > 0) { copy(jid, 0, b, whose.at, whose.n); } else { copy(jid, chat); }
+        try put("\"author\":"); n = try person(text, n, jid, none, 0);
+        try put(",\"content\":"); if (said.n > 0) { try quoted(b, said.at, said.n); } else { try quoted("(quoted message)", 0, 16); }
+        try put("}");
+    }
+
+    pub bool one(Found f, long nonce) {
+        Talk@ c = try f.page.sheet.talk; long id = try Pages::id(f);
+        int k = try Pages::body(f, own); Letter l = try Written::open(own, k);
+        if (l.gone) { return false; }
+        byte chat[128]; try Chats::jid(c, chat);
+        try put("{\"type\":"); try put(l.quote.id != 0 ? "19" : "0");
+        try put(",\"id\":\""); try number(id); try put("\",\"channel_id\":\""); try number(try c.id);
+        if (nonce != 0) { try put("\",\"nonce\":\""); try number(nonce); }
+        try put("\",\"timestamp\":"); try when(l.at);
+        if (l.edited > 0) { try put(",\"edited_timestamp\":"); try when(l.edited); }
+        try put(","); try writer(own, l, chat);
+        try attached(own, l, id, try c.id);
+        try reactions(own, l);
+        try put(","); try content(own, l);
+        if (l.quote.id != 0) { try answered(own, l, f, c, chat); }
+        try put("}");
+        return true;
+    }
+
+    int parse() {
+        if (reader == null) { reader = try new JsonReader; }
+        try Json::begin(reader, 0, n);
+        if (!try Json::parse(reader, text, list, len(list))) { fail TooBig; }
+        return 1;
+    }
+    void tell() { try parse(); int t = try Json::first(list, 1); try Discord::news(list, text, t, try Json::next(list, t)); }
+
+    pub void news(const byte[] what, Found f, long nonce) {
+        if (!alive(try f.page.sheet.talk.channel)) { return; }
+        n = 0; try put("[\""); try put(what); try put("\",");
+        if (!try one(f, nonce)) { return; }
+        try put("]"); try tell();
+    }
+    pub void gone(Talk@ c, long id) {
+        if (!alive(try c.channel)) { return; }
+        n = 0; try put("[\"MESSAGE_DELETE\",{\"id\":\""); try number(id); try put("\",\"channel_id\":\""); try number(try c.id); try put("\"}]"); try tell();
+    }
+    pub void writes(Talk@ c, const byte[] jid) {
+        if (!alive(try c.channel)) { return; }
+        byte none[1];
+        n = 0; try put("[\"TYPING_START\",{\"channel_id\":\""); try number(try c.id); try put("\",\"user_id\":\""); try number(try id_of(jid));
+        try put("\",\"member\":{\"user\":"); n = try person(text, n, jid, none, 0); try put("}}]"); try tell();
+    }
+
+    // What the screen has asked for. How many there were; `end`: nothing is before them. With `none` it is not told if there are none.
+    const int MANY = 50;
+    pub int page(Talk@ c, CallKind what, long from, bool end, bool none) {
+        int all = 0; bool all_of_it = false;
+        n = 0; try put("[");
+        Found f;
+        if (what == CALL_NEWEST) { f = try Pages::last(c); }
+        else {
+            f = try Pages::near(c, from);                           // the first that is not before it
+            if (what == CALL_OLDER) { if (f.page != null) { f = try Pages::before(f); } else { f = try Pages::last(c); } }
+            else if (f.page != null) {                              // up to so many after it, and then back from there
+                int ahead = what == CALL_NEWER ? MANY : MANY / 2;
+                for (int i = 0; i < ahead; i++) { Found g = try Pages::after(f); if (g.page == null) { all_of_it = what == CALL_NEWER; break; } f = g; }
+            }
+        }
+        while (f.page != null && all < MANY + 1 && n < 2000000) {
+            long id = try Pages::id(f); int sheet = try f.page.sheet.file;
+            if (what == CALL_NEWER && id <= from) { break; }
+            int was = n;
+            if (all > 0) { try put(","); }
+            if (try one(f, 0L)) { all++; } else { n = was; }
+            f = try Pages::by_id(c, id);                            // making it may have moved pages
+            f = try Pages::before(f);
+        }
+        if (all == 0 && none) { return 0; }
+        try put("]"); try parse();
+        try Discord::page(try c.channel, list, text, what, from, what == CALL_NEWER ? all_of_it : end && f.page == null);
+        return all;
+    }
+}

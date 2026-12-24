@@ -1,0 +1,61 @@
+// Puts messages from the phone's history where they belong.
+//
+//     try Past::begin(c);
+//     bool news = try Past::add(src, web);         each WebMessageInfo as it stands, the newest first
+//     try Past::end();                             then `sent`, `news` and `oldest_is_news` say what that was
+//     while (try Past::busy()) { ... }             before more is added, in a later tick
+//     if (try Past::settled()) { ... }             the disk has all of it
+//
+//     int n = try Past::count(c);
+//     bool there = try Past::key_at(c, 0);         0 is the oldest: `id`, `mine`, `from` (in a group) and `seconds` say which it is
+module Past {
+    Talk@ chat; bool last_was_news; byte own[262144];
+    pub int sent; pub int news; pub bool oldest_is_news;
+    pub byte id[128]; pub int n; pub bool mine; pub byte from[128]; pub long seconds;
+
+    pub void begin(Talk@ c) { chat = c; sent = 0; news = 0; oldest_is_news = false; }
+    pub void end() { try Pages::write_all(); chat = null; }
+    pub bool busy() { return (file_writes_left() catch 1) > 64; }
+    pub bool settled() { return try Pages::settled(); }
+    pub int count(Talk@ c) { return try c.count; }
+    pub bool key_at(Talk@ c, int i) {
+        Found f = try Pages::at(c, i);
+        if (f.page == null) { return false; }
+        int k = try Pages::body(f, own); Letter l = try Written::open(own, k);
+        fill(id, 0); fill(from, 0);
+        n = copy(id, 0, own, l.wa.at, l.wa.n); mine = l.mine; seconds = l.at;
+        copy(from, 0, own, l.from.at, l.from.n);
+        return true;
+    }
+
+    pub bool add(const byte[] src, Field web) {
+        sent++; oldest_is_news = false;
+        Field m = try Content::bare(src, try Proto::field(src, web, 2)); Field at = try Proto::field(src, web, 3);
+        Field key = try Proto::field(src, web, 1); Field name = try Proto::field(src, key, 3); Field ours = try Proto::field(src, key, 2);
+        int after = try Content::timer(src, m);
+        if (after >= 0 && after != try chat.timer) { try chat.timer = after; try Chats::keep(chat); }
+        long edited = 0;
+        Field p = try Proto::field(src, m, 12);
+        if (p.id != 0) {                                    // one that was edited comes as its last edit
+            Field type = try Proto::field(src, p, 2); Field when = try Proto::field(src, p, 15);
+            if (type.value != 14) { return false; }
+            m = try Content::bare(src, try Proto::field(src, p, 14)); name = try Proto::field(src, try Proto::field(src, p, 1), 3);
+            edited = when.value > 0 ? when.value / 1000 : at.value;
+        }
+        if (name.n == 0 || name.n >= 128) { return false; }
+        int was = Proto::n;
+        try Proto::bytes(1, src, name.at, name.n); try Proto::flag(2, ours.value != 0);
+        Field who = try Proto::field(src, key, 4);
+        if (who.n == 0) { who = try Proto::field(src, web, 5); }
+        if (who.n > 0 && who.n < 128 && ours.value == 0) { byte jid[128]; int k = try Known::name(src, who.at, who.n, jid); try Proto::bytes(3, jid, 0, k); }
+        try Proto::number(4, at.value);
+        Field nick = try Proto::field(src, web, 19);
+        if (nick.n > 0 && nick.n < 1000) { try Proto::bytes(5, src, nick.at, nick.n); }
+        if (edited > 0) { try Proto::number(11, edited); }
+        if (!try Content::put(src, m, ours.value != 0)) { Proto::n = was; return false; }
+        for (Field r = try Proto::first(src, web); r.id != 0; r = try Proto::next(src, r)) { if (r.id == 41) { try Mail::reaction_of(src, r, chat); } }
+        bool is_news = try Mail::keep(chat, was, false);
+        if (is_news) { news++; oldest_is_news = true; try Lists::came(chat, at.value * 1000, ours.value != 0, false); }
+        return is_news;
+    }
+}

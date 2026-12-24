@@ -1,0 +1,181 @@
+// WhatsApp's messages as they are kept: come in, from the history, edited, reacted to and deleted at random, in a few
+// chats of which some turn out to be the same; against a plain list of what there should be. Now and then all is
+// forgotten and read again from the disk, at any moment: what was not saved then is done again, as WhatsApp sends again
+// what was not acknowledged and Lists begins again with a history that is not settled.
+struct Said { int chat; int no; long at; long place; int version; int emoji; bool mine; bool gone; bool vague; }
+struct Doing { int what; int first; int many; int version; int emoji; }
+
+module Test {
+    const int CHATS = 7;
+    int good; int bad; pub int round; int ticks; int calls; long after_all; long before_all; int names;
+    Said all[*]; Doing undone[*]; Doing past[*];
+    byte words[4000]; byte made[2000000]; byte jid[128]; byte b[262144];
+    int joined;
+
+    void check(bool right, const byte[] what) { if (right) { good++; } else { bad++; if (bad < 30) { print("WRONG:", what, "in round", round); } } }
+    int pick(int n) { return (rand() >> 4) % n catch 0; }
+
+    void chat_jid(int i, byte[] dst) {
+        fill(dst, 0);
+        int n = try Bytes::put_number(dst, try Bytes::put(dst, 0, i < 2 ? "4917" : i == 6 ? "88" : "1203"), 1000000L + i * 37);
+        try Bytes::put(dst, n, i < 2 ? "@s.whatsapp.net" : i == 6 ? "@lid" : "@g.us");
+    }
+    int wa(int no, byte[] dst) { fill(dst, 0); return try Bytes::put_number(dst, try Bytes::put(dst, 0, "3EB0"), (long)no * 7919 + 1000000); }
+    // The text of a message, by its number and how often it was edited.
+    int text(int no, int version) {
+        long h = (long)no * 1000003 + version * 77;
+        int n = 1 + (int)((h * 2654435761L >> 9) & 127); if (no % 50 == 3) { n += 2500; }
+        for (int i = 0; i < n; i++) { try words[i] = (byte)('a' + (int)((h + i * 31) % 26)); }
+        return n;
+    }
+
+    // One of the list as a WebMessageInfo, at the end of Proto::b.
+    void web(Said s, int version) {
+        byte id[32]; int n = try wa(s.no, id);
+        int key = try Proto::open(1); try chat_jid(s.chat, jid); try Proto::text(1, jid); if (s.mine) { try Proto::flag(2, true); } try Proto::bytes(3, id, 0, n);
+        if (s.chat >= 2 && s.chat < 6 && !s.mine) { try Proto::text(4, "4917555000@s.whatsapp.net"); }
+        try Proto::close(key);
+        int m = try Proto::open(2); try Proto::bytes(1, words, 0, try text(s.no, version)); try Proto::close(m);
+        try Proto::number(3, s.at);
+    }
+    Talk@ chat(int i) { try chat_jid(i, jid); return try Chats::make(jid); }
+    // The same as what has just come.
+    bool arrives(Said s, int version) {
+        byte id[32]; int n = try wa(s.no, id); int from = Proto::n;
+        try Proto::bytes(1, id, 0, n); try Proto::flag(2, s.mine); try Proto::number(4, s.at);
+        if (version > 0) { try Proto::number(11, s.at + version); }
+        try Proto::number(6, 1L); try Proto::bytes(7, words, 0, try text(s.no, version));
+        return try Mail::keep(try chat(s.chat), from, true);
+    }
+
+    bool apply(Doing d) {
+        calls++;
+        Said s = try all[d.first]; Talk@ c = try chat(s.chat);
+        byte id[32]; int n = try wa(s.no, id);
+        if (d.what == 0) { return try arrives(s, d.version); }
+        if (d.what == 1) {                                          // a page of the history, the newest first
+            int from = Proto::n; int news_of = 0;
+            try Past::begin(c);
+            for (int i = 0; i < d.many; i++) {
+                int at = Proto::n; try web(try all[d.first + i], 0);
+                int k = Proto::n - at; if (k > len(made)) { fail TooBig; } copy(made, 0, Proto::b, at, k); Proto::n = at;
+                if (try Past::add(made, try Proto::whole(0, k))) { news_of++; }
+            }
+            try Past::end(); Proto::n = from;
+            try check(Past::sent == d.many && Past::news == news_of, "counts the page");
+        }
+        if (d.what == 2) {
+            try Mail::react(c, id, 0, n, s.mine, "4917555000@s.whatsapp.net", false, d.emoji == 0 ? "" : d.emoji == 1 ? "👍" : "❤️", 0, d.emoji == 0 ? 0 : d.emoji == 1 ? 4 : 6);
+        }
+        if (d.what == 3) { Mail::spot = try Pages::by_name(c, id, 0, n, s.mine, 0L); if (Mail::spot.page != null) { try Mail::erase(true); } }
+        return true;
+    }
+
+    void act() {
+        Doing d; int what = try pick(10);
+        if (len(all) == 0 || what < 5) {
+            Said s; s.chat = try pick(try pick(3) == 0 ? CHATS : 2); if (s.chat == 6 && joined > 0) { s.chat = 0; }
+            names++; s.no = names; s.mine = try pick(3) == 0;
+            s.at = 1700000000L + ticks / 3 - (try pick(6) == 0 ? try pick(4000) : 0);
+            after_all++; s.place = after_all;
+            d.first = len(all); try push(all, s);
+            try check(try apply(d), "a message that comes is new"); try push(undone, d);
+            return;
+        }
+        if (what == 5 && len(past) == 0) {
+            d.what = 1; d.first = len(all); d.many = 1 + try pick(40);
+            int c = try pick(try pick(2) == 0 ? CHATS : 2); if (c == 6 && joined > 0) { c = 0; }
+            long at = 1690000000L + try pick(200000);
+            for (int i = 0; i < d.many; i++) {
+                Said s; s.chat = c; names++; s.no = names; s.mine = names % 3 == 0; s.at = at; before_all--; s.place = before_all;
+                try push(all, s);
+                if (try pick(3) > 0) { at -= try pick(300); }
+            }
+            try apply(d); try check(Past::news == d.many, "history is new"); try push(past, d);
+            return;
+        }
+        d.first = try pick(len(all)); Said s = try all[d.first];
+        if (s.gone) { return; }
+        if (what == 6) { d.version = s.version + 1; try all[d.first].version = d.version; try check(!try apply(d), "an edit is not new"); try check(Mail::other, "but different"); }
+        else if (what < 9) { d.what = 2; d.emoji = try pick(3); try all[d.first].emoji = d.emoji; try apply(d); }
+        else if (try pick(4) == 0) { d.what = 3; try all[d.first].gone = true; try apply(d); }
+        else { d.version = s.version; try check(!try apply(d), "the same once more is not new"); try check(!Mail::other, "nor different"); return; }
+        try push(undone, d);
+    }
+
+    bool later(Said x, Said y) { return x.at > y.at || (x.at == y.at && x.place > y.place) || (x.at == y.at && (x.vague || y.vague)); }
+
+    void whole(const byte[] when) {
+        int seen = 0; byte id[32];
+        for (int c = 0; c < CHATS; c++) {
+            if (c == 6 && joined > 0) { continue; }
+            Talk@ t = try chat(c); int k = 0; bool order = true; bool same = true; Said last;
+            for (Found f = try Pages::last(t); f.page != null; f = try Pages::before(f)) {
+                int n = try Pages::body(f, b); Letter l = try Written::open(b, n);
+                long no = 0;
+                for (int i = 4; i < l.wa.n; i++) { no = no * 10 + try b[l.wa.at + i] - '0'; }
+                int i = (int)((no - 1000000) / 7919) - 1;
+                Said s = try all[i];
+                k++;
+                same = same && s.no == i + 1 && s.chat == c && l.at == s.at && l.mine == s.mine && l.gone == s.gone;
+                if (!s.gone) {
+                    int m = try text(s.no, s.version); same = same && l.words.n == m && try Bytes::same(b, l.words.at, words, 0, m) && l.kind == LETTER_TEXT;
+                    Field r = try Proto::field(b, try Proto::whole(0, n), 10); Field e = try Proto::field(b, r, 3);
+                    same = same && e.n == (s.emoji == 0 ? 0 : s.emoji == 1 ? 4 : 6);
+                }
+                if (k > 1 && !try later(last, s)) { order = false; }
+                last = s;
+            }
+            try check(same, when); try check(order, "their order"); try check(k == try t.count && k == try Past::count(t), "their number");
+            if (k > 0) {
+                int i = try pick(k); Found f = try Pages::at(t, i);
+                try check(f.page != null, "the one at a place"); long which = try Pages::id(f);
+                try check(try Past::key_at(t, i), "its key");
+                f = try Pages::by_name(t, Past::id, 0, Past::n, Past::mine, 0L); try check(f.page != null && try Pages::id(f) == which, "by its name");
+                f = try Pages::by_id(t, which); try check(f.page != null, "by its id");
+                f = try Pages::near(t, which - 1); try check(f.page != null && try Pages::id(f) == which, "near its id");
+                try check(!try Past::key_at(t, k), "none behind the last");
+            }
+            seen += k;
+        }
+        try check(seen == len(all), "all are there");
+    }
+
+    void join() {
+        byte other[128]; try chat_jid(6, other); try chat_jid(0, jid);
+        try Known::paired(other, jid);
+        joined = 1;
+        for (int i = 0; i < len(all); i++) { if (try all[i].chat == 6 || try all[i].chat == 0) { try all[i].chat = 0; try all[i].vague = true; } }
+    }
+
+    int begun; int wait;
+    pub void step() {
+        ticks++;
+        try Keep::step(); try Pages::step();
+        if (begun == 0) { try Chats::forget(); try Keep::forget(); Pages::soon = 300; Pages::sure = 1000; wait = 60; begun = 1; return; }
+        if (begun == 1) {
+            for (int i = 0; i < 6; i++) { try act(); }
+            bool saves = try pick(3) > 0;
+            if (saves) { try Keep::save(); try resize(undone, 0); }
+            if (len(past) > 0 && saves && try Past::settled()) { try resize(past, 0); }
+            wait--;
+            if (round == 14 && wait == 30) { try join(); try Keep::save(); try resize(undone, 0); try whole("two chats that were one"); }
+            if (wait > 0) { return; }
+            round++;
+            try whole("as it was written");
+            // it ends here
+            if (try pick(2) == 0) { try Keep::again_from_disk(); try Chats::let_go(); }
+            else { try Pages::write_all(); try Keep::again_from_disk(); try Chats::let_go(); }
+            for (int i = 0; i < len(undone); i++) { Doing d = try undone[i]; try all[d.first].vague = true; try apply(d); }
+            for (int i = 0; i < len(past); i++) { Doing d = try past[i]; for (int j = 0; j < d.many; j++) { try all[d.first + j].vague = true; } try apply(d); }
+            for (int i = 0; i < len(undone); i++) { Doing d = try undone[i]; if (d.what != 0 || d.version > 0) { try apply(d); } }     // on what has only just come back
+            try Keep::save(); try resize(undone, 0);
+            try whole("as it was read again");
+            wait = 20 + try pick(60);
+            if (round < 30) { return; }
+            print("chats:", good, "right,", bad, "wrong;", len(all), "messages"); quit();
+        }
+    }
+}
+void init() { }
+void tick() { Test::step() catch (e) { print("chats: stopped", e, "round", Test::round); quit(); } }

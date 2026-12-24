@@ -361,7 +361,7 @@ module Discord {
         try a.about = m.channel.id; try a.more = m.id; try a.was = was;
     }
     // Such as 2026-12-23T18:05:00+00:00.
-    int put_time(byte[] dst, int at, long when) {
+    pub int put_time(byte[] dst, int at, long when) {
         long day = when / 86400; int second = (int)(when % 86400);
         long z = day + 719468; long era = z / 146097; long doe = z - era * 146097;
         long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;

@@ -1,0 +1,71 @@
+// One message as it is kept: a protobuf of our own, whose fields are
+//   1 WhatsApp's id   2 it is ours   3 who wrote it, their one name (Known)   4 seconds   5 what they call themselves
+//   6 LetterKind   7 its text   8 its file: 1 type 2 name 3 size 4 width 5 height 6 seconds 7 flags 8 key 9 path 10 url
+//   9 what it answers: 1 its id 2 whose 3 the beginning of its text   10 a reaction: 1 whose 2 ours 3 emoji, empty for one taken back
+//   11 seconds of its last edit   12 LetterState   13 somebody it mentions   14 it was deleted   16 seconds until it disappears
+//
+//     Letter l = try Written::open(b, n);          // its fields are places in b
+//     try Written::without(b, n, 10);              // all but these goes to the end of Proto::b, where others can follow
+enum LetterKind { LETTER_NONE, LETTER_TEXT, LETTER_IMAGE, LETTER_VIDEO, LETTER_AUDIO, LETTER_FILE, LETTER_STICKER, LETTER_UNKNOWN }    // the last: `text` says what it is, as we cannot show it
+enum LetterState { LETTER_FINE, LETTER_WAITS, LETTER_UNSURE }
+
+struct Letter {
+    Field wa; Field from; Field nick; Field words; Field file; Field quote;
+    bool mine; bool gone; long at; long edited; LetterKind kind; LetterState state;
+}
+
+module Written {
+    pub const int VOICE = 1; pub const int LOOPS = 2; pub const int ONCE = 4;      // the flags of a file
+
+    pub int hash_of(const byte[] wa, int at, int n, bool mine) { long h = try Homes::hash(wa, at, n); return (int)h ^ (mine ? 0x55555555 : 0); }
+    pub int hash(const byte[] b, int at, int n) {
+        Field m = try Proto::whole(at, n); Field wa = try Proto::field(b, m, 1); Field ours = try Proto::field(b, m, 2);
+        return try hash_of(b, wa.at, wa.n, ours.value != 0);
+    }
+    pub bool is(const byte[] b, int at, int n, const byte[] wa, int from, int many, bool mine) {
+        Field m = try Proto::whole(at, n); Field f = try Proto::field(b, m, 1); Field ours = try Proto::field(b, m, 2);
+        return f.n == many && try Bytes::same(b, f.at, wa, from, many) && ours.value != 0 == mine;
+    }
+
+    LetterKind kind_of(long v) {
+        switch (v) {
+            case 1: return LETTER_TEXT; case 2: return LETTER_IMAGE; case 3: return LETTER_VIDEO; case 4: return LETTER_AUDIO;
+            case 5: return LETTER_FILE; case 6: return LETTER_STICKER; case 7: return LETTER_UNKNOWN; default: return LETTER_NONE;
+        }
+    }
+    LetterState state_of(long v) { return v == 1 ? LETTER_WAITS : v == 2 ? LETTER_UNSURE : LETTER_FINE; }
+
+    pub Letter open(const byte[] b, int n) {
+        Letter l;
+        for (Field f = try Proto::first(b, try Proto::whole(0, n)); f.id != 0; f = try Proto::next(b, f)) {
+            switch (f.id) {
+                case 1: l.wa = f;
+                case 2: l.mine = f.value != 0;
+                case 3: l.from = f;
+                case 4: l.at = f.value;
+                case 5: l.nick = f;
+                case 6: l.kind = try kind_of(f.value);
+                case 7: l.words = f;
+                case 8: l.file = f;
+                case 9: l.quote = f;
+                case 11: l.edited = f.value;
+                case 12: l.state = try state_of(f.value);
+                case 14: l.gone = f.value != 0;
+                default: { }
+            }
+        }
+        return l;
+    }
+
+    pub void without(const byte[] b, int n, int id) { try copied(b, n, id, id, id); }
+    // Not its content either: kind, text, file and whom it mentions.
+    pub void envelope(const byte[] b, int n) { try copied(b, n, 6, 8, 13); }
+    void copied(const byte[] b, int n, int low, int high, int one) {
+        int from = 0;
+        for (Field f = try Proto::first(b, try Proto::whole(0, n)); f.id != 0; f = try Proto::next(b, f)) {
+            int end = f.at + f.n;
+            if ((f.id < low || f.id > high) && f.id != one) { copy(Proto::b, Proto::n, b, from, end - from); Proto::n += end - from; }
+            from = end;
+        }
+    }
+}

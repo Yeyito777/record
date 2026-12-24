@@ -1,0 +1,28 @@
+// Which WhatsApp chats and people there are, and how they stand: names, groups, pictures, unread, pinned, muted, archived.
+// What is in the chats is Mail's and Past's.
+//
+//     Lists::came(c, at, mine, live)       a message of `at` (ms) is there; live: it has just come, and is not from history
+//     Lists::changed(c)                    name, timer or anything else of it is another
+//     Lists::seen(c)                       it was read, here or on another device
+//     Lists::protocol(src, m, id)          a ProtocolMessage our own phone has sent us
+//     Lists::group(node, jid)              takes the <group> of an answer
+//     Lists::older(c)                      asks the phone for what was before all we have: ends in Mail::older_came
+//     Lists::picture(f)                    for "whatsapp:picture/JID"
+module Lists : Hears(20) {
+    pub bool privacy_on_1to1 = true; pub bool issue_to_lid; pub bool receipts_all = true;
+
+    pub void came(Talk@ c, long at, bool mine, bool live) { }
+    pub void changed(Talk@ c) { }
+    pub void renamed(Talk@ c) { }                       // it goes on under another jid, and so with another id
+    pub void joined(Talk@ from, Talk@ into) { }         // two chats were one person; `from` is dropped after this
+    pub void seen(Talk@ c) { }
+    pub void protocol(const byte[] src, Field m, const byte[] id) { }
+    pub void group(int node, const byte[] jid) { }
+    pub void older(Talk@ c) { }
+    pub void picture(Fetch@ f) { try Fetches::failed(f, "There is no picture.", false); }
+
+    bool heard(int node) { return false; }
+    void answered(Asked what, long about, int node) { }
+    void opened() { }
+    void closed() { }
+}

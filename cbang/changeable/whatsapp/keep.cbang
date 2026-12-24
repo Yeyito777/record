@@ -69,12 +69,13 @@ module Keep {
         if (n > 0) { try Store::get(try (try find(name, try Bytes::length(name), false)).body, dst, 0, n); }
         return n;
     }
-    pub void write(const byte[] name, const byte[] src, int n) {
+    pub void write(const byte[] name, const byte[] src, int n) { try write_from(name, src, 0, n); }
+    pub void write_from(const byte[] name, const byte[] src, int from, int n) {
         if (n < 0 || n > 4000000) { fail TooBig; }
         try load();
         Kept@ k = try find(name, try Bytes::length(name), true);
         int was = try k.body;
-        try k.body = try Store::put(src, 0, n); try k.gone = false;
+        try k.body = try Store::put(src, from, n); try k.gone = false;
         try Store::drop(was);
         try change(k);
     }
@@ -85,6 +86,23 @@ module Keep {
         try Store::drop(k.body); try k.body = 0; try k.gone = true;
         try change(k);
     }
+
+    // All whose names begin so, one after the other, in no order: from null until null comes back. Nothing may be written or removed on the way.
+    pub Kept@ after(Kept@ k, const byte[] with) {
+        byte called[128];
+        try load();
+        int row = k == null ? -1 : (int)(try k.hash) & 4095;
+        k = k == null ? null : try k.next;
+        while (true) {
+            while (k == null) { row++; if (row == 4096) { return null; } k = try heads[row]; }
+            if (!try k.gone) { try title(k, called); if (try Bytes::is(called, 0, try Bytes::length(with), with)) { return k; } }
+            k = try k.next;
+        }
+        return null;
+    }
+    pub int title(Kept@ k, byte[] dst) { fill(dst, 0); return try Store::get(try k.name, dst, 0, len(dst)); }
+    pub int body(Kept@ k, byte[] dst) { int n = try Store::size(try k.body); if (n > len(dst)) { fail TooBig; } return try Store::get(try k.body, dst, 0, n); }
+
     void change(Kept@ k) { if (!try k.changed) { try k.changed = true; try push(dirty, k); } }
 
     int path(byte[] dst, int file) { fill(dst, 0); return try Bytes::put_number(dst, try Bytes::put(dst, 0, "wa/"), file); }

@@ -1,0 +1,298 @@
+// The chats and people of the WhatsApp account, by their jids. Who has a phone number and a LID is known by either,
+// and is the one with the phone number as soon as both are known, as in the current client.
+//
+//     Talk@ c = try Chats::get("4917...@s.whatsapp.net");      // null: there is none
+//     try c.unread = 0; try Chats::keep(c);                    // make(jid) makes one
+//     Person@ p = try People::make(jid); try People::keep(p);
+//     int n = try People::called(jid, dst);                    // the name to show
+//     try Known::paired(lid, phone);                           // both are the same person
+//
+// All chats are in memory, their messages in files (chats_store_pages). People come out of Keep when they are asked for.
+struct Talk {
+    long id;                    // that of its Channel, by its jid
+    Channel@ channel;
+    int jid; int name;          // texts of Store
+    long last;                  // ms, of its newest message
+    long newest;                // the id with which that is shown
+    int unread; bool group; bool archived; bool pinned; bool closed;
+    long muted;                 // until when in ms; -1 for ever, 0 not
+    int timer = -1;             // seconds after which messages disappear, 0 never, -1 not known
+    int no;                     // its name in Keep, and in the ids of its messages
+    Sheet@ oldest; Sheet@ latest; int count;
+    int loose;                  // messages that are in Keep and not yet in their page
+    bool stale;                 // its Channel is to be made anew (Lists)
+    Talk@ next;                 // in its row of Chats::rows
+}
+
+struct Person { long id; int jid; int name; int push; int verified; int picture; Person@ next; }
+
+module Known {
+    // The one name of a chat or a person: without the device, and the phone number if there is one. The rest of dst is zero.
+    pub int name(const byte[] src, int at, int n, byte[] dst) {
+        fill(dst, 0);
+        if (n >= len(dst) || n > 127) { fail BadJid; }
+        copy(dst, 0, src, at, n);
+        int cut = 0;
+        while (cut < n && try dst[cut] != '@') { cut++; }
+        int server = cut + 1; int ns = n - server;
+        bool phone = try Bytes::is(dst, server, ns, "s.whatsapp.net") || try Bytes::is(dst, server, ns, "c.us") || try Bytes::is(dst, server, ns, "hosted");
+        bool lid = try Bytes::is(dst, server, ns, "lid") || try Bytes::is(dst, server, ns, "hosted.lid");
+        if (!phone && !lid) { return n; }
+        int k = 0;
+        while (k < cut && try dst[k] != ':' && try dst[k] != '_') { k++; }
+        fill(dst, 0, k, len(dst) - k);
+        n = try Bytes::put(dst, k, phone ? "@s.whatsapp.net" : "@lid");
+        if (phone || k == 0) { return n; }
+        byte other[128];
+        int m = try Signal::phone_of(dst, other);
+        if (m == 0) { return n; }
+        fill(dst, 0); copy(dst, 0, other, 0, m);
+        return m;
+    }
+    pub int name_of(const byte[] jid, byte[] dst) { return try name(jid, 0, try Bytes::length(jid), dst); }
+
+    // We, by our one name.
+    pub int me(byte[] dst) { try Linked::load(); return try name_of(Linked::jid, dst); }
+    pub bool us(const byte[] jid) { byte a[128]; byte b[128]; try me(a); try name_of(jid, b); return a[0] != 0 && try Bytes::same(a, 0, b, 0, 128); }
+
+    pub void paired(const byte[] one, const byte[] two) {
+        byte a[128]; byte b[128];
+        try name_of(one, a); try name_of(two, b);           // before they are known to be one
+        if (!try Signal::map(one, two)) { return; }
+        byte now[128]; try name_of(a, now);
+        if (try Bytes::same(now, 0, a, 0, 128)) { copy(a, b); }
+        Person@ from = try People::get(a);                  // a is the LID
+        if (from != null) {
+            Person@ to = try People::make(now);
+            if (try to.name == 0) { try to.name = try from.name; try from.name = 0; }
+            if (try to.push == 0) { try to.push = try from.push; try from.push = 0; }
+            if (try to.verified == 0) { try to.verified = try from.verified; try from.verified = 0; }
+            if (try to.picture == 0) { try to.picture = try from.picture; try from.picture = 0; }
+            try People::keep(to); try People::drop(from);
+        }
+        Talk@ was = try Chats::by_name(a);
+        if (was != null) { try Chats::join(was, now); }
+    }
+}
+
+module People {
+    Person@ rows[2048];
+
+    Person@ find(const byte[] jid, long h) {
+        Person@ p = try rows[(int)h & 2047];
+        byte have[128];
+        while (p != null) {
+            fill(have, 0); try Store::get(try p.jid, have, 0, 128);
+            if (try Bytes::same(have, 0, jid, 0, 128)) { return p; }
+            p = try p.next;
+        }
+        return null;
+    }
+    Person@ made(const byte[] jid, long h) {
+        Person@ p = try new Person;
+        try p.id = try Homes::id(HOME_WHATSAPP, h); try p.jid = try Store::put(jid, 0, try Bytes::length(jid));
+        try p.next = try rows[(int)h & 2047]; try rows[(int)h & 2047] = p;
+        return p;
+    }
+    void title(const byte[] jid, byte[] dst) { fill(dst, 0); try Bytes::put(dst, try Bytes::put(dst, 0, "who."), jid); }
+
+    pub Person@ get(const byte[] jid) {
+        byte me[128]; int n = try Known::name_of(jid, me);
+        long h = try Homes::hash(me, 0, n);
+        Person@ p = try find(me, h);
+        if (p != null) { return p; }
+        byte called_[140]; byte b[4096];
+        try title(me, called_);
+        int k = try Keep::read(called_, b);
+        if (k < 0) { return null; }
+        p = try made(me, h);
+        Field m = try Proto::whole(0, k);
+        try p.name = try text(b, m, 1); try p.push = try text(b, m, 2); try p.verified = try text(b, m, 3); try p.picture = try text(b, m, 4);
+        return p;
+    }
+    int text(const byte[] b, Field m, int id) { Field f = try Proto::field(b, m, id); return try Store::put(b, f.at, f.n); }
+    pub Person@ make(const byte[] jid) {
+        Person@ p = try get(jid);
+        if (p != null) { return p; }
+        byte me[128]; int n = try Known::name_of(jid, me);
+        return try made(me, try Homes::hash(me, 0, n));
+    }
+    pub void keep(Person@ p) {
+        byte me[128]; byte called_[140]; byte b[4096]; int from = Proto::n;
+        try Store::get(try p.jid, me, 0, 127); try title(me, called_);
+        try put(1, try p.name); try put(2, try p.push); try put(3, try p.verified); try put(4, try p.picture);
+        int n = Proto::n - from; Proto::n = from;
+        copy(b, 0, Proto::b, from, n);
+        try Keep::write(called_, b, n);
+    }
+    void put(int id, int words) { byte b[1000]; int n = try Store::get(words, b, 0, 1000); if (n > 0) { try Proto::bytes(id, b, 0, n); } }
+    void loose(Person@ p) {
+        byte me[128]; int n = try Store::get(try p.jid, me, 0, 127); int row = (int)(try Homes::hash(me, 0, n)) & 2047;
+        Person@ at = try rows[row];
+        if (at == p) { try rows[row] = try p.next; } else { while (try at.next != p) { at = try at.next; } try at.next = try p.next; }
+        try Store::drop(try p.jid); try Store::drop(try p.name); try Store::drop(try p.push); try Store::drop(try p.verified); try Store::drop(try p.picture);
+        try free p;
+    }
+    pub void drop(Person@ p) {
+        byte me[128]; byte called_[140];
+        try Store::get(try p.jid, me, 0, 127); try title(me, called_);
+        try Keep::remove(called_); try loose(p);
+    }
+    // One of its texts, if it is news.
+    pub bool set(Person@ p, int which, const byte[] src, int at, int n) {
+        byte was[1000];
+        int old = which == 1 ? try p.name : which == 2 ? try p.push : which == 3 ? try p.verified : try p.picture;
+        if (n > 1000) { n = 1000; }
+        if (n <= 0 || try Store::size(old) == n && try Store::get(old, was, 0, 1000) == n && try Bytes::same(was, 0, src, at, n)) { return false; }
+        try Store::drop(old);
+        int now = try Store::put(src, at, n);
+        if (which == 1) { try p.name = now; } else if (which == 2) { try p.push = now; } else if (which == 3) { try p.verified = now; } else { try p.picture = now; }
+        try keep(p);
+        return true;
+    }
+
+    // What somebody is called: the name in the address book, their own, that of their business, that of the chat, their number. dst is zero after it.
+    pub int called(const byte[] jid, byte[] dst) {
+        fill(dst, 0);
+        Person@ p = try get(jid); int n = 0; int most = len(dst) - 1;
+        if (p != null) {
+            n = try Store::get(try p.name, dst, 0, most);
+            if (n == 0) { n = try Store::get(try p.push, dst, 0, most); }
+            if (n == 0) { n = try Store::get(try p.verified, dst, 0, most); }
+        }
+        if (n == 0) { Talk@ c = try Chats::get(jid); if (c != null) { n = try Store::get(try c.name, dst, 0, most); } }
+        return n > 0 ? n : try number(jid, dst);
+    }
+    // Whether that is more than a number.
+    pub bool named(const byte[] jid) {
+        Person@ p = try get(jid); Talk@ c = try Chats::get(jid);
+        return p != null && (try p.name != 0 || try p.push != 0 || try p.verified != 0) || c != null && try c.name != 0;
+    }
+    pub int number(const byte[] jid, byte[] dst) {
+        byte me[128]; int n = try Known::name_of(jid, me); int k = 0;
+        fill(dst, 0);
+        while (k < n && try me[k] != '@') { k++; }
+        int at = 0; bool digits = k >= 7 && k <= 15 && try Bytes::is(me, k, n - k, "@s.whatsapp.net");
+        for (int i = 0; i < k && digits; i++) { int c = try me[i]; digits = c >= '0' && c <= '9'; }
+        if (digits) { try dst[0] = '+'; at = 1; }
+        copy(dst, at, me, 0, k);
+        return k == 0 ? try Bytes::put(dst, 0, "Unknown") : at + k;
+    }
+    pub void let_go() { for (Person@ p in Person) { try loose(p); } }
+}
+
+module Chats {
+    Talk@ rows[2048]; bool loaded; int top;
+
+    void row(Talk@ c, const byte[] jid, int n) {
+        long h = try Homes::hash(jid, 0, n);
+        try c.id = try Homes::id(HOME_WHATSAPP, h); try c.jid = try Store::put(jid, 0, n);
+        try c.group = try Bytes::has(jid, n, "@g.us");
+        try c.next = try rows[(int)h & 2047]; try rows[(int)h & 2047] = c;
+    }
+    void unrow(Talk@ c) {
+        int at = (int)(try c.id) & 2047; Talk@ t = try rows[at];
+        if (t == c) { try rows[at] = try c.next; } else { while (try t.next != c) { t = try t.next; } try t.next = try c.next; }
+        try Store::drop(try c.jid); try c.jid = 0;
+    }
+
+    pub Talk@ of(long id) {
+        try load();
+        Talk@ c = try rows[(int)id & 2047];
+        while (c != null && try c.id != id) { c = try c.next; }
+        return c;
+    }
+    pub Talk@ by_name(const byte[] jid) { return try of(try Homes::id(HOME_WHATSAPP, try Homes::hash(jid, 0, try Bytes::length(jid)))); }
+    pub Talk@ get(const byte[] jid) { byte me[128]; try Known::name_of(jid, me); return try by_name(me); }
+    pub Talk@ make(const byte[] jid) {
+        byte me[128]; int n = try Known::name_of(jid, me);
+        Talk@ c = try by_name(me);
+        if (c != null) { return c; }
+        c = try new Talk;
+        try row(c, me, n);
+        top++; try c.no = top;
+        try keep(c);
+        return c;
+    }
+    pub int jid(Talk@ c, byte[] dst) { fill(dst, 0); return try Store::get(try c.jid, dst, 0, len(dst) - 1); }
+
+    void title(int no, byte[] dst) { fill(dst, 0); try Bytes::put_number(dst, try Bytes::put(dst, 0, "chat."), no); }
+
+    // After any change of it.
+    pub void keep(Talk@ c) {
+        byte called[24]; byte b[1000]; int from = Proto::n;
+        try title(try c.no, called);
+        try Proto::bytes(1, b, 0, try Store::get(try c.jid, b, 0, 1000));
+        try Proto::bytes(2, b, 0, try Store::get(try c.name, b, 0, 1000));
+        try Proto::number(3, try c.last); try Proto::number(4, try c.newest); try Proto::number(5, try c.unread);
+        try Proto::flag(6, try c.archived); try Proto::flag(7, try c.pinned); try Proto::flag(8, try c.closed);
+        try Proto::number(9, try c.muted); try Proto::number(10, (long)(try c.timer));
+        for (Sheet@ s = try c.oldest; s != null; s = try s.next) {
+            int at = try Proto::open(11); try Proto::number(1, try s.file); try Proto::number(2, try s.from); try Proto::number(3, try s.count); try Proto::close(at);
+        }
+        int n = Proto::n - from; Proto::n = from;
+        try Keep::write_from(called, Proto::b, from, n);
+    }
+
+    byte page[1000000];
+    void load() {
+        if (loaded) { return; }
+        loaded = true;
+        for (Kept@ k = try Keep::after(null, "chat."); k != null; k = try Keep::after(k, "chat.")) {
+            int n = try Keep::body(k, page); byte called[128]; int no = 0;
+            try Keep::title(k, called);
+            for (int i = 5; try called[i] != 0; i++) { no = no * 10 + try called[i] - '0'; }
+            Talk@ c = try new Talk;
+            try c.no = no; if (no > top) { top = no; }
+            Field m = try Proto::whole(0, n);
+            for (Field f = try Proto::first(page, m); f.id != 0; f = try Proto::next(page, f)) {
+                switch (f.id) {
+                    case 1: { byte me[128]; copy(me, 0, page, f.at, f.n); try row(c, me, f.n); }
+                    case 2: try c.name = try Store::put(page, f.at, f.n);
+                    case 3: try c.last = f.value;
+                    case 4: try c.newest = f.value;
+                    case 5: try c.unread = (int)f.value;
+                    case 6: try c.archived = f.value != 0;
+                    case 7: try c.pinned = f.value != 0;
+                    case 8: try c.closed = f.value != 0;
+                    case 9: try c.muted = f.value;
+                    case 10: try c.timer = (int)f.value;
+                    case 11: {
+                        Field file = try Proto::field(page, f, 1); Field first = try Proto::field(page, f, 2); Field many = try Proto::field(page, f, 3);
+                        try Pages::known(c, (int)file.value, first.value, (int)many.value);
+                    }
+                    default: { }
+                }
+            }
+        }
+        try Pages::begin();
+    }
+    // With all its messages.
+    pub void drop(Talk@ c) {
+        byte called[24];
+        try title(try c.no, called); try Keep::remove(called);
+        try Pages::drop(c); try unrow(c); try Store::drop(try c.name); try free c;
+    }
+
+    // The chat goes on under another name, or in the chat that has it.
+    pub void join(Talk@ c, const byte[] jid) {
+        Talk@ other = try by_name(jid);
+        if (other == null) { try unrow(c); try row(c, jid, try Bytes::length(jid)); try Lists::renamed(c); try keep(c); return; }
+        try Pages::move(c, other);
+        if (try c.last > try other.last) { try other.last = try c.last; }
+        if (try c.unread > try other.unread) { try other.unread = try c.unread; }
+        if (try other.name == 0) { try other.name = try c.name; try c.name = 0; }
+        if (try other.timer < 0) { try other.timer = try c.timer; }
+        try Lists::joined(c, other);
+        try keep(other); try drop(c);
+    }
+
+    // At logging out, before Keep forgets.
+    pub void forget() { try load(); try Pages::erase(); try let_go(); }
+    // Out of memory, as when dc starts.
+    pub void let_go() {
+        for (Talk@ c in Talk) { try unrow(c); try Store::drop(try c.name); try free c; }
+        try Pages::let_go(); try People::let_go();
+        loaded = false; top = 0;
+    }
+}
