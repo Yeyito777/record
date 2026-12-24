@@ -16,7 +16,8 @@ for f in ('got.h264', 'got.opus', 'seen.png', 'was.png', 'out.f32'):
 env = dict(os.environ)
 for k in ('DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'PULSE_SERVER', 'PIPEWIRE_REMOTE'): env.pop(k, None)
 run = f'/tmp/dc-show-{os.getpid()}'; os.mkdir(run, 0o700); conf = f'{home}/conf'; os.makedirs(conf, exist_ok=True)
-own = dict(env, XDG_RUNTIME_DIR=run, PIPEWIRE_RUNTIME_DIR=run, XDG_STATE_HOME=conf, XDG_CONFIG_HOME=conf, SDL_AUDIODRIVER='pipewire', SDL_AUDIO_DRIVER='pipewire')
+own = dict(env, XDG_RUNTIME_DIR=run, PIPEWIRE_RUNTIME_DIR=run, XDG_STATE_HOME=conf, XDG_CONFIG_HOME=conf, PULSE_SERVER=f'unix:{run}/pulse/native', SDL_AUDIO_DRIVER='pipewire')      # SDL_AUDIODRIVER would keep cbang from its own way out, which is PulseAudio's
+own.pop('SDL_AUDIODRIVER', None)
 started = []
 def start(*args, **more): p = subprocess.Popen(args, stdout=open(f'{home}/{args[0]}.log', 'w'), stderr=subprocess.STDOUT, env=own, **more); started.append(p); return p
 def ask(*args): return subprocess.run(args, capture_output=True, text=True, env=own).stdout
@@ -76,7 +77,7 @@ def alike(x, s):
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(1)); dc = None
 try:
     start('pipewire'); until(lambda: 'core.name' in ask('pw-cli', 'info', '0'), 'the sound server did not start')
-    start('wireplumber', '-p', 'policy')
+    start('wireplumber', '-p', 'policy'); start('pipewire-pulse'); until(lambda: os.path.exists(f'{run}/pulse/native'), 'no PulseAudio')
     ask('pw-cli', 'create-node', 'adapter', '{ factory.name=support.null-audio-sink node.name=speakers node.description=Speakers media.class=Audio/Sink object.linger=true audio.position=[FL FR] audio.rate=48000 }')
     until(lambda: 'speakers' in ask('pw-cli', 'ls', 'Node'), 'no speakers')
     subprocess.run(['dwm', 'start', screen], check=True, stdout=subprocess.DEVNULL); display = subprocess.run(['dwm', '-e', screen, 'display'], capture_output=True, text=True).stdout.split()[-1]
@@ -93,8 +94,8 @@ try:
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=1000:sample_rate=48000:duration=6', '-af', 'volume=2', '-ac', '2', f'{home}/tone.wav'], check=True)
     dc.wait(2); player = start('pw-play', f'{home}/tone.wav'); dc.wait(4)
     links = ask('pw-link', '-l'); open(f'{home}/links.txt', 'w').write(links + ask('pw-cli', 'ls', 'Node'))
-    joined = re.findall(r'^dc-stream-\d+:input_F[LR]\n((?:  \|<- .*\n)*)', links, re.M); check(len(joined) == 2 and all(re.fullmatch(r'  \|<- pw-play:output_F[LR]\n', j) for j in joined), f'what is recorded: {joined}'); check(re.search(r'\|<- SDL', links), 'the call is not played')
-    subprocess.run(['dwm', '-e', screen, 'screenshot', '-o', f'{home}/was.png'], stdout=subprocess.DEVNULL); dc.wait(4)
+    joined = re.findall(r'^dc-stream-\d+:input_F[LR]\n((?:  \|<- .*\n)*)', links, re.M); check(len(joined) == 2 and all(re.fullmatch(r'  \|<- pw-play:output_F[LR]\n', j) for j in joined), f'what is recorded: {joined}'); played = re.search(r'^speakers:playback_FL\n((?:  \|<- .*\n)*)', links, re.M); played = [w for w in re.findall(r'<- (.*):', played[1] if played else '') if w != 'pw-play']; print('  dc plays as', played); check(len(played) == 1, 'the call is not played')
+    subprocess.run(['dwm', '-e', screen, 'screenshot', '-o', f'{home}/was.png'], stdout=subprocess.DEVNULL); dc.wait(10)         # who talks there pauses for 6 s, and has to be heard
     out.send_signal(signal.SIGINT); told = trick('decodes'); print(' ', told); dc.type(b'/stream\r'); dc.wait(1); left = ask('pw-cli', 'ls', 'Node')
     check('wrong 0' in told and re.search(r'pictures (\d+), .*decoded \1,', told), 'what arrives'); check('dc-stream' not in left, 'the recorder is still there')
     raw = open(f'{home}/got.opus', 'rb').read() if os.path.exists(f'{home}/got.opus') else b''; packets = []; at = 0
