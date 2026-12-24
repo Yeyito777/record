@@ -226,7 +226,7 @@ module Discord {
         at = try Bytes::put(text, at, "\",\"channel_id\":\"");
         at = try Bytes::put_number(text, at, try c.id);
         at = try Bytes::put(text, at, "\",\"type\":0,\"author\":{\"id\":\"");
-        at = try Bytes::put_number(text, at, Model::me == null ? 0L : try Model::me.id);
+        at = try Bytes::put_number(text, at, try Homes::me(c));
         at = try Bytes::put(text, at, "\"},\"content\":");
         at = try Json::put(text, at, words, 0, n);
         if (alive(to)) {
@@ -333,6 +333,8 @@ module Discord {
         unsent = m;
         Model::changed++;
     }
+    // Nobody can say whether it was sent. Its text stays on it, so that it is not sent twice.
+    pub void unsure(Message@ m, const byte[] why, int n) { try failed(m, why, n); try m.state = MESSAGE_UNSURE; unsent = null; }
     pub void not_edited(int was, long id) {
         if (!alive(try Model::message(id))) { return; }
         try Model::put_back(was, id);
@@ -372,8 +374,8 @@ module Discord {
     int put_two(byte[] dst, int at, int before, int x) { try dst[at] = (byte)before; try dst[at + 1] = (byte)('0' + x / 10); try dst[at + 2] = (byte)('0' + x % 10); return at + 3; }
 
     pub void delete(Message@ m) {
-        if (try m.state != MESSAGE_SENT) { try Model::drop_message(m); return; }
         int s = try Homes::service(try m.channel);
+        if (try m.state != MESSAGE_SENT) { if (s >= 0 && try m.state != MESSAGE_NOTE) { try Services::dropped(s, m); } try Model::drop_message(m); return; }
         if (s >= 0) { Channel@ c = try m.channel; long id = try m.id; int was = try as_it_is(m); try gone(id); try Services::delete(s, c, id, was); return; }
         try message_route(m);
         Call@ a = try Api::ask(CALL_DELETE, "DELETE", path, "", 0);
@@ -639,7 +641,7 @@ module Discord {
         }
     }
 
-    bool is_me(long id) { return alive(Model::me) && id != 0 && id == try Model::me.id; }
+    bool is_me(long id) { return try Homes::ours(id); }
 
     // True if it is ourselves.
     bool member(Guild@ g, const Json1[] list, const byte[] src, int v) {

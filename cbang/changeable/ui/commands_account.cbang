@@ -1,15 +1,30 @@
 module LoginCommand : Commands(30) {
+    byte more[Editor::SIZE];
     void name(byte[] dst) { copy(dst, "login"); }
-    void about(byte[] dst) { copy(dst, "Log in to Discord"); }
+    void about(byte[] dst) { copy(dst, "Log in to Discord, WhatsApp or Instagram"); }
     int words(byte[] dst) {
         int at = 0;
+        if (try ServiceSwitch::on(HOME_WHATSAPP)) { at = try Bytes::put(dst, at, "!whatsapp\tLink WhatsApp with a QR code\n"); }
+        if (try ServiceSwitch::on(HOME_INSTAGRAM)) { at = try Bytes::put(dst, at, "!instagram\tLog in with pasted Instagram cookies (or browser import)\n"); }
+        at = try Bytes::put(dst, at, "!discord\tLog in to Discord explicitly\n");
         for (int i = 0; i < len(Account::logins) && at < len(dst) - 100; i++) { Login l = try Account::logins[i]; at = try Bytes::put(dst, at, "!"); at = try Bytes::put(dst, at, l.name); at = try Bytes::put(dst, at, "\tsaved login\n"); }
         return at;
     }
     void run(const byte[] rest, int n) {
-        int from = 0;                                           // "/login discord NAME" is the same as "/login NAME"
-        if (n > 8 && try Bytes::same(rest, 0, "discord ", 0, 8)) { from = 8; while (from < n && try Slash::blank(try rest[from])) { from++; } }
-        if (n == 0 || try Bytes::is(rest, 0, n, "discord") || try Bytes::is(rest, 0, n, "whatsapp") || try Bytes::is(rest, 0, n, "instagram")) { try Typed::usage("Usage: /login <token|username>"); return; }
+        int end = try Typed::word_end(rest, 0, n); int from = end;
+        while (from < n && try Slash::blank(try rest[from])) { from++; }
+        int s = try ServiceSwitch::named(rest, 0, end);
+        if (s >= 0) {
+            if (!(try ServiceSwitch::used(s))) { return; }
+            fill(more, 0); try Bytes::move(more, 0, rest, from, n - from);
+            try Services::login(s, more, n - from);
+            fill(more, 0);                                      // it may hold the keys of an account
+            return;
+        }
+        bool plainly = try ServiceSwitch::word(rest, 0, end, "discord");
+        if (plainly && from == n) { try Typed::usage("Usage: /login discord <token|username>"); return; }
+        if (n == 0) { try Typed::usage("Usage: /login <token|username> | /login whatsapp | /login instagram"); return; }
+        if (!plainly) { from = 0; }
         byte what[512]; int at = 0;
         for (int i = from; i < n && at < 511; i++) { int c = try rest[i]; try what[at] = (byte)c; at++; }
         try Account::login(what, at);
@@ -18,16 +33,130 @@ module LoginCommand : Commands(30) {
 
 module LogoutCommand : Commands(31) {
     void name(byte[] dst) { copy(dst, "logout"); }
-    void about(byte[] dst) { copy(dst, "Log out of Discord"); }
-    int words(byte[] dst) { return 0; }
-    void run(const byte[] rest, int n) { if (n > 0) { try Typed::usage("Usage: /logout"); return; } try Account::logout(); }
+    void about(byte[] dst) { copy(dst, "Log out of Discord, WhatsApp or Instagram"); }
+    int words(byte[] dst) {
+        int at = 0;
+        if (try ServiceSwitch::on(HOME_WHATSAPP)) { at = try Bytes::put(dst, at, "!whatsapp\tDisconnect the saved WhatsApp account\n"); }
+        if (try ServiceSwitch::on(HOME_INSTAGRAM)) { at = try Bytes::put(dst, at, "!instagram\tDisconnect the saved Instagram account\n"); }
+        return at;
+    }
+    void run(const byte[] rest, int n) {
+        int s = try ServiceSwitch::named(rest, 0, n);
+        if (s >= 0) { try Services::logout(s); return; }
+        if (n > 0) { try Typed::usage("Usage: /logout [whatsapp|instagram]"); return; }
+        try Account::logout();
+    }
 }
 
 module RefreshCommand : Commands(50) {
     void name(byte[] dst) { copy(dst, "refresh"); }
     void about(byte[] dst) { copy(dst, "Reload servers, channels, and messages"); }
     int words(byte[] dst) { return 0; }
-    void run(const byte[] rest, int n) { if (n > 0) { try Typed::usage("Usage: /refresh"); return; } try Account::refresh(); }
+    void run(const byte[] rest, int n) {
+        if (n > 0) { try Typed::usage("Usage: /refresh"); return; }
+        int s = alive(App::chat) ? try Homes::service(App::chat) : try Homes::here(SideRows::current);
+        if (s >= 0) { try Services::refresh(s); return; }
+        try Account::refresh();
+    }
+}
+
+// /whatsapp and /instagram: whether dc uses that service at all.
+module ServiceSwitch {
+    byte name[32]; byte line[128];
+
+    pub bool word(const byte[] src, int a, int b, const byte[] what) {
+        if (b - a != len(what)) { return false; }
+        for (int i = 0; i < b - a; i++) { if (try Bytes::lower(try src[a + i]) != try Bytes::lower(try what[i])) { return false; } }
+        return true;
+    }
+    // The service called src[a..b), or -1.
+    pub int named(const byte[] src, int a, int b) {
+        for (int i = 0; i < Services::count; i++) {
+            fill(name, 0); try Services::name(i, name);
+            int n = try Bytes::length(name); bool same = n == b - a;
+            for (int k = 0; k < n && same; k++) { same = try Bytes::lower(try name[k]) == try Bytes::lower(try src[a + k]); }
+            if (same) { return i; }
+        }
+        return -1;
+    }
+    pub bool on(Home h) { int s = try Homes::serving(h); return s >= 0 && try Services::on(s); }
+    // Whether it is on; says so if not.
+    pub bool used(int s) {
+        if (try Services::on(s)) { return true; }
+        fill(name, 0); fill(line, 0); try Services::name(s, name);
+        int at = try Bytes::put(line, 0, name); at = try Bytes::put(line, at, " is off (/");
+        int from = at; at = try Bytes::put(line, at, name); for (int i = from; i < at; i++) { try line[i] = (byte)(try Bytes::lower(try line[i])); }
+        try Bytes::put(line, at, " on).");
+        try App::tell(line, TONE_WARNING);
+        return false;
+    }
+
+    // "/instagram on". `setting`: "providers.instagram"
+    pub void run(Home h, const byte[] setting, const byte[] rest, int n) {
+        int s = try Homes::serving(h);
+        if (s < 0) { return; }
+        fill(name, 0); try Services::name(s, name);
+        bool now = try Services::on(s); int to = try word(rest, 0, n, "on") ? 1 : try word(rest, 0, n, "off") ? 0 : -1;
+        fill(line, 0); int at = 0;
+        if (to < 0 && n > 0) {
+            at = try Bytes::put(line, 0, "Usage: /"); int from = at; at = try Bytes::put(line, at, name);
+            for (int i = from; i < at; i++) { try line[i] = (byte)(try Bytes::lower(try line[i])); }
+            try Bytes::put(line, at, " on|off");
+            try Typed::say(line); return;
+        }
+        at = try Bytes::put(line, 0, name);
+        if (to < 0) { try Bytes::put(line, at, now ? ": on" : ": off"); try Typed::say(line); return; }
+        try Config::keep_yes(setting, to == 1);
+        try Bytes::put(line, at, to == 1 ? " on." : " off.");
+        try Typed::say(line);
+        if (now == (to == 1)) { return; }
+        try Services::turn(s, to == 1);
+        try SideRows::stir();
+    }
+}
+
+module WhatsAppCommand : Commands(231) {
+    void name(byte[] dst) { if (try Homes::serving(HOME_WHATSAPP) >= 0) { copy(dst, "whatsapp"); } }
+    void about(byte[] dst) { copy(dst, "Turn WhatsApp on or off (saved)"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "on\tConnect and list its chats\noff\tDisconnect and leave it out of the sidebar\n"); }
+    void run(const byte[] rest, int n) { try ServiceSwitch::run(HOME_WHATSAPP, "providers.whatsapp", rest, n); }
+}
+
+module InstagramCommand : Commands(232) {
+    void name(byte[] dst) { if (try Homes::serving(HOME_INSTAGRAM) >= 0) { copy(dst, "instagram"); } }
+    void about(byte[] dst) { copy(dst, "Turn Instagram on or off (saved)"); }
+    int words(byte[] dst) { return try Bytes::put(dst, 0, "on\tConnect and list its chats\noff\tDisconnect and leave it out of the sidebar\n"); }
+    void run(const byte[] rest, int n) { try ServiceSwitch::run(HOME_INSTAGRAM, "providers.instagram", rest, n); }
+}
+
+// What a service has to say of itself, while its chats are what one looks at.
+module ServiceBlock : Blocks(55) {
+    byte said[256]; byte words[300]; int n; bool wrong; bool turning;
+
+    bool find(int s) {
+        long at = try Homes::place(try Homes::id(try Services::which(s), 0L));
+        if (SideRows::server != at && SideRows::current != at && !(alive(App::chat) && try Homes::service(App::chat) == s)) { return false; }
+        fill(said, 0);
+        wrong = try Services::state(s, said);
+        n = try Bytes::length(said);
+        if (n == 0) { return false; }
+        byte called[32]; try Services::name(s, called);
+        int at_word = try Bytes::has(said, n, called) ? 0 : try Bytes::put(words, try Bytes::put(words, 0, called), ": ");
+        try Bytes::move(words, at_word, said, 0, n); n += at_word;
+        if (try Bytes::is(App::notice, 0, try Bytes::length(App::notice), said)) { return false; }          // it is said already
+        turning = !wrong && try Services::coming(s);
+        return true;
+    }
+    int width() {
+        for (int s = 0; s < Services::count; s++) { if (try Services::on(s) && try find(s)) { return 2 + (turning ? 2 : 0) + try Width::of(words, 0, n); } }
+        return 0;
+    }
+    int weight() { return 9; }
+    void draw(int row, int col, int w) {
+        Pen p = try Theme::ink(wrong ? Theme::warning : Theme::muted); col += 2;
+        if (turning) { try App::spinner(row, col, p); col += 2; }
+        try Screen::text(row, col, words, 0, n, p);
+    }
 }
 
 module StatusCommand : Commands(190) {

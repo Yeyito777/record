@@ -67,9 +67,10 @@ module Account : Answers(10) {
     void leave() {
         try Live::stop(); try Live::forget();
         trying = 0;
-        App::chat = null; try Live::watch(null);
+        if (alive(App::chat) && try Homes::service(App::chat) < 0) { App::chat = null; }
+        try Live::watch(null);
         for (Guild@ g in Guild) { try Model::drop_guild(g); }
-        for (Channel@ c in Channel) { try Model::drop_channel(c); }
+        for (Channel@ c in Channel) { if (try Homes::service(c) < 0) { try Model::drop_channel(c); } }
         Model::me = null;
         try Prompt::moved();
         try Status::forget();

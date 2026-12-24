@@ -19,7 +19,7 @@ struct Row {
 struct Chosen { RowKind kind; long id; long place; }
 
 struct Leaf { Channel@ c; bool found; }                             // a channel to be listed
-struct Direct { Channel@ c; long key; bool pinned; double order; bool stays; }
+struct Direct { Channel@ c; int below; long key; bool pinned; double order; bool stays; }
 
 module SideRows {
     pub Row list[*];
@@ -273,14 +273,14 @@ module SideRows {
     // Direct messages: the pinned ones as they were arranged, then the others with the newest first.
     void direct(Channel@ c, bool stays) {
         Seat s = try Folders::spot(try c.id);
-        Direct d; d.c = c; d.pinned = s.pinned; d.order = s.order; d.key = try Model::recent(c); d.stays = stays;
+        Direct d; d.c = c; d.pinned = s.pinned; d.order = s.order; d.key = try Model::recent(c); d.below = try c.position; d.stays = stays;
         long moved = s.recent == 0 ? 0L : (s.recent - 1420070400000L) << 22;
         if (moved > d.key) { d.key = moved; }
         try push(directs, d);
         int j = len(directs) - 1;
         while (j > 0) {
             Direct o = try directs[j - 1];
-            bool first = d.pinned != o.pinned ? d.pinned : d.pinned ? d.order < o.order : d.key > o.key;
+            bool first = d.pinned != o.pinned ? d.pinned : d.pinned ? d.order < o.order : d.below != o.below ? d.below < o.below : d.key > o.key;
             if (!first) { break; }
             try directs[j] = o; j--;
         }
@@ -294,7 +294,7 @@ module SideRows {
         }
         for (Voice@ v in Voice) { for (int i = 0; try v.guild == null && i < len(directs); i++) { if (try directs[i].c == try v.channel) { try directs[i].stays = true; } } }
         int s = try Homes::here(h);
-        bool coming = s >= 0 ? try Services::coming(s) : Ready::busy || Live::state == LIVE_FINDING || Live::state == LIVE_JOINING;
+        bool coming = s < 0 && (Ready::busy || Live::state == LIVE_FINDING || Live::state == LIVE_JOINING);
         if (len(directs) == 0 && coming) {
             Row r; r.kind = ROW_LOADING; r.place = h; r.deep = deep; try push(list, r);
             return;

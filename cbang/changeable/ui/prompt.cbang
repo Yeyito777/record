@@ -144,7 +144,7 @@ module Prompt {
         try App::tell(or_else, TONE_WARNING);
         return false;
     }
-    bool mine(Message@ m) { return alive(Model::me) && try m.author == Model::me; }
+    pub bool mine(Message@ m) { return try Homes::us(try m.author); }
 
     pub void reply(Message@ m, bool pings) {
         if (!alive(m) || try m.state == MESSAGE_NOTE) { try App::tell("Select a message to reply.", TONE_MUTED); return; }
@@ -256,7 +256,7 @@ module Prompt {
         if (Uploads::count > 0 && end > from && try out[from] == '/' && try ServerCommands::run(out, from, end)) { return; }
         if (Uploads::count == 0 && end > from && try Typed::run(out, from, end)) { return; }
         nout = try Macros::expand(out, from, end, full);
-        if (!(try may_send())) { return; }
+        if (!(try may_send(Uploads::count))) { return; }
         n = try Mentions::written(full, nout, out);
         if (Uploads::count > 0) { try Uploads::send(App::chat, out, n, reply_to, ping); }
         else { try remember(try Discord::send(App::chat, out, n, reply_to, ping)); }
@@ -265,7 +265,14 @@ module Prompt {
         try Chat::scroll(3, 1);
     }
 
-    bool may_send() {
+    bool may_send(int files) {
+        int s = alive(App::chat) ? try Homes::service(App::chat) : -1;
+        if (s >= 0) {
+            byte why[300];
+            if (try Services::may_send(s, App::chat, nout, files, why)) { return true; }
+            try App::tell(why, TONE_WARNING);
+            return false;
+        }
         if (Hosts::token[0] == 0) { try App::tell("Login first with /login <token|username>.", TONE_WARNING); return false; }
         if (!alive(App::chat)) { try App::tell("Open a channel before sending a message.", TONE_WARNING); return false; }
         int long = 0;                                               // counted as Discord does, where most emojis are two
@@ -276,7 +283,7 @@ module Prompt {
 
     void send_edit(int n) {
         nout = try Macros::expand(out, 0, n, full);
-        if (!(try may_send())) { return; }
+        if (!(try may_send(0))) { return; }
         int m = try Chat::content(editing, old);
         if (m != nout || !(try Bytes::same(old, 0, full, 0, m))) { n = try Mentions::written(full, nout, out); try Discord::edit(editing, out, n); try remember(editing); }
         editing = null;

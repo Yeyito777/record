@@ -86,7 +86,7 @@ module Actions : Overlays(40) {
         }
         bool muted = of.kind == ROW_SERVER ? try of.guild.muted : try of.channel.muted;
         int n = try Bytes::put(words, 0, muted ? "Unmute " : "Mute ");
-        return try Bytes::put(words, n, of.kind == ROW_SERVER ? "Server" : of.kind == ROW_CATEGORY ? "Category" : try of.channel.sort == SORT_THREAD ? "Thread" : "Channel");
+        return try Bytes::put(words, n, of.kind == ROW_SERVER ? "Server" : of.kind == ROW_CATEGORY ? "Category" : try of.channel.sort == SORT_THREAD ? "Thread" : try Homes::of(of.id) == HOME_INSTAGRAM ? "Locally" : "Channel");
     }
 
     // The words of what went wrong that fit in one line from `from`: where the line ends.

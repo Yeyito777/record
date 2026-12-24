@@ -112,6 +112,8 @@ module Uploads {
 
     // A picture from the clipboard, in a file of ours. `name`: a copied file's own.
     pub void pasted_one(const byte[] path, const byte[] name, const byte[] format) {
+        byte no[300];
+        if (!(try taken(no))) { try App::tell(no, TONE_WARNING); return; }
         if (count == MOST) { try App::tell("Discord takes at most 10 files with a message.", TONE_WARNING); return; }
         Upload u;
         try word(path, u.path);
@@ -127,6 +129,9 @@ module Uploads {
         if (App::focus != FOCUS_PROMPT || Prompt::mode != MODE_INSERT) { try Prompt::focus(false); }
         try App::redraw();
     }
+
+    // Whether files can be sent where we are. If not, why.
+    bool taken(byte[] why) { int s = alive(App::chat) ? try Homes::service(App::chat) : -1; return s < 0 || try Services::may_send(s, App::chat, 0, 1, why); }
 
     void remove(Upload u) {
         if (!u.ours) { return; }
@@ -163,7 +168,9 @@ module Uploads {
     }
 
     pub void add(const byte[] path, int from, int n) {
-        if (Hosts::token[0] == 0) { try refused("Login first with /login <token|username>."); return; }
+        byte no[300];
+        if (!(try taken(no))) { try App::tell(no, TONE_WARNING); return; }
+        if (Hosts::token[0] == 0 && !(alive(App::chat) && try Homes::service(App::chat) >= 0)) { try refused("Login first with /login <token|username>."); return; }
         if (!alive(App::chat)) { try refused("Open a channel before sending a message."); return; }
         if (alive(shrinking)) { try refused("Another file is being compressed."); return; }
         try full(path, from, n);

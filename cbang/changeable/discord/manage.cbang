@@ -39,6 +39,8 @@ module Manage : Answers(30) {
     pub void mute_channel(Channel@ c, bool on) {
         try c.muted = on;
         Model::changed++;
+        int s = try Homes::service(c);
+        if (s >= 0) { try Services::mute(s, c, on); return; }
         Guild@ g = try c.guild; int at = 0;
         if (alive(g)) {
             try to("/users/@me/guilds/settings", 0, "");

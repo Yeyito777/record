@@ -2,6 +2,7 @@
 // selected in it. The first time that is taken from the client before this one.
 module SideKept : Works(40) {
     byte text[65536]; Json1 parts[8192]; JsonReader@ reader;
+    long later;                                 // the chat to open once its service has it, 0: none
     bool back;                                  // it was, for this account
     int last; int due_at; bool dirty;
 
@@ -40,6 +41,10 @@ module SideKept : Works(40) {
             last = try mark();
             return;
         }
+        if (later != 0) {
+            Channel@ c = try Model::channel(later);
+            if (Side::touched != 0 || alive(App::chat)) { later = 0; } else if (alive(c)) { later = 0; try App::go(c); }
+        }
         int now = try mark();
         if (now != last) { last = now; dirty = true; due_at = time_ms() + 300; }
         if (dirty && time_ms() - due_at >= 0) { dirty = false; try save(); }
@@ -54,7 +59,7 @@ module SideKept : Works(40) {
     void save() {
         int at = try Bytes::put(text, 0, App::side_open ? "{\"side\":true" : "{\"side\":false");
         at = try number(at, "account", try Model::me.id);
-        at = try number(at, "chat", alive(App::chat) ? try App::chat.id : 0L);
+        at = try number(at, "chat", alive(App::chat) ? try App::chat.id : later);
         at = try number(at, "server", SideRows::server);
         at = try number(at, "current", SideRows::current);
         at = try number(at, "inside", alive(SideRows::inside) ? (long)(try SideRows::inside.id) : 0L);
@@ -77,7 +82,7 @@ module SideKept : Works(40) {
         Channel@ chat = null;
         if (try read()) {
             if (try id("account") != try Model::me.id) { return; }
-            chat = try Model::channel(try id("chat"));
+            chat = try Model::channel(try id("chat")); if (!alive(chat) && try Homes::serving(try Homes::of(try id("chat"))) >= 0) { later = try id("chat"); }
             SideRows::server = try id("server"); SideRows::current = try id("current");
             int f = (int)(try id("inside"));
             for (Folder@ o in Folder) { if (try o.id == f) { SideRows::inside = o; } }

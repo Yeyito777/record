@@ -63,7 +63,8 @@ module Slash {
             fill(first, 0); fill(what, 0); fill(lines, 0);
             try Commands::name(i, first); try Commands::about(i, what);
             int n = try Bytes::length(first);
-            if (try Bytes::is(first, 0, n, "exit")) { continue; }
+            if (n == 0 || try Bytes::is(first, 0, n, "exit")) { continue; }
+            if ((try Bytes::is(first, 0, n, "dm") || try Bytes::is(first, 0, n, "accept")) && !(try ServiceSwitch::on(HOME_INSTAGRAM))) { continue; }
             bool full = try Bytes::is(first, 0, n, "quit") || try Bytes::is(first, 0, n, "login") || try Bytes::is(first, 0, n, "logout");
             try path(first, n, what, 0, try Bytes::length(what), full ? 0 : 9, false);
             try rest(first, n, try Commands::words(i, lines), false);

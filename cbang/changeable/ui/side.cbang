@@ -101,7 +101,7 @@ module Side {
             for (int s = 0; s < 2; s++) {
                 int i = s == 0 ? top + tall - 1 + d : top - d;
                 if (i < 0 || i >= len(SideRows::list)) { continue; }
-                byte url[256]; int n = try picture(try SideRows::list[i], url);
+                byte url[2048]; int n = try picture(try SideRows::list[i], url);
                 if (n > 0) { try Pictures::far(try Pictures::of(url, 0, n), d); }
             }
         }
@@ -158,7 +158,7 @@ module Side {
         }
         int n = try label(r);
         if (icon) {
-            byte url[256]; int m = try picture(r, url);
+            byte url[2048]; int m = try picture(r, url);
             Picture@ q = m > 0 ? try Pictures::of(url, 0, m) : null;
             m = r.kind == ROW_SERVER && try Homes::is_place(r.id) ? try Homes::letters(r.id, url) : try Names::initials(words, n, url);
             Pen tile = p; tile.bg = Theme::line; tile.fg = r.muted ? Theme::muted : lit || bold ? Theme::text : Theme::command;

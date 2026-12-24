@@ -17,8 +17,9 @@ module Members {
         if (c == null) { try resize(rows, 0); return; }
         if (try c.guild == null) {
             try resize(rows, 0);
-            if (alive(Model::me)) { try push(rows, Model::me); }
-            for (int i = 0; i < try c.npeople; i++) { User@ u = try Model::person(try c.people[i]); if (alive(u) && u != Model::me) { try push(rows, u); } }
+            User@ us = try Model::person(try Homes::me(c));
+            if (alive(us)) { try push(rows, us); }
+            for (int i = 0; i < try c.npeople; i++) { User@ u = try Model::person(try c.people[i]); if (alive(u) && u != us) { try push(rows, u); } }
             return;
         }
         Crowd@ o = try Crowds::of(c);
@@ -68,7 +69,7 @@ module Members {
         try Screen::block(y, x, 1, w, p);
         Guild@ g = try of.guild;
         Member@ m = u == null ? null : try Model::member(g, u);
-        if (g == null) { if (u == Model::me) { p.fg = Theme::accent; } }
+        if (g == null) { if (try Homes::us(u)) { p.fg = Theme::accent; } }
         else if (m != null && alive(try m.paint)) { p.fg = try m.paint.color; }
         if (lit) { try Screen::say(y, x, "▸", p); p.attr = Screen::BOLD; }
         int n = u == null ? try Bytes::put(words, 0, "…") : m != null && try m.nick != 0 ? try Store::get(try m.nick, words, 0, 1000) : try Model::user_name(u, words, 0, 1000);

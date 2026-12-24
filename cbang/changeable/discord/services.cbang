@@ -10,7 +10,10 @@
 // - What we know comes in as Discord's JSON, as the screen reads that. A chat: Model::channel_from with type 1 or 3,
 //   `recipients`, and `icon` as a whole address. Messages asked for: Discord::page. News: Discord::news, with the
 //   names Discord has for it (MESSAGE_CREATE, MESSAGE_UPDATE, MESSAGE_DELETE, MESSAGE_REACTION_ADD, MESSAGE_ACK, TYPING_START, CHANNEL_UPDATE).
-//   Messages of our own have Model::me as their author. One that was sent has the id it was shown with as `nonce`.
+//   Messages of our own have Services::me as their author. One that was sent has the id it was shown with as `nonce`.
+// - A chat's `position` puts some of its chats below the others: they are listed by it first, and then the newest first.
+// - What only the service can get, as it has to ask or to decrypt, has an address like "whatsapp:...", in an attachment
+//   or an icon. Whoever wants to show or open it asks Services::fetch.
 enum Home { HOME_DISCORD, HOME_WHATSAPP, HOME_INSTAGRAM }
 
 registry Services {
@@ -18,11 +21,20 @@ registry Services {
     void name(byte[] dst);                                      // "WhatsApp"; dst is all zeros
     void letters(byte[] dst);                                   // "WA", where its picture cannot be shown
     bool on();                                                  // it is used, so it is in the sidebar
-    bool coming();                                              // its chats are still on their way
+    bool coming();                                              // it is connecting, or its chats are still on their way
+    bool state(byte[] dst);                                     // what there is to say of it now, such as "Connecting…"; nothing if all is well. True: something is wrong
+    long me();                                                  // our own id there, 0 if it is not known
     void step();                                                // each tick, also while it is not used
 
+    void login(const byte[] rest, int n);                       // "/login whatsapp REST"
+    void logout();
+    void refresh();                                             // everything is asked for again
+    void turn(bool on);                                         // "/whatsapp on": it is used from now on, or not at all any more. The setting is kept already
+
     void ask(Channel@ c, CallKind what, Message@ m);            // the newest messages, or those before, after or around m: ends in Discord::page or Discord::no_page
-    void post(Message@ m);                                      // sends what is shown as being sent: ends in news of it, or in Discord::failed
+    bool may_send(Channel@ c, int n, int files, byte[] why);    // a text of n bytes with so many files, before it is shown as being sent. If not, why
+    void post(Message@ m);                                      // sends what is shown as being sent: ends in news of it, in Discord::failed, or in Discord::unsure if it may have arrived
+    void dropped(Message@ m);                                   // one that was not sent is thrown away
     // m shows them already, and one deleted is gone. `was`: what it was before, a Store text that is the service's now,
     // for Discord::not_edited or not_deleted if it cannot be, and to be dropped once that is known.
     void edit(Message@ m, const byte[] words, int n, int was);
@@ -30,6 +42,43 @@ registry Services {
     void react(Message@ m, const byte[] emoji, int n, bool on);
     void read(Channel@ c);                                      // all of it has been seen
     void typing(Channel@ c);
+    void mute(Channel@ c, bool on);                             // c shows it already
+    void fetch(Fetch@ f);                                       // ends in Fetches::there, elsewhere or failed
+}
+
+// Something under an address of a service's own, for whoever asked for it. `what`: the file it is in now, below data/,
+// which is theirs to remove; the https address it is at; or why it cannot be had.
+enum FetchState { FETCH_WAITS, FETCH_THERE, FETCH_ELSEWHERE, FETCH_FAILED }
+struct Fetch { int url; FetchState state; int what; bool for_good; }
+
+module Fetches {
+    // Which service has such addresses, or -1.
+    int whose(const byte[] url, int at, int n) {
+        byte name[32];
+        for (int i = 0; i < Services::count; i++) {
+            fill(name, 0); try Services::name(i, name);
+            int m = try Bytes::length(name); int k = 0;
+            if (m >= n || try url[at + m] != ':') { continue; }
+            while (k < m && try Bytes::lower(try name[k]) == try url[at + k]) { k++; }
+            if (k == m) { return i; }
+        }
+        return -1;
+    }
+    // Asks for it; null if it is an address like any other. drop() it when it is over, or no longer wanted.
+    pub Fetch@ ask(const byte[] url, int at, int n) {
+        int s = try whose(url, at, n);
+        if (s < 0) { return null; }
+        Fetch@ f = try new Fetch;
+        try f.url = try Store::put(url, at, n);
+        try Services::fetch(s, f);
+        return f;
+    }
+    pub void drop(Fetch@ f) { if (alive(f)) { try Store::drop(try f.url); try Store::drop(try f.what); try free f; } }
+
+    pub void there(Fetch@ f, const byte[] path, int n) { try end(f, FETCH_THERE, path, n); }
+    pub void elsewhere(Fetch@ f, const byte[] url, int n) { try end(f, FETCH_ELSEWHERE, url, n); }
+    pub void failed(Fetch@ f, const byte[] why, bool for_good) { if (alive(f)) { try f.for_good = for_good; try end(f, FETCH_FAILED, why, try Bytes::length(why)); } }
+    void end(Fetch@ f, FetchState s, const byte[] what, int n) { if (alive(f)) { try f.state = s; try f.what = try Store::put(what, 0, n); Model::changed++; } }
 }
 
 module Homes {
@@ -64,6 +113,12 @@ module Homes {
         try Services::letters(s, dst);
         return try Bytes::length(dst);
     }
+
+    // Our own id where a chat is, 0 if it is not known.
+    pub long me(Channel@ c) { int s = try service(c); return s >= 0 ? try Services::me(s) : alive(Model::me) ? try Model::me.id : 0L; }
+    // Whether an id is ours, or somebody is us, on Discord or a service.
+    pub bool ours(long id) { int s = try serving(try of(id)); return id != 0 && id == (s >= 0 ? try Services::me(s) : alive(Model::me) ? try Model::me.id : 0L); }
+    pub bool us(User@ u) { return alive(u) && try ours(try u.id); }
 
     // The service a chat is of, for Services::...(i, ...). -1: Discord, or one that is not there.
     pub int service(Channel@ c) { return try serving(try of(try c.id)); }

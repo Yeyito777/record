@@ -10,6 +10,25 @@ module MadeUp : Services(10) {
     void letters(byte[] dst) { copy(dst, "WA"); }
     bool on() { return first != null; }
     bool coming() { return false; }
+    pub byte says_it[64]; pub bool wrong;
+    bool state(byte[] dst) { copy(dst, says_it); return wrong; }
+    long me() { return try person(0); }
+    void login(const byte[] rest, int n) { try note("login"); }
+    void logout() { try note("logout"); }
+    void refresh() { try note("refresh"); }
+    void turn(bool yes) { try note(yes ? "on" : "off"); }
+    pub bool closed;
+    bool may_send(Channel@ c, int n, int files, byte[] why) { if (closed || files > 0) { copy(why, files > 0 ? "no files here" : "nobody writes here"); return false; } return true; }
+    void dropped(Message@ m) { try note("dropped"); }
+    void mute(Channel@ c, bool yes) { try note(yes ? "mute" : "unmute"); }
+    // "whatsapp:here" is in a file, "whatsapp:there" is elsewhere, and anything else is nowhere.
+    void fetch(Fetch@ f) {
+        byte url[64]; int n = try Store::get(try f.url, url, 0, 63);
+        try note("fetch");
+        if (try Bytes::is(url, 0, n, "whatsapp:here")) { try file_write("made-up.txt", "some words", 10); try Fetches::there(f, "made-up.txt", 11); }
+        else if (try Bytes::is(url, 0, n, "whatsapp:there")) { try Fetches::elsewhere(f, "https://cdn.discordapp.com/nothing.txt", 38); }
+        else { try Fetches::failed(f, "it is gone", true); }
+    }
 
     void note(const byte[] what_of) { try Bytes::put(did, try Bytes::put(did, try Bytes::length(did), what_of), ";"); }
     int parse(int n) {
@@ -34,13 +53,13 @@ module MadeUp : Services(10) {
         at = try Bytes::put(text, at, "\",\"channel_id\":\""); at = try Bytes::put_number(text, at, try c.id);
         at = try Bytes::put(text, at, "\",\"nonce\":\""); at = try Bytes::put_number(text, at, nonce);
         at = try Bytes::put(text, at, "\",\"timestamp\":\"2023-11-14T22:13:20+00:00\",\"author\":{\"id\":\""); at = try Bytes::put_number(text, at, who);
-        if (who != try Model::me.id) { at = try Bytes::put(text, at, "\",\"username\":\"Mika"); }
+        if (who != try me()) { at = try Bytes::put(text, at, "\",\"username\":\"Mika"); }
         at = try Bytes::put(text, at, "\"},\"content\":"); at = try Json::put(text, at, words, 0, n);
         return try Bytes::put(text, at, "}");
     }
     pub void says(Channel@ c, const byte[] words, bool ours, long nonce) {
         asked++;
-        int at = try one(try Bytes::put(text, 0, "[\"MESSAGE_CREATE\","), c, try Homes::when(utc_ms(), (long)asked), ours ? try Model::me.id : try person(1), words, try Bytes::length(words), nonce);
+        int at = try one(try Bytes::put(text, 0, "[\"MESSAGE_CREATE\","), c, try Homes::when(utc_ms(), (long)asked), ours ? try me() : try person(1), words, try Bytes::length(words), nonce);
         int all = try parse(try Bytes::put(text, at, "]"));
         int t = try Json::first(list, all);
         try Discord::news(list, text, t, try Json::next(list, t));

@@ -60,6 +60,16 @@ module Agent {
     pub int put(byte[] dst, int at) {
         return try Bytes::put(dst, at, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) discord/0.0.115 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36");
     }
+    // The headers to get a picture or a file with, for who its server is to take us for. Returns where they end.
+    pub int for_file(byte[] dst, const byte[] host, const byte[] accept) {
+        int n = try Bytes::length(host);
+        if (try ends(host, n, ".cdninstagram.com") || try ends(host, n, ".fbcdn.net")) { return try Bytes::put(dst, 0, "User-Agent: Bun/1.4.4\nAccept: */*\n"); }       // as the client before this one
+        int at = 0;
+        if (len(accept) > 0) { at = try Bytes::put(dst, 0, "Accept: "); at = try Bytes::put(dst, at, accept); at = try Bytes::put(dst, at, "\n"); }
+        at = try Bytes::put(dst, at, "User-Agent: ");
+        return try Bytes::put(dst, try put(dst, at), "\n");
+    }
+    bool ends(const byte[] host, int n, const byte[] what) { return n >= len(what) && try Bytes::is(host, n - len(what), len(what), what); }
 }
 
 module Api {

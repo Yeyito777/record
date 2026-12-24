@@ -117,7 +117,7 @@ module PictureFiles {
     }
 }
 
-struct PictureLoad { Http@ h; int host; Picture@ p; int got; int heard; }      // host: a text in the Store; heard: when something last came
+struct PictureLoad { Fetch@ f; Http@ h; int host; Picture@ p; int got; int heard; }      // host: a text in the Store; heard: when something last came
 
 module PictureLoads {
     const int LINES = 4; const int ROW = 65536; const int ROWS = 256; const int PATIENCE = 20000;
@@ -188,6 +188,16 @@ module PictureLoads {
             busy--;
             return;
         }
+        Fetch@ f = try Fetches::ask(url, 0, n);
+        if (f != null) {                                            // a service gets it
+            for (int i = 0; i < LINES; i++) {
+                if (alive(try loads[i].p)) { continue; }
+                try loads[i].f = f; try loads[i].p = p; try loads[i].got = 0; try p.loading = true;
+                return;
+            }
+            try Fetches::drop(f);
+            return;
+        }
         if (!(try Pictures::starts(url, 0, n, "https://"))) { try gave_up(p, true, "only https can be loaded"); busy--; return; }
         int slash = 8;
         while (slash < n && try url[slash] != '/' && try url[slash] != '?') { slash++; }
@@ -208,10 +218,7 @@ module PictureLoads {
             try Store::drop(try loads[line].host);
             try loads[line].host = try Store::put(host, 0, try Bytes::length(host));
         }
-        int at = try Bytes::put(words, 0, "Accept: image/png,image/*;q=0.8,*/*;q=0.5\nUser-Agent: ");
-        at = try Agent::put(words, at);
-        at = try Bytes::put(words, at, "\n");
-        try words[at] = 0;
+        try words[try Agent::for_file(words, host, "image/png,image/*;q=0.8,*/*;q=0.5")] = 0;
         try Web::start(try loads[line].h, "GET", path, words, -1);
         try loads[line].p = p; try loads[line].got = 0; try loads[line].heard = time_ms();
         try p.loading = true;
@@ -226,6 +233,7 @@ module PictureLoads {
     // Moves one along. Returns how many bytes came.
     int line(int i, int room) {
         Http@ h = try loads[i].h; Picture@ p = try loads[i].p;
+        if (alive(try loads[i].f)) { try fetched(i, p, try loads[i].f); return 0; }
         if (!alive(h)) { return 0; }
         if (!alive(p)) {                                            // the other side closes a line that is not used for a while
             Web::read(h, words, 0, 0) catch { }
@@ -254,6 +262,24 @@ module PictureLoads {
         else if (time_ms() - try loads[i].heard > PATIENCE) { try over(i, TimedOut); }
         else if (!(try Pictures::wanted(p)) && try h.state == HTTP_BODY && try h.left > 262144) { try hang_up(i); try leave(i); }
         return took;
+    }
+
+    // What a service is getting.
+    void fetched(int i, Picture@ p, Fetch@ f) {
+        FetchState s = try f.state;
+        if (s == FETCH_WAITS && alive(p)) { return; }
+        fill(path, 0); int n = try Store::get(try f.what, path, 0, len(path) - 1); bool for_good = try f.for_good;
+        try Fetches::drop(f); try loads[i].f = null;
+        if (s == FETCH_WAITS) { return; }
+        if (alive(p)) { try p.loading = false; }
+        try loads[i].p = null;
+        if (s == FETCH_THERE) {
+            int m = file_read(path, PictureFiles::whole) catch 0;
+            file_remove(path) catch { }
+            if (alive(p)) { try kept(p, m); }
+        } else if (!alive(p)) { return; }
+        else if (s == FETCH_ELSEWHERE) { try Store::drop(try p.url); try p.url = try Store::put(path, 0, n); }
+        else { try gave_up(p, for_good, path); }
     }
 
     void leave(int i) {

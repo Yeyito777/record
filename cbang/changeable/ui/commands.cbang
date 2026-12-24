@@ -74,7 +74,7 @@ module HelpCommand : Commands(10) {
         for (int i = 0; i < Commands::count; i++) {
             fill(called, 0); fill(what, 0);
             try Commands::name(i, called); try Commands::about(i, what);
-            if (try Bytes::is(called, 0, 4, "exit")) { continue; }
+            if (called[0] == 0 || try Bytes::is(called, 0, 4, "exit")) { continue; }
             if (at > 0) { at = try Bytes::put(all, at, "\n"); }
             at = try Bytes::put(all, at, "/"); at = try Bytes::put(all, at, called); at = try Bytes::put(all, at, "  "); at = try Bytes::put(all, at, what);
         }

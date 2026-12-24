@@ -1,6 +1,6 @@
 // Chats of another service than Discord: listed, read and answered like any other, and Discord hears nothing of it.
 module Test {
-    int acks; Message@ last; int had;
+    int acks; Message@ last; Download@ here; Download@ nowhere; int had;
 
     // Which row has this name, of a service or a chat.
     int row(const byte[] what) {
@@ -18,7 +18,7 @@ module Test {
     pub void step() {
         int s = Look::stage;
         if (s == 0) {
-            if (try Look::first()) { try Look::check(try row("WhatsApp") < 0, "not listed while it is not used"); try MadeUp::open(); return; }
+            if (try Look::first()) { Side::touched++; try Look::check(try row("WhatsApp") < 0, "not listed while it is not used"); try MadeUp::open(); return; }
             if (try row("WhatsApp") < 0) { return; }
             try Look::check(try row("WhatsApp") == try row("Direct Messages") + 1, "listed below the direct messages");
             try Look::check(try SideRows::list[try row("WhatsApp")].pings == 0, "nothing new in it");
@@ -99,6 +99,52 @@ module Test {
         } else if (s == 11) {
             try SideRows::fresh();
             try Look::check(try row("Mika") == try row("WhatsApp") + 1, "a pinned chat comes first");
+            Seat none; none.id = try MadeUp::first.id; try Folders::put(none);
+            try MadeUp::first.position = 1; try SideRows::stir(); try SideRows::fresh();
+            try Look::check(try row("Mika") > try row("Rosa"), "one that belongs below the others is there");
+            MadeUp::closed = true; App::focus = FOCUS_PROMPT;
+            try Look::press("held words", 0);
+            try Look::next();
+        } else if (s == 12) {
+            if (!(try Look::shows("> held words"))) { return; }
+            try Look::tap(Keys::ENTER, 0);
+            try Look::next();
+        } else if (s == 13) {
+            if (!(try Look::shows("nobody writes here"))) { return; }
+            try Look::check(try Look::shows("> held words"), "what it does not take stays in the prompt");
+            MadeUp::closed = false; copy(MadeUp::says_it, "Connecting…"); Model::changed++;
+            try Editor::clear();
+            byte words[16]; had = try MadeUp::other.nmessages;
+            last = try Discord::made(MadeUp::other, words, try Bytes::put(words, 0, "maybe sent"), null, false, "", 0);
+            try Discord::unsure(last, "no answer came", 14);
+            fill(MadeUp::did, 0);
+            try Look::next();
+        } else if (s == 14) {
+            if (!(try Look::shows("delivery unconfirmed"))) { return; }
+            try Look::check(try Look::shows("? no answer came") && try Look::shows("maybe sent"), "one that may have been sent says so");
+            try Look::check(Editor::n == 0, "and is not put back to be sent twice");
+            try Look::check(try Look::shows("WhatsApp: Connecting…"), "how it is doing is at the bottom");
+            try Discord::delete(last);
+            try Look::check(try MadeUp::other.nmessages == had && try did("dropped;"), "it hears of one that is thrown away");
+            try Manage::mute_channel(MadeUp::other, true); try Manage::mute_channel(MadeUp::other, false);
+            try Look::check(try did("mute;unmute;"), "it is told to mute");
+            byte line[32]; int n = try Bytes::put(line, 0, "/whatsapp off"); try Typed::run(line, 0, n);
+            fill(line, 0); n = try Bytes::put(line, 0, "/login WhatsApp 12"); try Typed::run(line, 0, n);
+            fill(line, 0); n = try Bytes::put(line, 0, "/refresh"); try Typed::run(line, 0, n);
+            fill(line, 0); n = try Bytes::put(line, 0, "/logout whatsapp"); try Typed::run(line, 0, n);
+            try Look::check(try did("off;login;refresh;logout;"), "the commands go there");
+            try Config::keep_yes("providers.whatsapp", true);
+            byte url[32]; n = try Bytes::put(url, 0, "whatsapp:here"); byte name[16]; int m = try Bytes::put(name, 0, "made-up.txt");
+            here = try Downloads::fetch(url, 0, n, name, 0, m, 0, false, true);
+            fill(url, 0); n = try Bytes::put(url, 0, "whatsapp:nothing");
+            nowhere = try Downloads::fetch(url, 0, n, name, 0, m, 0, false, true);
+            try Look::next();
+        } else if (s == 15) {
+            if (!(try here.done) || !(try nowhere.done)) { return; }
+            byte words[32]; int n = file_read(here.path, words) catch 0;
+            try Look::check(try here.why == 0 && try Bytes::is(words, 0, n, "some words"), "a file it gets itself");
+            try Look::check(try nowhere.why != 0 && try Bytes::is(words, 0, try Store::get(try nowhere.why, words, 0, 32), "it is gone"), "and why it could not");
+            try file_remove(here.path);
             try Look::done();
         }
     }

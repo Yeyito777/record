@@ -322,7 +322,7 @@ module Chat {
     bool typing(Rect r, Pen p) {
         int n = 0; int end = 0;
         for (Typing@ t in Typing) {
-            if (try t.channel != App::chat || try t.user == Model::me || time_ms() - try t.until >= 0) { continue; }
+            if (try t.channel != App::chat || try Homes::us(try t.user) || time_ms() - try t.until >= 0) { continue; }
             if (n < 2) {
                 if (n == 1) { end = try Bytes::put(words, end, " and "); }
                 int from = end;

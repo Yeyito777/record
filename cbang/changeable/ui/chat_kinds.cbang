@@ -16,10 +16,10 @@ module Kinds {
 
     // Whether it only tells what somebody did, in a line of its own. A call (3), and a thread's first message (21), are laid out as others are.
     pub bool deed(int kind) {
-        return (kind >= 1 && kind <= 18 && kind != 3 && kind != 13) || kind == 22 || (kind >= 24 && kind <= 32) || (kind >= 36 && kind <= 39) || kind == 44 || kind == 46;
+        return (kind >= 1 && kind <= 18 && kind != 3 && kind != 13) || kind == 22 || (kind >= 24 && kind <= 32) || (kind >= 36 && kind <= 39) || kind == 44 || kind == 46 || kind == 1000;
     }
-    // Whether nobody did it.
-    pub bool nameless(int kind) { return (kind >= 14 && kind <= 17) || kind == 22 || kind == 26; }
+    // Whether nobody did it. 1000: what a chat service tells, in its content.
+    pub bool nameless(int kind) { return kind == 1000 || (kind >= 14 && kind <= 17) || kind == 22 || kind == 26; }
 
     // Writes it, as it goes on after the name.
     pub void did(const Json1[] list, const byte[] src, int v, int kind, Pen p) {
@@ -32,6 +32,7 @@ module Kinds {
             try Rich::say(alive(Markup::guild) ? " the thread" : " the group", p);
             return;
         }
+        if (kind == 1000) { try tell(list, src, more, p); return; }
         if (kind == 8) {
             try Rich::say("boosted the server", p);
             if (more != 0 && try Json::number(list, src, more) > 1) { try Rich::say(" ", p); try tell(list, src, more, p); try Rich::say(" times", p); }

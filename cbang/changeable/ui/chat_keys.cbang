@@ -28,7 +28,7 @@ module ChatKeys {
             return;
         }
         if (normal && (t == 'r' || t == 'R')) { try drop(); try Prompt::reply(m, t == 'r'); return; }
-        if (normal && t == 'e' && count == 0 && alive(m) && try m.state == MESSAGE_SENT && try m.author == Model::me) { try Prompt::edit(m); return; }
+        if (normal && t == 'e' && count == 0 && alive(m) && try m.state == MESSAGE_SENT && try Prompt::mine(m)) { try Prompt::edit(m); return; }
         if (len(Chat::flow) == 0 || !alive(ChatCursor::at.m)) {
             if (e.key == Keys::ESCAPE) { Prompt::mode = MODE_NORMAL; }
             if (t == 'i' || t == 'a') { try Prompt::focus(t == 'a'); }

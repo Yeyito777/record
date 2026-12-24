@@ -18,7 +18,7 @@ module Mentions : Sources(10) {
         return try Model::user_name(u, dst, at, limit);
     }
     pub int paint(Guild@ g, User@ u) {
-        if (!alive(g)) { return u == Model::me ? Theme::accent : try Theme::person(try u.id); }
+        if (!alive(g)) { return try Homes::us(u) ? Theme::accent : try Theme::person(try u.id); }
         Member@ m = try Model::member(g, u);
         return alive(m) && alive(try m.paint) && try m.paint.color > 0 ? try m.paint.color : Theme::accent;
     }
@@ -52,7 +52,7 @@ module Mentions : Sources(10) {
     }
 
     void person(Guild@ g, User@ u) {
-        if (!alive(u) || u == Model::me) { return; }
+        if (!alive(u) || try Homes::us(u)) { return; }
         Someone s; s.id = try u.id;
         s.color = try paint(g, u);
         int n = try called(g, u, called_as, 0, 200);

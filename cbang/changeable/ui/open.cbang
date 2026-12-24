@@ -270,6 +270,7 @@ module InviteAnswers : Answers { bool answered(long number, int status, const Js
 
 // Files on their way to data/attachments, where the last 512 MB of them are kept.
 struct Download {
+    Fetch@ f;                                   // a service gets it
     Http@ h; int url; int name; int page;       // texts; page: a Tenor page that says where the GIF is
     byte path[160];                             // below data/
     int got; int parts; long all; long size;    // got: of the part under way, all: in all, size: what there is, or 0
@@ -323,6 +324,7 @@ module Downloads {
     pub void drop(Download@ d) {
         if (alive(try d.h)) { try Web::close(try d.h); }
         if (alive(try d.join)) { try Run::stop(try d.join); try free d.join; }
+        try Fetches::drop(try d.f);
         if (try d.slot >= 0) { try taken[d.slot] = false; }
         try Store::drop(try d.url); try Store::drop(try d.name); try Store::drop(try d.why);
         try free d;
@@ -355,6 +357,8 @@ module Downloads {
     void ask(Download@ d) {
         fill(url, 0); fill(host, 0); fill(path, 0);
         int n = try Store::get(try d.url, url, 0, 4000);
+        try d.f = try Fetches::ask(url, 0, n); try d.heard = time_ms();
+        if (alive(try d.f)) { return; }
         if (!(try Pictures::starts(url, 0, n, "https://"))) { try failed(d, "only https can be loaded"); return; }
         int slash = 8;
         while (slash < n && try url[slash] != '/' && try url[slash] != '?') { slash++; }
@@ -367,7 +371,7 @@ module Downloads {
         try d.h = try Hosts::open(host);
         int at = 0;
         if (try d.page != 0) { at = try Bytes::put(words, 0, "User-Agent: Mozilla/5.0\n"); }
-        else { at = try Bytes::put(words, 0, "User-Agent: "); at = try Agent::put(words, at); at = try Bytes::put(words, at, "\n"); }
+        else { at = try Agent::for_file(words, host, ""); }
         try words[at] = 0;
         try Web::start(try d.h, "GET", path, words, -1);
         try d.heard = time_ms(); try d.got = 0;
@@ -389,6 +393,7 @@ module Downloads {
             if (try d.slot >= 0) { try ask(d); }
             return;
         }
+        if (alive(try d.f)) { try fetched(d, try d.f); return; }
         Http@ h = try d.h; int s = try d.slot; int took = 0;
         while (took < 1048576) {
             int n = try Web::read(h, parts[s], try d.got, PART);
@@ -421,6 +426,21 @@ module Downloads {
         n = try Bytes::put_number(full, n + 1, try d.parts);
         // and what was not looked at for longest goes, down to 512 MB
         try d.join = try Run::start("i=0; while [ $i -lt $2 ]; do cat \"$1.$i\" || exit 1; rm -f \"$1.$i\"; i=$((i+1)); done > \"$1.all\" && mv \"$1.all\" \"$1\" || exit 1; cd \"${1%/*}\" && ls -t | { t=0; while IFS= read -r f; do t=$((t + $(wc -c < \"$f\"))); [ $t -le 536870912 ] || rm -f \"./$f\"; done; }; exit 0", full, n, "", 0, 120000);
+    }
+
+    // A service is getting it: into a file, which is moved to where it belongs, or it says where it is.
+    void fetched(Download@ d, Fetch@ f) {
+        FetchState s = try f.state;
+        if (s == FETCH_WAITS) { return; }
+        fill(url, 0); int n = try Store::get(try f.what, url, 0, 2000);
+        try Fetches::drop(f); try d.f = null;
+        if (s == FETCH_FAILED) { try failed(d, url); return; }
+        if (s == FETCH_ELSEWHERE) { try Store::drop(try d.url); try d.url = try Store::put(url, 0, n); try ask(d); return; }
+        try taken[d.slot] = false; try d.slot = -1;
+        n = try full_path(url, full);
+        fill(words, 0); int m = try full_path(d.path, words);
+        try Bytes::move(full, n + 1, words, 0, m);
+        try d.join = try Run::start("mkdir -p \"${2%/*}\" && mv \"$1\" \"$2\"", full, n + 1 + m, "", 0, 20000);
     }
 
     void write(Download@ d) {

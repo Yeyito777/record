@@ -56,7 +56,7 @@ struct Voice {
     bool held_muted; bool held_deaf;    // not by themselves, but by who runs the server
 }
 
-enum MessageState { MESSAGE_SENT, MESSAGE_SENDING, MESSAGE_FAILED, MESSAGE_NOTE }       // NOTE: a line that only we see
+enum MessageState { MESSAGE_SENT, MESSAGE_SENDING, MESSAGE_FAILED, MESSAGE_NOTE, MESSAGE_UNSURE }       // NOTE: a line that only we see. UNSURE: it may have been sent
 
 // A message keeps the JSON it came as, and what a line of chat needs is read from
 // it when it is drawn. So code that wants something new from it finds it there,
@@ -379,7 +379,7 @@ module Model {
     }
 
     // What a direct message is ordered by: its newest message, or when it began.
-    pub long recent(Channel@ c) { return try c.last != 0 ? try c.last : try c.id; }
+    pub long recent(Channel@ c) { return try c.last != 0 ? try c.last : try Homes::of(try c.id) == HOME_DISCORD ? try c.id : 0L; }
 
     pub void drop_channel(Channel@ c) {
         while (try c.newest != null) { try drop_message(try c.newest); }

@@ -49,7 +49,7 @@ module Markup {
     // The colour of somebody's name: in a server that of their role, or Screen::PLAIN.
     pub int color(Guild@ g, User@ u) {
         if (!alive(u)) { return Screen::PLAIN; }
-        if (!alive(g)) { return u == Model::me ? Theme::accent : try Theme::person(try u.id); }
+        if (!alive(g)) { return try Homes::us(u) ? Theme::accent : try Theme::person(try u.id); }
         Member@ m = try Model::member(g, u);
         return m != null && alive(try m.paint) ? try m.paint.color : Screen::PLAIN;
     }

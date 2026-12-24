@@ -254,10 +254,11 @@ module Lay {
         try m.facts = f;
         return f;
     }
+    bool apart(MessageState s) { return s == MESSAGE_FAILED || s == MESSAGE_UNSURE || s == MESSAGE_NOTE; }
     // Whether a message goes on where the one above it, by the same person, ended.
     pub bool joins(Message@ a, Message@ b) {
         if (try a.author != try b.author || try a.channel != try b.channel) { return false; }
-        if (try a.state == MESSAGE_FAILED || try b.state == MESSAGE_FAILED || try a.state == MESSAGE_NOTE || try b.state == MESSAGE_NOTE) { return false; }
+        if (try apart(try a.state) || try apart(try b.state)) { return false; }
         if (try Kinds::deed(try a.kind) || try Kinds::deed(try b.kind)) { return false; }
         long since = try written(b) - try written(a);
         return since >= 0 && since <= 300000 && (try facts(b) & (REPLY | FILES | CALL)) == 0 && (try facts(a) & CALL) == 0 && try day(try written(a)) == try day(try written(b));
@@ -294,8 +295,9 @@ module Lay {
         try pictures(forward != 0 ? forward : 1);
         if (len(lines) == before) { try Kinds::nothing(parts, raw, forward != 0 ? forward : 1, kind, try Theme::ink(Theme::muted)); try Rich::wrapped(most); try rows(PART_BODY); }
         try reactions();
-        if (any && try m.state == MESSAGE_FAILED) {
-            int at = try Bytes::put(words, 0, "✗ ");
+        bool unsure = try m.state == MESSAGE_UNSURE;
+        if (any && (unsure || try m.state == MESSAGE_FAILED)) {
+            int at = try Bytes::put(words, 0, unsure ? "? " : "✗ ");
             at = try m.why != 0 ? try Store::get(try m.why, words, at, len(words)) : try Bytes::put(words, at, "Message failed to send.");
             try Rich::raw(words, 0, at, try Theme::ink(Theme::wrong));
             try Rich::wrapped(most);
@@ -309,7 +311,7 @@ module Lay {
         Pen p = try Theme::ink(Theme::muted);
         if (!(try Kinds::nameless(kind))) { try Rich::raw(words, 0, try author(m), try named_in(m)); try Rich::say(" ", p); }
         try Kinds::did(parts, raw, 1, kind, p);
-        try Rich::raw(words, 0, try when_in(words, try Bytes::put(words, 0, " · "), try written(m)), p);
+        if (kind != 1000) { try Rich::raw(words, 0, try when_in(words, try Bytes::put(words, 0, " · "), try written(m)), p); }
         try Rich::wrapped(most);
         try rows(PART_SYSTEM);
     }
@@ -333,6 +335,7 @@ module Lay {
         try short(words, 0, try author(m), most > n + 2 ? most - n - 1 : 1, try named_in(m));
         try text_in(when, 0, n, try Theme::ink(Theme::muted));
         if (try m.state == MESSAGE_FAILED) { try say(" failed", try Theme::ink(Theme::wrong)); }
+        if (try m.state == MESSAGE_UNSURE) { try say(" delivery unconfirmed", try Theme::ink(Theme::muted)); }
         try close();
     }
 
@@ -377,7 +380,7 @@ module Lay {
         try Rich::raw(words, 0, n, p);
         try Rich::say(" · ", p);
         try in_short(list, src, v, p);
-        return alive(Model::me) && (author != 0 ? try Json::id(list, src, try Json::get(list, src, author, "id")) : alive(by) ? try by.id : 0L) == try Model::me.id;
+        return try Homes::ours(author != 0 ? try Json::id(list, src, try Json::get(list, src, author, "id")) : alive(by) ? try by.id : 0L);
     }
 
     // What a message says, with what is attached, for one row.
@@ -429,9 +432,10 @@ module Lay {
 
     // Whether it is meant for us.
     bool pings(Message@ m, bool answers_us) {
-        if (!alive(Model::me) || try m.author == Model::me) { return false; }
+        long me = try Homes::me(try m.channel);
+        if (me == 0 || try Homes::us(try m.author)) { return false; }
         if (answers_us || try Json::yes(parts, try get(1, "mention_everyone"))) { return true; }
-        for (int v = try Json::first(parts, try get(1, "mentions")); v != 0; v = try Json::next(parts, v)) { if (try id(v, "id") == try Model::me.id) { return true; } }
+        for (int v = try Json::first(parts, try get(1, "mentions")); v != 0; v = try Json::next(parts, v)) { if (try id(v, "id") == me) { return true; } }
         for (int v = try Json::first(parts, try get(1, "mention_roles")); v != 0; v = try Json::next(parts, v)) {
             Named n = try Ids::get(try Json::id(parts, raw, v));
             if (alive(n.role) && try n.role.mine) { return true; }
@@ -444,8 +448,8 @@ module Lay {
         long from = try written(m);
         long ended = try moment(try get(call, "ended_timestamp"));
         int people = try get(call, "participants"); int n = 0; bool joined = false;
-        for (int v = try Json::first(parts, people); v != 0; v = try Json::next(parts, v)) { n++; if (alive(Model::me) && try Json::id(parts, raw, v) == try Model::me.id) { joined = true; } }
-        bool ours = try m.author == Model::me;
+        for (int v = try Json::first(parts, people); v != 0; v = try Json::next(parts, v)) { n++; if (try Homes::ours(try Json::id(parts, raw, v))) { joined = true; } }
+        bool ours = try Homes::us(try m.author);
         bool live = call != 0 && ended == 0;
         int at = 0;
         if (call == 0) { at = try Bytes::put(words, 0, "☎ Call"); }
