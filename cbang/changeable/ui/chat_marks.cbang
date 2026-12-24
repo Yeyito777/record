@@ -17,9 +17,17 @@ module ChatMarks {
     pub int at(Place s) {
         int n = try picture(s);
         if (n > 0) { return n; }
+        n = try beside(s);
+        if (n > 0) { return n; }
         Sight g = try ChatCursor::see(s);
-        if (g.part == PART_PICTURE) { return g.mark; }
         return s.col < g.n ? try Lay::cells[g.at + s.col].tag : 0;
+    }
+    // The picture that has this row for itself, so that anywhere on the row is it, or 0.
+    pub int beside(Place s) {
+        int n = try ChatCursor::see(s).mark;
+        if (n == 0) { return 0; }
+        Mark m = try of(s, n);
+        return m.kind == MARK_PICTURE && m.h > 0 ? n : 0;
     }
 
     // Enter, or a click, on a row: opens what is there. Whether there was something.

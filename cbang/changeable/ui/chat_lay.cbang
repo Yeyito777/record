@@ -23,6 +23,7 @@ struct Mark {
     int url; int name;              // texts
     long id; long size; bool image; // the attachment's; image: it is a picture, which can be shown among the messages
     bool hint;                      // the address is not what is shown, so it is told
+    int say;                        // the columns there are to say that it is still loading, or why it is not there
     int open;                       // a picture's: what it stands for, a video or its page; a text, or 0
     bool plays;                     // that is a film, to be played
     int moves;                      // the address of the animation this is a still of, or 0
@@ -200,7 +201,8 @@ module Lay {
         Json1 j = try parts[v];
         if (j.kind != JSON_TEXT || j.n < 19) { return 0; }
         int year = try pair(j.at) * 100 + try pair(j.at + 2); int month = try pair(j.at + 5); int day = try pair(j.at + 8);
-        return try Zone::days(year, month, day) * 86400000L + (long)(try pair(j.at + 11) * 3600 + try pair(j.at + 14) * 60 + try pair(j.at + 17)) * 1000L;
+        int ms = j.n >= 23 && try raw[j.at + 19] == '.' ? try pair(j.at + 20) * 10 + try raw[j.at + 22] - '0' : 0;
+        return try Zone::days(year, month, day) * 86400000L + (long)(try pair(j.at + 11) * 3600 + try pair(j.at + 14) * 60 + try pair(j.at + 17)) * 1000L + ms;
     }
     int pair(int at) { return (try raw[at] - '0') * 10 + try raw[at + 1] - '0'; }
 
@@ -585,7 +587,7 @@ module Lay {
     pub void boxed(Mark m, int indent, int most_w, int most_h) {
         int room = most - indent < most_w ? most - indent : most_w;
         Rect r = try measure(m, room, most_h);
-        m.line = len(lines) - first_line; m.col = indent; m.h = r.h; m.w = r.w; m.most_h = most_h;
+        m.line = len(lines) - first_line; m.col = indent; m.h = r.h; m.w = r.w; m.most_h = most_h; m.say = most;
         int tag = try Marks::add(m);
         for (int y = 0; y < (r.h > 0 ? r.h : 1); y++) { try open(PART_PICTURE, false); try lines[len(lines) - 1].mark = tag; try close(); }
     }

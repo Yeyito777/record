@@ -58,8 +58,6 @@ module ChatCursor {
     pub Place settled(Place s) {
         Sight g = try see(s);
         if (s.col >= g.first && s.col <= g.last && s.col < g.n && try Lay::cells[g.at + s.col].ch == Screen::REST) { s.col--; }
-        // a picture beside text has columns of its own
-        if (s.col > g.last && try ChatMarks::picture(s) > 0) { return s; }
         s.col = s.col < g.first ? g.first : s.col > g.last ? g.last : s.col;
         return s;
     }

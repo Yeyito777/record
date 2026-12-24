@@ -97,6 +97,10 @@ const tricks: Record<string, () => Response | void> = {
       base("the last of them", { reactions: [{ count: 2, me: false, emoji: { id: null, name: "🐋" } }, { count: 1, me: true, emoji: { id: null, name: "👍" } }] }),
     ]) { server.dispatch("MESSAGE_CREATE", each); dm.last_message_id = each.id; }
   },
+  album: () => {                               // two pictures of one post
+    const embeds = ["one", "two"].map((name) => ({ type: "rich", url: "https://example.com/post", image: { url: `https://example.com/${name}.png`, width: 640, height: 480 } }));
+    server.dispatch("MESSAGE_CREATE", { ...message(dm, "two at once"), embeds });
+  },
   leave: () => { server.dispatch("GUILD_DELETE", { id: world.guilds[1].id }); },
 };
 

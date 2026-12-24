@@ -168,7 +168,7 @@ module Embed {
     // ---- pictures ----
 
     // One of an embed's pictures: `e` holds url, proxy_url, width and height.
-    Mark media(int e, const byte[] what, bool still) {
+    Mark media(int e, const byte[] or_else, bool still) {
         Mark m; m.kind = MARK_PICTURE;
         byte url[4096];
         int from = try get(e, try there(e, "proxy_url") ? "proxy_url" : "url");
@@ -179,9 +179,20 @@ module Embed {
             n = try Bytes::put(url, n, more ? "&format=jpeg" : "?format=jpeg");
         }
         m.url = try Store::put(url, 0, n);
-        m.name = try Store::put(what, 0, len(what));
+        m.name = try file_name(e, or_else);
         m.wide = try Json::number(Lay::parts, Lay::raw, try get(e, "width")); m.tall = try Json::number(Lay::parts, Lay::raw, try get(e, "height"));
         return m;
+    }
+
+    // What a picture is called where it is shown large: the last of its address, if that is a file.
+    int file_name(int e, const byte[] or_else) {
+        int n = try words(e, "url", true);
+        if (!(try path_ends(n, ".png") || try path_ends(n, ".jpg") || try path_ends(n, ".jpeg") || try path_ends(n, ".gif") || try path_ends(n, ".webp") || try path_ends(n, ".avif") || try path_ends(n, ".bmp"))) { return try Store::put(or_else, 0, len(or_else)); }
+        int end = 0;
+        while (end < n && try text[end] != '?' && try text[end] != '#') { end++; }
+        int from = end;
+        while (from > 0 && try text[from - 1] != '/') { from--; }
+        return try Store::put(text, from, end - from);
     }
 
     // "🖼 image · host · 3:21": in place of a picture that is not shown.
@@ -215,7 +226,7 @@ module Embed {
     void picture(Mark m, const byte[] what, int e, int most_w, int most_h) {
         Rect r;
         if (!Lay::hidden) { r = try Lay::measure(m, room < most_w ? room : most_w, most_h); }
-        m.line = len(Lay::lines) - Lay::first_line; m.col = indent; m.h = r.h; m.w = r.w; m.most_h = most_h;
+        m.line = len(Lay::lines) - Lay::first_line; m.col = indent; m.h = r.h; m.w = r.w; m.most_h = most_h; m.say = room;
         int tag = try Marks::add(m);
         if (r.h == 0) { try instead(what, e, tag); try Lay::lines[len(Lay::lines) - 1].mark = tag; return; }
         for (int y = 0; y < r.h; y++) { try open(false); try Lay::lines[len(Lay::lines) - 1].mark = tag; try Lay::close(); }
@@ -228,9 +239,9 @@ module Embed {
         for (int i = 0; i < 2; i++) {
             int e = i == 0 ? a : b;
             if (e == 0) { continue; }
-            Mark m = try media(e, "image", false);
+            Mark m = try media(e, "image.jpg", false);
             Rect r = try Lay::measure(m, wide, 5);
-            m.line = at; m.col = col; m.h = r.h; m.w = r.w; m.most_h = 5;
+            m.line = at; m.col = col; m.say = r.w; m.h = r.h; m.w = r.w; m.most_h = 5;
             int t = try Marks::add(m);
             if (tag == 0) { tag = t; }
             col += r.w + 1;
@@ -266,7 +277,7 @@ module Embed {
 
         int w = room; Mark small; Rect r; bool beside = false;
         if (thumb != 0 && !Lay::hidden) {
-            small = try media(thumb, "thumbnail", false);
+            small = try media(thumb, "thumbnail.jpg", false);
             r = try Lay::measure(small, 16, 5);
             beside = r.w > 0 && room - r.w - 2 >= 28;
             if (beside) { w = room - r.w - 2; }
@@ -317,7 +328,7 @@ module Embed {
         if (nmore > 1 && !Lay::hidden) { for (int k = 0; k < nmore; k += 2) { try pair(try more[k], k + 1 < nmore ? try more[k + 1] : 0); } }
         else {
             for (int k = 0; k < nmore; k++) {
-                Mark m = try media(try more[k], "image", false);
+                Mark m = try media(try more[k], "image.jpg", false);
                 if (try gif(v) || (try is(v, "type", "image") && try Lay::animated(try more[k]))) { m.moves = try Store::put(text, 0, try words(try more[k], try there(try more[k], "proxy_url") ? "proxy_url" : "url", true)); }
                 try picture(m, "🖼 image", try more[k], 60, 10);
             }
@@ -345,7 +356,7 @@ module Embed {
         Pen p = try Theme::ink(Theme::accent); p.tag = tag;
         byte line[600];
         if (poster != 0) {
-            Mark m = try media(poster, gifv ? "GIF" : "video", still);
+            Mark m = try media(poster, "poster.jpg", still);
             m.open = try Store::put(url, 0, n); m.plays = plays;
             if (gifv && video != 0) { n = try Json::text(Lay::parts, Lay::raw, try get(video, try there(video, "proxy_url") ? "proxy_url" : "url"), url, 0, len(url)); m.moves = try Store::put(url, 0, n); }
             int before = len(Lay::lines);

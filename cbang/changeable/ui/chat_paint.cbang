@@ -12,10 +12,10 @@ module ChatPaint {
         else { lit.a = try ChatCursor::line_start(ChatCursor::at); lit.b = try ChatCursor::line_end(ChatCursor::at); }
     }
 
-    // Whether a row is among the lit ones.
-    bool among(long id, int line) {
+    // Whether one of these rows of a message is among the lit ones.
+    bool among(long id, int first, int last) {
         if (!active || id < lit.a.id || id > lit.b.id) { return false; }
-        return !(id == lit.a.id && line < lit.a.line) && !(id == lit.b.id && line > lit.b.line);
+        return !(id == lit.a.id && last < lit.a.line) && !(id == lit.b.id && first > lit.b.line);
     }
 
     // The message whose first row is `top`, as much of it as the pane shows.
@@ -37,15 +37,16 @@ module ChatPaint {
             ChatRow r = try Lay::lines[l.line + y];
             bool gap = r.part == PART_GAP;
             try Screen::ids[row] = (id * 8 + (long)(int)r.part) * 4096 + (long)r.nth + 1;
-            bool among_lit = try among(id, y);
+            bool among_lit = try among(id, y, y);
             int ground = among_lit && !visual && !doomed ? Theme::line : gap ? Theme::page : bg;
-            Cell c; c.ch = ' '; c.fg = Screen::PLAIN; c.tag = back; c.bg = ground;
-            if (ground != Theme::page) { for (int x = 0; x < pane.w; x++) { try Screen::set(row, pane.col + x, c); } }
+            bool shown = r.mark > 0 && try Lay::marks[l.mark + r.mark - 1].h > 0;       // a picture has this row for itself: anywhere on it is it
+            Cell c; c.ch = ' '; c.fg = Screen::PLAIN; c.tag = shown ? tags + r.mark : back; c.bg = ground;
+            if (ground != Theme::page || c.tag != back) { for (int x = 0; x < pane.w; x++) { try Screen::set(row, pane.col + x, c); } }
             for (int x = 0; x < r.n && x < pane.w - 1; x++) {
                 c = try Lay::cells[r.at + x];
                 if (c.ch == Screen::REST && x > 0 && try Lay::cells[r.at + x - 1].ch >= Screen::STAND_IN) { continue; }
                 if (c.bg == Screen::SEE) { c.bg = ground; }
-                c.tag = c.tag > 0 ? tags + c.tag : back;
+                c.tag = c.tag > 0 ? tags + c.tag : shown ? tags + r.mark : back;
                 if (doomed && !gap) { c.fg = Theme::wrong; c.attr = 0; }
                 if (c.ch < Screen::STAND_IN) { try Screen::set(row, pane.col + 1 + x, c); continue; }
                 Pen p; p.fg = c.fg; p.bg = c.bg; p.attr = c.attr; p.tag = c.tag;
@@ -55,7 +56,7 @@ module ChatPaint {
         }
         for (int k = 0; k < l.nmarks; k++) {
             Mark x = try Lay::marks[l.mark + k];
-            if (x.kind == MARK_PICTURE) { try picture(i, x, top + x.line, pane, h, tags + k + 1, visual && try among(id, x.line) && try among(id, x.line + (x.h > 0 ? x.h - 1 : 0)), bg); }
+            if (x.kind == MARK_PICTURE) { try picture(i, x, top + x.line, pane, h, tags + k + 1, visual && try among(id, x.line, x.line + x.h - 1), bg); }
             else if (x.kind == MARK_SPIN) { int row = top + x.line; if (row >= pane.row && row < pane.row + h) { Pen p = try Theme::ink(Theme::text); p.tag = back; try App::spinner(row, pane.col + 1, p); } }
         }
     }
@@ -80,7 +81,7 @@ module ChatPaint {
         int left = pane.col + 1 + m.col;
         Pen back; back.tag = tag; back.bg = bg;
         for (int y = 0; y < m.h; y++) { if (row + y >= pane.row && row + y < pane.row + h) { try Screen::repeat(row + y, left, ' ', m.w, back); } }
-        if (!(try p.there) && row >= pane.row) { try waiting(p, m, row, left, pane.col + pane.w - left - 1, tag); }
+        if (!(try p.there) && row >= pane.row && m.say > 0) { try waiting(p, m, row, left, tag); }
         if (m.h == 0) { return; }
         if (m.moves != 0) { try Pictures::moving(p, url, 0, try Store::get(m.moves, url, 0, len(url))); }
         try Pictures::place(p, row, left, m.h, m.w, selected);
@@ -98,11 +99,18 @@ module ChatPaint {
     }
 
     // What stands there until it can be seen.
-    void waiting(Picture@ p, Mark m, int row, int col, int room, int tag) {
+    void waiting(Picture@ p, Mark m, int row, int col, int tag) {
+        int room = m.say;
         bool failed = try p.state == PICTURE_FAILED;
+        if (failed && m.id == 0 && m.open != 0) {           // a film can be opened without its picture
+            Pen q = try Theme::ink(Theme::muted); q.tag = tag;
+            try Screen::say(row, col, m.moves != 0 ? "▶ GIF" : "▶ video", q);
+            return;
+        }
         Pen pen = try Theme::ink(failed ? Theme::wrong : Theme::muted); pen.tag = tag;
         int n = try Bytes::put(name, 0, failed ? "✗ Could not display " : "Loading ");
-        n = try Store::get(m.name, name, n, len(name) - 8);
+        if (m.id != 0) { n = try Store::get(m.name, name, n, len(name) - 8); }
+        else { n = try Bytes::put(name, n, m.open == 0 ? "image" : m.moves != 0 ? "GIF" : "video"); }
         if (!failed) { n = try Bytes::put(name, n, "…"); try App::spinner(row, col, pen); col += 2; room -= 2; }
         try Screen::short_text(row, col, name, 0, n, room, pen);
     }

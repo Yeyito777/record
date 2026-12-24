@@ -30,6 +30,7 @@ module Test {
         else if (s < 12) { try scrolls(s); }
         else if (s < 18) { try jumps(s); }
         else if (s < 24) { try clicks(s); }
+        else if (s < 27) { try album(s); }
         else { try many(s); }
     }
 
@@ -189,10 +190,29 @@ module Test {
         }
     }
 
+    // The row of a picture is the picture, also beside it.
+    void album(int s) {
+        if (s == 24) {
+            if (try Look::first()) { try Look::trick("album"); return; }
+            int at = try Look::find("two at once");
+            if (at < 0) { return; }
+            try Look::click(at / 1000 + 2, at % 1000 + 70); try Look::next();
+        } else if (s == 25) {
+            if (!(try Viewer::open()) || !(try Look::shows("1 / 2"))) { return; }
+            try Look::check(try Look::shows("one.png"), "a click beside a picture opens it, by its name");
+            try Look::tap(Keys::ESCAPE, 0); try Look::next();
+        } else {
+            if (try Look::first()) { try Look::tap(Keys::ENTER, 0); return; }
+            if (!(try Viewer::open())) { return; }
+            try Look::check(ChatCursor::at.col == 0, "Enter does too, from the beginning of the row");
+            try Look::tap(Keys::ESCAPE, 0); try Look::next();
+        }
+    }
+
     // Two thousand messages, and what a frame costs then.
     void many(int s) {
         Channel@ c = App::chat;
-        if (s == 24) {
+        if (s == 27) {
             byte text[400];
             for (int i = 0; i < 2000; i++) {
                 int at = try Bytes::put(text, 0, "{\"id\":\""); at = try Bytes::put_number(text, at, try c.newest.id + 1000000L);
@@ -205,14 +225,12 @@ module Test {
             if (App::focus != FOCUS_HISTORY) { try Look::press("n", Keys::CTRL); } try Look::next(); k = 0; cost = 0;
         } else if (k < 100) {
             if (App::focus != FOCUS_HISTORY) { return; }
-            k++;
-            try Look::press("k", 0);
-            long from = time_us();
-            try App::step();
-            cost += time_us() - from;
+            long from = utc_ms();
+            for (int i = 0; i < 10; i++) { k++; try Look::press("k", 0); try App::step(); }
+            cost += utc_ms() - from;
         } else {
-            print("a step of the cursor through 2000 messages took", (int)(cost / 100), "us");
-            try Look::check(cost / 100 < 4000, "a frame is quick among 2000 messages");
+            print("a step of the cursor through 2000 messages took", (int)(cost * 10), "us");
+            try Look::check(cost < 1500, "a frame is quick among 2000 messages");
             try Look::check(Chat::up > 0, "the cursor takes the view along");
             try Look::done();
         }
