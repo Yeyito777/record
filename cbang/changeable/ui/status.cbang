@@ -10,7 +10,7 @@ module AccountBlock : Blocks(10) {
     int weight() { return 1; }
     void draw(int row, int col, int w) {
         col = try Screen::say(row, col, "  Logged In As: ", try Theme::ink(Theme::muted));
-        try Screen::text(row, col, words, 0, n, try Theme::ink(alive(Model::me) ? Theme::accent : Theme::wrong));
+        try Screen::short_text(row, col, words, 0, n, w - 16, try Theme::ink(alive(Model::me) ? Theme::accent : Theme::wrong));
     }
 }
 

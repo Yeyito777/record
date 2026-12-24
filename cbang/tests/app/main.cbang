@@ -23,6 +23,11 @@ module Test {
         } else if (Look::stage == 4) {
             if (!(try Look::shows("are you there?"))) { return; }
             try Look::check(true, "an answer");
+            Screen::cols = App::SIDE + 24; try App::redraw();
+            try Look::next();
+        } else if (Look::stage == 5) {
+            if (try Look::shows("Logged In As: Demo User")) { return; }
+            try Look::check(try Look::shows("Logged In As: Demo") && try Look::shows("…"), "in a narrow window the status line ends where the chat does");
             try Look::done();
         }
     }

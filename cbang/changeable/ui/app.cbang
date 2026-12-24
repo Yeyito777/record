@@ -270,6 +270,7 @@ module App {
             if (shown == 0 || used + need <= w) { try left_out[best] = 0; used += need; shown++; } else { try left_out[best] = 2; }
         }
         int at = col;
+        try Screen::clip(row, col, row + 1, col + w);
         for (int i = 0; i < Blocks::count && i < 16; i++) {
             if (try left_out[i] != 0 || try Blocks::width(i) == 0) { continue; }
             if (some) { at = try Screen::say(row, at, " │ ", try Theme::ink(Theme::accent)); }
@@ -278,6 +279,7 @@ module App {
             try Blocks::draw(i, row, at, wide);
             at += wide; some = true;
         }
+        try Screen::unclip();
         return some;
     }
 }
