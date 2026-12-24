@@ -11,6 +11,9 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
   Our own stream: `show` asks for it, `capture` has what ffmpeg and PipeWire give (`assets/show.sh`), `film` sends it. The tests and the demo show a made-up picture; `tests/show.py` streams a real screen, a nested one with a sound server of its own.
   `tests/two` has two copies of dc in one call, with nobody simulated but a guest: `tests/two/serve.ts` says what happens, `tests/lib-room.ts` passes on what they say. `ears` is the microphone and the speakers, which that test replaces by tones.
   Other chat services: `services` is where WhatsApp and Instagram plug in, and says how. Their chats and messages are kept and shown like Discord's; `tests/services` has a made-up one.
+- `changeable/whatsapp/`: WhatsApp without a screen. `cable` is the connection: linking, joining, coming back. It is made of `nodes` (what is said, `assets/whatsapp-tokens.txt` by `tools/tokens`), `noise` (its encryption) and `linked` (which device we are); `keep` has on disk what must not be lost, `proto` reads and writes protobufs, `signal*` encrypts between devices.
+  `tests/lib-whatsapp.ts` is a fake WhatsApp made of baileys' own code; `tests/wire` tells it the same story with the current client and compares what both said. No test and no demo speaks to the real one.
+- `changeable/whatsapp_ui/`: WhatsApp as one of the `services`, and the window with the QR code.
 - `changeable/ui/`: the screen. `app` puts the parts together and starts with how they meet.
 - `changeable/assets/roots.bin`: the trusted roots, written by `tools/roots`. `quiet.bin`: the weights of RNNoise, from the crate nnnoiseless, under the licence in `quiet-licence.txt`. `lib/widthtable.cbang` is written by `tools/widths`, `sounds.bin` by `tools/sounds.ts` from `../assets/sounds`.
 
@@ -29,6 +32,8 @@ The rewrite of Record in [C!](https://github.com/Yeyito777/cbang), the owner's l
 ## Trying calls and streams
 
 In the demo, `curl -sk -X POST -H "authorization: $(cat DIR/changeable/assets/token.txt)" https://127.0.0.1:PORT/api/v9/test/TRICK` has the fake Discord do something; `tricks` in `tests/discord/serve.ts` lists what: `rings`, `comes`, `goes`, `moves`, `shows` (somebody shows their screen), `leaky` (packets get lost), ... `DC_DEMO_CLIP=1920x1080,60,8000,8` says what is shown (size, pictures a second, kbit/s, seconds). Calls in it are silent, and `DC_DEMO_SOUND=1` uses this computer's speakers and microphone: only for a sound server of its own, as `tests/hear.py` starts one, which listens to a whole call.
+
+WhatsApp in the demo: `/login whatsapp` shows a code; `zbarimg -q --raw SCREENSHOT` reads it, and posting that to `https://127.0.0.1:WAPORT/test/scan` is the phone scanning it (WAPORT is in `DIR/changeable/assets/whatsapp.txt`). `/test/cut`, `/test/replace` and `/test/unlink` cut the connection, take it over and throw the device out.
 
 ## Things to know about C!
 
