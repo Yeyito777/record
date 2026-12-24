@@ -282,10 +282,10 @@ module Test {
                 if (Editor::n < 3) { return; }
                 try Look::check(Complete::count > 0, "the list stays while it is gone through");
                 try Editor::clear();
-                try Look::press("see /etc/hostna", 0); try Look::tap(Keys::TAB, 0);
+                try Look::press("see /etc/servic", 0); try Look::tap(Keys::TAB, 0);
                 try Look::next();
             case 29:                                                // files
-                if (!(try prompt_is("see /etc/hosts"))) { return; }
+                if (!(try prompt_is("see /etc/services"))) { return; }
                 try Look::check(true, "a file's name");
                 try Editor::clear();
                 try Look::next();
