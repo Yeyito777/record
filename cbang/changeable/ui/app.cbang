@@ -59,6 +59,7 @@ module App {
         try Live::watch(c);
         try Discord::load(c);
         try Chat::opened(c);
+        try Prompt::moved();
         dirty = true;
     }
 
