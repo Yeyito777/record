@@ -411,7 +411,8 @@ const films = [
   [moves, 160, 120, moves],
   ...channels.flatMap((channel: any) => (server as any).history(channel.id) ?? []).flatMap((m: any) => m.attachments ?? []).filter((a: any) => a.content_type === "video/mp4").slice(0, 1).map((a: any) => [a.url, a.width, a.height]),
 ].flat();
-const strip = Bun.spawnSync(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=160x120:r=12:d=1", "-loop", "0", "-c:v", "libwebp_anim", "-f", "webp", "pipe:1"]).stdout;
+// by ImageMagick, which dc needs for these too: not every ffmpeg can write them
+const strip = Bun.spawnSync(["sh", "-c", "ffmpeg -v error -f lavfi -i testsrc=s=160x120:r=12:d=1 -f gif pipe:1 | magick gif:- webp:-"]).stdout;
 (server as any).uploads.set("4244", { bytes: Buffer.from(strip), contentType: "image/webp" });
 
 writeFileSync(`${dir}/pictures.txt`, [pictures[0].url, pictures[0].width, pictures[0].height, `https://cdn.discordapp.com/icons/${iconed.id}/${iconed.icon}.png?size=64`, [...world.emojisById.keys()][0], ...films].join("\n") + "\n");
