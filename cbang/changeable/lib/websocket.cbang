@@ -32,8 +32,8 @@ struct Socket {
     byte note[126]; int note_n; // a ping or a goodbye
     long owed; int turn; byte mask[4];  // of the message going out in pieces: what is missing, and its mask
     byte pong[126]; int pong_n; // an answer that waits for its end; -1: none
-    bool packed;                // the message being read is deflated, without its last 4 bytes 0 0 255 255: only from servers it was offered to
-    bool offered;
+    bool offered; bool packed;  // the message being read is deflated: only from servers it was offered to
+    Inflater@ z; bool spill; int tail_at;       // spill: z holds more than there was room for. tail_at: how much it has had of the end that is left out
 }
 
 module Base64 {
@@ -77,17 +77,16 @@ module Base64 {
 module Ws {
     byte frame[66000];
 
-    pub Socket@ open(const byte[] host, const byte[] path, const byte[] headers) { return try open_via(host, host, 443, path, headers); }
+    pub Socket@ open(const byte[] host, const byte[] path) { return try open_via(host, host, 443, path); }
 
-    pub Socket@ open_via(const byte[] host, const byte[] via, int port, const byte[] path, const byte[] headers) {
-        byte all[4096];
-        Socket@ w = try fresh(host, via, port); Http@ h = try w.h;
-        int at = try Bytes::put(all, 0, headers);
-        at = try Bytes::put(all, at, "Connection: Upgrade\nUpgrade: websocket\nSec-WebSocket-Version: 13\nSec-WebSocket-Key: ");
-        at = try Bytes::put(all, at, w.key);
-        at = try Bytes::put(all, at, "\n");
-        try Web::start(h, "GET", path, all, -1);
-        return w;
+    // Asks as Bun's WebSocket does.
+    pub Socket@ open_via(const byte[] host, const byte[] via, int port, const byte[] path) {
+        byte before[2048];
+        int at = try Bytes::put(before, 0, "GET "); at = try Bytes::put(before, at, path);
+        at = try Bytes::put(before, at, " HTTP/1.1\nHost: "); at = try Bytes::put(before, at, host);
+        if (port != 443 && try Bytes::is(via, 0, try Bytes::length(via), host)) { at = try Bytes::put_number(before, try Bytes::put(before, at, ":"), port); }
+        at = try Bytes::put(before, at, "\nConnection: Upgrade\nUpgrade: websocket\nSec-WebSocket-Version: 13\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\nSec-WebSocket-Key: ");
+        return try open_as(host, via, port, before, "\n");
     }
 
     // With all lines of the request given: those before the value of Sec-WebSocket-Key, and those from the end of its line.
@@ -120,6 +119,7 @@ module Ws {
             put(w, 8, why, 0, code == 0 ? 0 : 2) catch { }          // 0: no reason given
         }
         if (alive(try w.h)) { try Web::close(try w.h); }
+        if (alive(try w.z)) { try free w.z; }
         try free w;
     }
 
@@ -256,6 +256,14 @@ module Ws {
         }
     }
 
+    // Undoes the packing of src[from..end) into dst. How far it got is in w.z.
+    void unpack(Socket@ w, const byte[] src, int from, int end, byte[] dst, int to, int limit) {
+        if (!alive(try w.z)) { try w.z = try new Inflater; try Inflate::begin(w.z, INFLATE_RAW); }
+        InflateState s = try Inflate::run(w.z, src, from, end, dst, to, limit);
+        try w.spill = s == INFLATE_FULL;
+        if (s == INFLATE_DONE) { int read = try w.z.read; int wrote = try w.z.wrote; try Inflate::begin(w.z, INFLATE_RAW); try w.z.read = read; try w.z.wrote = wrote; }
+    }
+
     pub int read(Socket@ w, byte[] dst, int at, int limit) {
         Http@ h = try w.h;
         if (try w.state == WS_CLOSED) { return 0; }
@@ -272,23 +280,41 @@ module Ws {
                 heading(w) catch (e) { if (e == OutOfBudget) { fail e; } try dropped(w, e); break; }
                 if (!(try w.inside)) { break; }
             }
-            bool note = try w.kind >= 8;
+            bool note = try w.kind >= 8; bool packed = !note && try w.packed;
+            if (packed && try w.spill) {
+                unpack(w, h.buf, 0, 0, dst, out, limit) catch (e) { if (e == OutOfBudget) { fail e; } try dropped(w, e); break; }
+                out = try w.z.wrote;
+                if (try w.spill) { break; }
+            }
             if (try w.left > 0) {
                 if (!note && out >= limit) { break; }
                 if (!(try more(w))) { break; }
                 int n = try h.buf_n - try h.buf_at;
                 if (n > try w.left) { n = (int)(try w.left); }
                 if (note) { try Bytes::move(w.note, try w.note_n, h.buf, try h.buf_at, n); try w.note_n += n; }
-                else {
+                else if (packed) {
+                    int from = try h.buf_at;
+                    unpack(w, h.buf, from, from + n, dst, out, limit) catch (e) { if (e == OutOfBudget) { fail e; } try dropped(w, e); break; }
+                    out = try w.z.wrote; n = try w.z.read - from;
+                } else {
                     if (n > limit - out) { n = limit - out; }
                     try Bytes::move(dst, out, h.buf, try h.buf_at, n);
                     out += n;
                 }
                 try h.buf_at += n;
                 try w.left -= n;
-                if (try w.left > 0) { continue; }
+                if (try w.left > 0 || (packed && try w.spill)) { continue; }
             }
             if (note) { try noted(w); continue; }
+            if (packed && try w.last) {
+                byte tail[] = { 0, 0, 255, 255 };       // left out at the end of a message
+                while (try w.tail_at < 4 && !(try w.spill)) {
+                    unpack(w, tail, try w.tail_at, 4, dst, out, limit) catch (e) { if (e == OutOfBudget) { fail e; } try dropped(w, e); break; }
+                    out = try w.z.wrote; try w.tail_at = try w.z.read;
+                }
+                if (try w.state != WS_OPEN || try w.spill) { continue; }
+                try w.tail_at = 0;
+            }
             try w.inside = false;
             if (try w.last) { try w.whole = true; break; }
         }

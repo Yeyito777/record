@@ -43,7 +43,6 @@ module Cable {
     Http@ page; int asked_at; int version_at; bool versioned;
     Socket@ w; int since; bool shaking; bool through;       // through: the handshake is over
     byte came[16777216]; int at; int n;                     // from the network: [at, n) is not looked at yet
-    Inflater@ z; byte packed[65536]; bool inside; bool deflated;
     byte hand[3000]; int nhand; bool answered_hello;        // the handshake's own messages
     int out_at; int out_end; int frame_end;                 // in Out::b: where what goes out now is, and its end with all
     int heard_at; int ping_at;
@@ -96,7 +95,7 @@ module Cable {
     void cut(int with) {
         bool was = state == CABLE_ON;
         if (alive(w)) { try Ws::close(w, with); }
-        w = null; at = 0; n = 0; inside = false; shaking = false; answered_hello = false; through = false; code[0] = 0; nrefs = 0; opening = false; uploading = false; want = 0; upload_at = 0; draining = false; caught_up = false;
+        w = null; at = 0; n = 0; shaking = false; answered_hello = false; through = false; code[0] = 0; nrefs = 0; opening = false; uploading = false; want = 0; upload_at = 0; draining = false; caught_up = false;
         nhand = 0; out_at = 0; out_end = 0; frame_end = 0;
         try Out::forget();
         state = CABLE_OFF;
@@ -263,25 +262,10 @@ module Cable {
         if (at > 0) { if (at < n) { copy(came, 0, came, at, n - at); } n -= at; at = 0; }
         int full = n + 262144 < len(came) - 65536 ? n + 262144 : len(came) - 65536;            // the rest next time
         while (n < full) {
-            if (!inside) { deflated = false; }
-            int k = try Ws::read(w, packed, 0, len(packed));
-            if (k > 0 && !inside) { inside = true; deflated = try w.packed; if (deflated && z == null) { z = try new Inflater; try Inflate::begin(z, INFLATE_RAW); } }
-            bool last = try w.whole;
-            if (!deflated) { copy(came, n, packed, 0, k); n += k; }
-            else {
-                try unpack(packed, k);
-                if (last) { byte tail[] = { 0, 0, 255, 255 }; try unpack(tail, 4); }
-            }
-            if (last) { inside = false; }
-            if (k == 0 && !last) { break; }
+            int k = try Ws::read(w, came, n, full);
+            n += k;
+            if (k == 0 && !try w.whole) { break; }
         }
-    }
-    void unpack(const byte[] src, int many) {
-        if (many == 0) { return; }
-        InflateState s = try Inflate::run(z, src, 0, many, came, n, len(came));
-        if (s == INFLATE_FULL) { fail TooBig; }
-        n = try z.wrote;
-        if (s == INFLATE_DONE) { try Inflate::begin(z, INFLATE_RAW); }
     }
     // Whether a message is there with all of it.
     bool whole() { return n - at >= 3 && n - at - 3 >= try Bytes::get24(came, at); }

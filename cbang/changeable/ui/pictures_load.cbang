@@ -275,7 +275,7 @@ module PictureLoads {
             try Store::drop(try loads[line].host);
             try loads[line].host = try Store::put(host, 0, try Bytes::length(host));
         }
-        try words[try Agent::for_file(words, host, "image/png,image/*;q=0.8,*/*;q=0.5")] = 0;
+        try words[try Agent::for_file(words, host, path)] = 0;
         try Web::start(try loads[line].h, "GET", path, words, -1);
         try loads[line].p = p; try loads[line].got = 0; try loads[line].heard = time_ms();
         try p.loading = true;

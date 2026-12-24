@@ -349,8 +349,8 @@ module Uploads {
         Api::nlarge = 0;
         fill(boundary, 0); fill(Api::large_type, 0);
         byte dice[16]; try random_bytes(dice);
-        int n = try Bytes::put(boundary, 0, "----dc");
-        for (int i = 0; i < 16; i++) { n = try Bytes::put_number(boundary, n, try dice[i]); }
+        int n = try Bytes::put(boundary, 0, "----WebKitFormBoundary");
+        for (int i = 0; i < 32; i++) { int d = try dice[i / 2] >> (i % 2 == 0 ? 4 : 0) & 15; try boundary[n] = (byte)(d < 10 ? '0' + d : 'a' + d - 10); n++; }
         n = try Bytes::put(Api::large_type, 0, "Content-Type: multipart/form-data; boundary="); n = try Bytes::put(Api::large_type, n, boundary); try Bytes::put(Api::large_type, n, "\n");
         try line("--"); try line(boundary);
         try line("\nContent-Disposition: form-data; name=\"payload_json\"\n\n");

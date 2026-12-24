@@ -98,6 +98,7 @@ let held_back: Promise<void> | undefined, let_go = () => {};         // the comm
 const MAYA = "340120000000000001";
 const refusal = (code: number) => () => new Response("for (;;);" + JSON.stringify({ data: {}, errors: [{ code, message: "no" }] }));
 const tricks: Record<string, () => Response | Promise<Response> | void> = {
+  "nothing": () => {},
   "ig-says": () => instagram.says(MAYA, "a fresh word"),
   "ig-verdict": () => instagram.says(MAYA, `complaints ${instagram.complaints.length}`),
   "ig-tokens": () => { instagram.dtsg = "NAcOther:17:1700000001"; instagram.lsd = "AVqOther"; },

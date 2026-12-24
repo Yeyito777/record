@@ -378,8 +378,8 @@ module Downloads {
         try d.h = null;
         try d.h = try Hosts::open(host);
         int at = 0;
-        if (try d.page != 0) { at = try Bytes::put(words, 0, "User-Agent: Mozilla/5.0\n"); }
-        else { at = try Agent::for_file(words, host, ""); }
+        if (try d.page != 0) { at = try Agent::bun(words, try Bytes::put(words, 0, "User-Agent: Mozilla/5.0\n"), host); }
+        else { at = try Agent::for_file(words, host, path); }
         try words[at] = 0;
         try Web::start(try d.h, "GET", path, words, -1);
         try d.heard = time_ms(); try d.got = 0;

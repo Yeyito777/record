@@ -399,10 +399,9 @@ module Regions {
     }
     void start() {
         h = try Hosts::open("latency.discord.media");
-        byte headers[512]; int at = try Bytes::put(headers, 0, "Accept: application/json\nUser-Agent: ");
-        at = try Agent::put(headers, at);
-        try Bytes::put(headers, at, "\n");
-        try Web::start(h, "GET", "/rtc", headers, 0L);
+        byte headers[512];
+        try Agent::bun(headers, try Bytes::put(headers, 0, "Accept: application/json\n"), "latency.discord.media");
+        try Web::start(h, "GET", "/rtc", headers, -1);
     }
     void end() { if (alive(h)) { Web::close(h) catch { } } h = null; asking = false; done = true; }
 

@@ -17,7 +17,7 @@ module Live {
     pub byte quote[1024]; pub byte quote_emoji[128]; pub long quote_id;         // the custom status, and its emoji with its id if it is no ordinary one
     pub int joins;                              // how often we started from nothing
     pub int resumes;
-    Socket@ w;
+    pub Socket@ w;
     byte place[256]; byte resume_place[256];    // hosts
     pub byte session[128];
     bool counted; long seq;                     // of the last piece of news
@@ -103,16 +103,12 @@ module Live {
     }
 
     void connect() {
-        byte headers[1024];
-        int n = try Bytes::put(headers, 0, "Origin: https://discord.com\nUser-Agent: ");
-        n = try Agent::put(headers, n);
-        n = try Bytes::put(headers, n, "\n");
         bool back = try resumable() && resume_place[0] != 0;
         state = LIVE_JOINING;
         byte there[256];
         try Bytes::put(there, 0, place);
         if (back) { fill(there, 0); try Bytes::put(there, 0, resume_place); }
-        w = Hosts::socket(there, 443, "/?v=9&encoding=json", headers) catch (e) {
+        w = Hosts::socket(there, 443, "/?v=9&encoding=json") catch (e) {
             if (e == OutOfBudget) { fail e; }
             why = e;
             try again(0, false);

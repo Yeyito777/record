@@ -43,6 +43,43 @@ module Test {
     }
     bool says(Message@ m, const byte[] text) { try read(m); return nwords == len(text) && try Bytes::same(words, 0, text, 0, nwords); }
 
+    // The names of a request's headers, in the order that src/ sends them in. That is what Bun makes of them: see Agent::bun.
+    byte order[1024]; int asked; int odd; int large;
+    void names(const byte[] head, int n) {
+        fill(order, 0); int to = 0; int at = 0;
+        while (at < n && try head[at] != '\n') { at++; }
+        for (at++; at < n && try head[at] != '\r'; at++) {
+            while (try head[at] != ':') { try order[to] = try head[at]; to++; at++; }
+            try order[to] = ' '; to++;
+            while (at < n && try head[at] != '\n') { at++; }
+        }
+    }
+    bool named(const byte[] want) { return try Bytes::same(order, 0, want, 0, len(want)) && try order[len(want)] == 0; }
+    pub void heads() {
+        for (int i = 0; i < LINES; i++) {
+            Http@ h = try Api::lines[i].h;
+            if (!alive(h) || try h.ask_n == 0 || !alive(try Api::lines[i].call) || try Api::lines[i].call.state != CALL_ASKING) { continue; }
+            int n = try h.ask_n; try names(h.ask, n); asked++;
+            if (try Bytes::has(h.ask, 40, " /api/v9/gateway ")) { if (!(try named("Connection User-Agent Accept Host Accept-Encoding "))) { odd++; } continue; }
+            bool get = try h.ask[0] == 'G'; bool json = try Bytes::has(order, 200, "Content-Type "); if (try Api::lines[i].call.large) { large++; }
+            bool right = try Api::lines[i].call.large ? try named("Accept Accept-Language Authorization Origin Priority Referer Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site User-Agent X-Debug-Options X-Discord-Locale X-Discord-Timezone X-Super-Properties Content-Type Connection Host Accept-Encoding Content-Length ")
+                : json ? try named("Accept Accept-Language Authorization Content-Type Origin Priority Referer Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site User-Agent X-Debug-Options X-Discord-Locale X-Discord-Timezone X-Super-Properties Connection Host Accept-Encoding Content-Length ")
+                : get ? try named("Accept Accept-Language Authorization Origin Priority Referer Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site User-Agent X-Debug-Options X-Discord-Locale X-Discord-Timezone X-Super-Properties Connection Host Accept-Encoding ")
+                : try named("Accept Accept-Language Authorization Origin Priority Referer Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site User-Agent X-Debug-Options X-Discord-Locale X-Discord-Timezone X-Super-Properties Connection Host Accept-Encoding Content-Length ");
+            if (!right) { odd++; }
+        }
+        if (alive(Live::w) && try Live::w.h.ask_n > 0) { try names(Live::w.h.ask, try Live::w.h.ask_n); if (!(try named("Host Connection Upgrade Sec-WebSocket-Version Sec-WebSocket-Extensions Sec-WebSocket-Key "))) { odd++; } }
+    }
+    void files() {
+        try Agent::for_file(words, "cdn.discordapp.com", "/emojis/1.png");
+        try check(try Bytes::is(words, 0, try Bytes::length(words), "Accept: image/png\nConnection: keep-alive\nUser-Agent: Bun/1.4.4\nHost: cdn.discordapp.com\nAccept-Encoding: gzip\n"), "the head for an emoji");
+        fill(words, 0); try Agent::for_file(words, "cdn.discordapp.com", "/attachments/1/2/a.png");
+        try check(try Bytes::is(words, 0, try Bytes::length(words), "Connection: keep-alive\nUser-Agent: Bun/1.4.4\nAccept: */*\nHost: cdn.discordapp.com\nAccept-Encoding: gzip\n"), "the head for a file");
+        fill(words, 0);
+        Api::nlarge = try Bytes::put(Api::large, 0, "--x--\n"); try Bytes::put(Api::large_type, 0, "Content-Type: multipart/form-data; boundary=x\n");
+        Call@ c = try Api::ask(CALL_OTHER, "POST", "/api/v9/test/nothing", "", 0); try c.large = true;
+    }
+
     void trick(const byte[] name) {
         byte where[64];
         int at = try Bytes::put(where, 0, "/api/v9/test/");
@@ -97,6 +134,7 @@ module Test {
             try same(try big.oldest.id, try known("first"), "oldest message");
             try check(try ordered(big), "messages in order");
             had = try big.nmessages;
+            try files();
             stage = 49; try next();
         } else if (stage == 50) {
             // a message far from what is held, and from there on to the newest
@@ -277,6 +315,7 @@ module Test {
             stage = 100;
         } else if (stage == 100) {
             try check(try Api::waiting() == 0 && Discord::notices == 1, "only looking, nothing is changed");
+            try check(asked > 20 && large > 0 && odd == 0, "the lines of every head in their order");
             print("discord:", good, "right,", bad, "wrong");
             quit();
         }
@@ -305,4 +344,4 @@ module Test {
     }
 }
 void init() { try Test::begin(); }
-void tick() { try Discord::step(); try Test::step(); }
+void tick() { try Discord::step(); try Test::heads(); try Test::step(); }

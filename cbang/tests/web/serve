@@ -71,7 +71,7 @@ def ws(c, f, first):
     if b"/cutline" in first: c.sendall(frame(1, b"half")[:-2]); c.unwrap(); return
     if b"/masked" in first: c.sendall(b"\x81\x81abcde"); get(); return
     # a compressed stream like Discord's: every message in pieces, with pings between
-    pack = zlib.compressobj()
+    pack = zlib.compressobj(); same = zlib.compressobj(wbits=-15)
     for i in range(300):
         m = pack.compress(b"message %d " % i + b"x" * (i * i % 3000)) + pack.flush(zlib.Z_SYNC_FLUSH)
         cut = sorted(r.randint(0, len(m)) for _ in range(i % 4)); parts = [m[a:b] for a, b in zip([0] + cut, cut + [len(m)])]
@@ -81,7 +81,10 @@ def ws(c, f, first):
     for i in range(0, 300, 50): kind, b = get(); assert (kind, b) == (10, b"ping%d" % i), (kind, b)
     big = r.randbytes(200000); c.sendall(frame(2, zlib.compress(b"")))
     for i in range(20):                                         # what the client sends comes back
-        kind, b = get(); assert kind == 1; c.sendall(frame(1, b))
+        kind, b = get(); assert kind == 1
+        if i % 2 == 0: c.sendall(frame(1, b)); continue
+        m = (same.compress(b) + same.flush(zlib.Z_SYNC_FLUSH))[:-4]; half = len(m) // 2 if i % 4 == 1 else 0     # deflated, as was offered
+        c.sendall(frame(0x41, m[:half], False) + frame(0, m[half:]) if half else frame(0x41, m))
     c.sendall(frame(8, struct.pack(">H", 4004) + b"Authentication failed")); kind, b = get(); assert (kind, b) == (8, b"\x0f\xa4"), (kind, b)
 def serve(c):
     try:

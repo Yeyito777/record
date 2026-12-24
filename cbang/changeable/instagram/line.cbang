@@ -208,8 +208,7 @@ module IgWire {
             }
         }
         fill(host, 0); copy(host, k == IG_SCRIPT ? "static.cdninstagram.com" : "www.instagram.com");
-        to = try Bytes::put(headers, to, k == IG_SCRIPT ? "Connection: keep-alive\nAccept: */*\nHost: " : "Connection: keep-alive\nHost: ");
-        to = try Bytes::put(headers, to, host); try Bytes::put(headers, to, "\nAccept-Encoding: gzip\n");
+        try Agent::bun(headers, to, host);
         if (!alive(try lines[i].h)) { try lines[i].h = try Hosts::open(host); try lines[i].host = k == IG_SCRIPT ? 1 : 0; try lines[i].used = false; }
         try Web::start(try lines[i].h, n >= 0 ? "POST" : "GET", path, headers, n);
         IgLine l = try lines[i];

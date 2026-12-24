@@ -44,10 +44,10 @@ module Hosts {
         if (port != 0) { return try Web::open_via(host, via, try port_for(host)); }
         return try Web::open(host);
     }
-    pub Socket@ socket(const byte[] host, int at, const byte[] path, const byte[] headers) {     // at: the port, mostly 443
+    pub Socket@ socket(const byte[] host, int at, const byte[] path) {      // at: the port, mostly 443
         if (port < 0) { fail NotSaid; }
-        if (port != 0) { return try Ws::open_via(host, via, port, path, headers); }
-        return try Ws::open_via(host, host, at, path, headers);
+        if (port != 0) { return try Ws::open_via(host, via, port, path); }
+        return try Ws::open_via(host, host, at, path);
     }
     // With the whole request given: see Ws::open_as.
     pub Socket@ socket_as(const byte[] host, const byte[] before, const byte[] after) {
@@ -68,26 +68,30 @@ module Agent {
     pub int put(byte[] dst, int at) {
         return try Bytes::put(dst, at, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) discord/0.0.115 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36");
     }
-    // The headers to get a picture or a file with, for who its server is to take us for. Returns where they end.
-    pub int for_file(byte[] dst, const byte[] host, const byte[] accept) {
-        int n = try Bytes::length(host);
-        if (try ends(host, n, ".cdninstagram.com") || try ends(host, n, ".fbcdn.net")) {       // as the client before this one
-            n = try Bytes::put(dst, 0, "Connection: keep-alive\nUser-Agent: Bun/1.4.4\nAccept: */*\nHost: "); n = try Bytes::put(dst, n, host);
-            return try Bytes::put(dst, n, "\nAccept-Encoding: gzip\n");
-        }
-        int at = 0;
-        if (len(accept) > 0) { at = try Bytes::put(dst, 0, "Accept: "); at = try Bytes::put(dst, at, accept); at = try Bytes::put(dst, at, "\n"); }
-        at = try Bytes::put(dst, at, "User-Agent: ");
-        return try Bytes::put(dst, try put(dst, at), "\n");
+    // Ends the headers of a request as Bun's fetch does, in its order: the client before this one was a program of Bun's.
+    pub int bun(byte[] dst, int at, const byte[] host) {
+        bool agent = try Bytes::has(dst, at, "User-Agent: "); bool accept = try Bytes::has(dst, at, "Accept: ");
+        at = try Bytes::put(dst, at, "Connection: keep-alive\n");
+        if (!agent) { at = try Bytes::put(dst, at, "User-Agent: Bun/1.4.4\n"); }
+        if (!accept) { at = try Bytes::put(dst, at, "Accept: */*\n"); }
+        at = try Bytes::put(dst, try Bytes::put(dst, at, "Host: "), host);
+        return try Bytes::put(dst, at, "\nAccept-Encoding: gzip\n");
     }
-    bool ends(const byte[] host, int n, const byte[] what) { return n >= len(what) && try Bytes::is(host, n - len(what), len(what), what); }
+    // The headers to get a picture or a file with. Returns where they end.
+    pub int for_file(byte[] dst, const byte[] host, const byte[] path) {
+        int n = try Bytes::length(path); int at = 0;
+        if (try starts(path, n, "/emojis/")) { at = try Bytes::put(dst, 0, "Accept: image/png\n"); }
+        else if (try starts(path, n, "/icons/") || try starts(path, n, "/avatars/") || try starts(path, n, "/channel-icons/") || try Bytes::has(path, n, "/t51.2885-19/")) { at = try Bytes::put(dst, 0, "Accept: image/*\n"); }
+        return try bun(dst, at, host);
+    }
+    bool starts(const byte[] text, int n, const byte[] with) { return n >= len(with) && try Bytes::is(text, 0, len(with), with); }
 }
 
 module Api {
-    Line lines[LINES];
+    pub Line lines[LINES];
     byte bodies[LINES][4194304];
     byte asks[LINES][1048576];
-    byte headers[4096]; byte path[4096]; byte method[16];
+    byte headers[8192]; byte asker[2048]; byte path[4096]; byte method[16];
     Json1 list[400000];
     JsonReader@ reader;
     long calls;
@@ -119,23 +123,30 @@ module Api {
         n = try Agent::put(about, n);
         n = try Bytes::put(about, n, "\",\"browser_version\":\"138.0.7204.251\",\"os_version\":\"\",\"referrer\":\"\",\"referring_domain\":\"\",\"release_channel\":\"stable\",\"client_build_number\":409090,\"client_event_source\":null}");
         try Base64::encode(about, 0, n, coded, 0);
-        fill(headers, 0);
-        int at = try Bytes::put(headers, 0, "Accept: */*\nAccept-Language: en-US,en;q=0.9\nOrigin: https://discord.com\n");
-        if (try c.from != 0) { at = try Store::get(try c.from, headers, at, 2048); } else { at = try Bytes::put(headers, at, "Referer: https://discord.com/channels/@me\n"); }
-        at = try Bytes::put(headers, at, "Sec-Fetch-Dest: empty\nSec-Fetch-Mode: cors\nSec-Fetch-Site: same-origin\nX-Debug-Options: bugReporterEnabled\nX-Discord-Locale: en-US\nUser-Agent: ");
-        at = try Agent::put(headers, at);
-        at = try Bytes::put(headers, at, "\nX-Discord-Timezone: "); at = try Agent::put_zone(headers, at);
-        at = try Bytes::put(headers, at, "\nX-Super-Properties: ");
-        at = try Bytes::put(headers, at, coded);
-        at = try Bytes::put(headers, at, "\n");
-        if (try c.kind != CALL_GATEWAY && Hosts::token[0] != 0) {
+        fill(headers, 0); fill(asker, 0);
+        if (try c.kind == CALL_GATEWAY) { return try Agent::bun(headers, 0, "discord.com"); }
+        int at = try Bytes::put(headers, 0, "Accept: */*\nAccept-Language: en-US,en;q=0.9\n");
+        if (Hosts::token[0] != 0) {
             at = try Bytes::put(headers, at, "Authorization: ");
             at = try Bytes::put(headers, at, Hosts::token);
             at = try Bytes::put(headers, at, "\n");
         }
+        if (!(try c.large) && try c.body != 0) { at = try Bytes::put(headers, at, "Content-Type: application/json\n"); }
+        int m = try Store::get(try c.from, asker, 0, len(asker)); int line = 0;
+        while (line < m && try asker[line] != '\n') { line++; }
+        if (line < m) { line++; }
+        at = try Bytes::put(headers, at, "Origin: https://discord.com\nPriority: u=1, i\n");
+        if (m > 0) { try Bytes::move(headers, at, asker, 0, line); at += line; } else { at = try Bytes::put(headers, at, "Referer: https://discord.com/channels/@me\n"); }
+        at = try Bytes::put(headers, at, "Sec-Fetch-Dest: empty\nSec-Fetch-Mode: cors\nSec-Fetch-Site: same-origin\nUser-Agent: ");
+        at = try Agent::put(headers, at);
+        at = try Bytes::put(headers, at, "\n");
+        try Bytes::move(headers, at, asker, line, m - line); at += m - line;
+        at = try Bytes::put(headers, at, "X-Debug-Options: bugReporterEnabled\nX-Discord-Locale: en-US\nX-Discord-Timezone: "); at = try Agent::put_zone(headers, at);
+        at = try Bytes::put(headers, at, "\nX-Super-Properties: ");
+        at = try Bytes::put(headers, at, coded);
+        at = try Bytes::put(headers, at, "\n");
         if (try c.large) { at = try Bytes::put(headers, at, large_type); }
-        else if (try c.body != 0) { at = try Bytes::put(headers, at, "Content-Type: application/json\n"); }
-        return at;
+        return try Agent::bun(headers, at, "discord.com");
     }
 
     void begin(int i, Call@ c) {
@@ -147,8 +158,7 @@ module Api {
         try Store::get(try c.path, path, 0, len(path) - 1);
         int n = try c.large ? nlarge : try Store::get(try c.body, asks[i], 0, 1048576);
         try header_lines(c);
-        bool body = n > 0 || !(try c.harmless);
-        try Web::start(try lines[i].h, method, path, headers, body ? n : -1);
+        try Web::start(try lines[i].h, method, path, headers, method[0] == 'G' ? -1 : n);
         try lines[i].call = c; try lines[i].got = 0; try lines[i].sent = 0; try lines[i].size = n;
         try c.state = CALL_ASKING; try c.since = time_ms(); try c.tries += 1;
     }

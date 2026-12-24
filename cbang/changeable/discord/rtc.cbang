@@ -108,10 +108,7 @@ module Rtc {
     pub void shows_ours(int k) { if (try line[k].state != RTC_OFF) { try line[k].ours = true; } }
 
     void connect(int k, bool back) {
-        byte headers[1024]; byte host[256];
-        int m = try Bytes::put(headers, 0, "Origin: https://discord.com\nUser-Agent: ");
-        m = try Agent::put(headers, m);
-        try Bytes::put(headers, m, "\n");
+        byte host[256];
         // "c-yyz04-1b2c3d.discord.media:443" or "snam.discord.media:443/1330888217817518154"
         int port = 0; int size = try Bytes::length(line[k].place); int i = 0;
         while (i < size && try line[k].place[i] != ':' && try line[k].place[i] != '/') { try host[i] = try line[k].place[i]; i++; }
@@ -122,7 +119,7 @@ module Rtc {
         try line[k].got = 0; try line[k].beat_every = 0; try line[k].unanswered = false; try line[k].back = back;
         try turn(k, RTC_GREETING);
         try line[k].w = null;
-        Socket@ w = Hosts::socket(host, port == 0 ? 443 : port, path, headers) catch (e) { if (e == OutOfBudget) { fail e; } try ended(k, 0, e); return; }
+        Socket@ w = Hosts::socket(host, port == 0 ? 443 : port, path) catch (e) { if (e == OutOfBudget) { fail e; } try ended(k, 0, e); return; }
         try line[k].w = w;
     }
 

@@ -76,7 +76,7 @@ module Test {
 
     void socket() {
         if (w == null) {
-            w = try Ws::open_via("web.test", "127.0.0.1", port, which == 18 ? "/ws" : which == 19 ? "/ws/wrongkey" : which == 20 ? "/ws/refuse" : which == 21 ? "/ws/cutline" : "/ws/masked", "");
+            w = try Ws::open_via("web.test", "127.0.0.1", port, which == 18 ? "/ws" : which == 19 ? "/ws/wrongkey" : which == 20 ? "/ws/refuse" : which == 21 ? "/ws/cutline" : "/ws/masked");
             try Inflate::begin(z, INFLATE_ZLIB);
         }
         if (which == 18 && try w.state == WS_OPEN && message == 300 && out < 20) {
@@ -88,7 +88,7 @@ module Test {
             if (!busy) { out++; }
         }
         while (true) {
-            int n = try Ws::read(w, wire, wired, len(wire));
+            int n = try Ws::read(w, wire, wired, wired + 700 < len(wire) ? wired + 700 : len(wire));       // less than there is
             wired += n;
             if (try w.whole) { try whole_message(); wired = 0; continue; }
             if (n == 0) { break; }
