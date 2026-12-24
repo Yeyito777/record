@@ -1,0 +1,505 @@
+// Takes the noise out of what a microphone hears and leaves the voice: RNNoise, a small
+// neural network that says every 10 ms how loud each of 22 bands of the sound should be.
+//
+//     Quiet::begin()                       forgets what was heard before; also needed before the first frame
+//     float voice = Quiet::frame(buf, at)  cleans buf[at..at + 480) where it is: 10 ms of one channel, 48000
+//                                          samples a second, from -1 to 1. Returns how likely it is a voice, 0 to 1
+//
+// What comes out is 480 samples (10 ms) late: each frame gives the cleaned sound of the one before
+// it, and the first after begin() only silence and the start of a fade.
+//
+// It gives what the crate nnnoiseless 0.5.2 gives. The network learned from 16-bit samples, so
+// inside everything is 32768 times as large. Its weights are assets/quiet.bin, which is the crate's
+// src/weights.rnn unchanged, from RNNoise by Jean-Marc Valin, Mozilla and Xiph.Org;
+// assets/quiet-licence.txt is their licence and has to stay with it.
+
+struct QuietLayer {
+    int inputs;             // with its own state, if it has one, and a last one that is always 1
+    int cells;
+    int shape;              // of what a cell gives: 0 tanh, 1 sigmoid, 2 nothing below zero
+    int at;                 // where its weights start: for each cell of each gate, one for each input
+}
+
+module Quiet {
+    const int FRAME = 480;
+    const int SPAN = 960;           // samples in one transform: this frame and the one before
+    const int KEPT = 1728;          // samples remembered: a span, and one as far back as a pitch can be long
+    const int BANDS = 22;
+    const int PAST = 8;             // frames whose spectrum is remembered
+    const int HALF = 864;           // KEPT at half the rate, where the pitch is looked for
+    const int LONGEST = 384;        // the longest pitch there; the last SPAN / 2 samples start here too
+    const int TRIED = 294;          // how many lengths are tried, from the longest
+
+    bool made;
+    byte file[90000];
+    float weight[90000];
+    QuietLayer layer[6];
+    float slope[SPAN];              // the window a span is seen through
+    float cosine[SPAN]; float sine[SPAN];
+    float bend[201];                // tanh of 0, 0.04, ... 8
+    float wave[BANDS][BANDS];       // of the cosine transform from bands to features
+
+    // what is kept from one frame to the next
+    float heard[KEPT]; float hum1; float hum2;
+    int period; float periodic;     // the last pitch, at half the rate, and how clear it was
+    float shape[PAST][BANDS]; int newest;
+    float voice[24]; float noise[48]; float clean[96];
+    float gain[BANDS];
+    float tail[FRAME];
+
+    // what is worked out anew for each
+    float low[HALF]; float lower[HALF / 2]; float match[TRIED]; float size[LONGEST + 1]; int best; int second;
+    float re[SPAN]; float im[SPAN]; float re2[SPAN]; float im2[SPAN];
+    float xr[FRAME + 1]; float xi[FRAME + 1];       // the spectrum of the span
+    float pr[FRAME + 1]; float pi[FRAME + 1];       // and of the one a pitch earlier
+    float ex[BANDS]; float ep[BANDS]; float alike[BANDS];
+    float curve[FRAME + 1];
+    float feature[42]; float given[256]; float open[96]; float keep[96]; float fresh[96];
+
+    void make() {
+        double turn = 2.0d * acos(-1.0d);
+        for (int i = 0; i < SPAN; i++) {
+            double s = sin(turn * (i + 0.5d) / (2 * SPAN));
+            try slope[i] = (float)sin(turn / 4 * s * s);
+            try cosine[i] = (float)cos(turn * i / SPAN);
+            try sine[i] = (float)(-sin(turn * i / SPAN));
+        }
+        for (int i = 0; i < BANDS; i++) {
+            for (int j = 0; j < BANDS; j++) {
+                try wave[i][j] = (float)(cos((j + 0.5d) * i * turn / (2 * BANDS)) * sqrt((i == 0 ? 1.0d : 2.0d) / BANDS));
+            }
+        }
+        for (int i = 0; i < 201; i++) {
+            double e = exp(0.08d * i);
+            try bend[i] = (float)(floor((e - 1.0d) / (e + 1.0d) * 1000000.0d + 0.5d) / 1000000.0d);
+        }
+        // each layer: inputs, cells, shape, then for each input its weight in each cell of each gate
+        try asset_read("quiet.bin", file);
+        int from = 0; int to = 0;
+        for (int l = 0; l < 6; l++) {
+            int gates = l >= 1 && l <= 3 ? 3 : 1;
+            int cells = try file[from + 1];
+            int inputs = try file[from] + (gates == 3 ? cells : 0) + 1;
+            try layer[l].inputs = inputs; try layer[l].cells = cells;
+            try layer[l].shape = file[from + 2]; try layer[l].at = to;
+            from += 3;
+            for (int i = 0; i < inputs; i++) {
+                for (int c = 0; c < cells * gates; c++) {
+                    int w = try file[from];
+                    try weight[to + c * inputs + i] = (w < 128 ? w : w - 256) / 256.0;
+                    from++;
+                }
+            }
+            to += inputs * cells * gates;
+        }
+        made = true;
+    }
+
+    pub void begin() {
+        if (!made) { try make(); }
+        fill(heard, 0.0); hum1 = 0.0; hum2 = 0.0;
+        period = 0; periodic = 0.0;
+        for (int i = 0; i < PAST; i++) { for (int b = 0; b < BANDS; b++) { try shape[i][b] = 0.0; } }
+        newest = 0;
+        fill(voice, 0.0); fill(noise, 0.0); fill(clean, 0.0);
+        fill(gain, 0.0); fill(tail, 0.0);
+    }
+
+    float dot1(const float[] a, int i, const float[] b, int j, int n) {
+        float s = 0.0;
+        for (int k = 0; k < n; k++) { s += try a[i + k] * b[j + k]; }
+        return s;
+    }
+
+    // The same from four sums side by side, which is faster and rounds a little differently.
+    float dot4(const float[] a, int i, const float[] b, int j, int n) {
+        float s0 = 0.0; float s1 = 0.0; float s2 = 0.0; float s3 = 0.0;
+        int k = 0;
+        for (; k + 3 < n; k += 4) {
+            s0 += try a[i + k] * b[j + k];
+            s1 += try a[i + k + 1] * b[j + k + 1];
+            s2 += try a[i + k + 2] * b[j + k + 2];
+            s3 += try a[i + k + 3] * b[j + k + 3];
+        }
+        float s = s0 + s1 + s2 + s3;
+        for (; k < n; k++) { s += try a[i + k] * b[j + k]; }
+        return s;
+    }
+
+    // ---- the pitch ----
+    // Where two lengths fit the same but for rounding, that decides, so the sums here add up in
+    // the crate's order.
+
+    // Takes the resonances out of `low`, so that what is left is the beat of the voice: a filter
+    // that foretells each sample from the four before it, as far as that can be done.
+    void flatten() {
+        float ac[5]; float lpc[5]; float by[5];
+        for (int i = 0; i < 5; i++) {
+            float end = try dot1(low, HALF - 4 + i, low, HALF - 4, 4 - i);
+            try ac[i] = (dot1(low, i, low, 0, HALF - 4) + end) * (1.0 - 0.000064 * i * i);
+        }
+        ac[0] = ac[0] * 1.0001;
+        float left = ac[0];
+        for (int i = 0; i < 4 && left > 0.0; i++) {
+            float r = try ac[i + 1];
+            for (int j = 0; j < i; j++) { r += try lpc[j] * ac[i - j]; }
+            r = -r / left;
+            for (int j = 0; j < (i + 1) / 2; j++) {
+                float a = try lpc[j]; float b = try lpc[i - 1 - j];
+                try lpc[j] = a + r * b;
+                try lpc[i - 1 - j] = b + r * a;
+            }
+            try lpc[i] = r;
+            left -= r * r * left;
+            if (left < 0.001 * ac[0]) { break; }
+        }
+        float less = 1.0;
+        for (int i = 0; i < 4; i++) { less *= 0.9; try lpc[i] *= less; }
+        by[0] = lpc[0] + 0.8;
+        for (int i = 1; i < 5; i++) { try by[i] = lpc[i] + 0.8 * lpc[i - 1]; }
+        float a = 0.0; float b = 0.0; float c = 0.0; float d = 0.0; float e = 0.0;
+        for (int i = 0; i < HALF; i++) {
+            float x = try low[i];
+            try low[i] = x + by[0] * a + by[1] * b + by[2] * c + by[3] * d + by[4] * e;
+            e = d; d = c; c = b; b = a; a = x;
+        }
+    }
+
+    // The two of the first `tries` places in y where the n samples from there match best.
+    void find(const float[] y, int n, int tries) {
+        float num = -1.0; float den = 0.0; float num2 = -1.0; float den2 = 0.0;
+        best = 0; second = 1;
+        float power = 1.0 + try dot4(y, 0, y, 0, n);
+        for (int i = 0; i < tries; i++) {
+            float m = try match[i];
+            if (m > 0.0 && m * m * den2 > num2 * power) {
+                if (m * m * den > num * power) {
+                    num2 = num; den2 = den; second = best;
+                    num = m * m; den = power; best = i;
+                } else { num2 = m * m; den2 = power; second = i; }
+            }
+            power = fmax(1.0, power + try (y[i + n] * y[i + n] - y[i] * y[i]));
+        }
+    }
+
+    // Between which two samples the top lies, seen from the middle one of three.
+    int lean(float a, float b, float c) { return c - a > 0.7 * (b - a) ? 1 : a - c > 0.7 * (b - c) ? -1 : 0; }
+
+    // How many samples ago the sound was most like now.
+    int pitch() {
+        low[0] = (heard[1] / 2.0 + heard[0]) / 2.0;
+        for (int i = 1; i < HALF; i++) { try low[i] = ((heard[2 * i - 1] + heard[2 * i + 1]) / 2.0 + heard[2 * i]) / 2.0; }
+        try flatten();
+        // roughly, at a quarter of the rate, then finely around the two best
+        for (int i = 0; i < HALF / 2; i++) { try lower[i] = low[2 * i]; }
+        for (int i = 0; i < TRIED / 2; i++) { try match[i] = dot1(lower, LONGEST / 2, lower, i, SPAN / 4); }
+        try find(lower, SPAN / 4, TRIED / 2);
+        for (int i = 0; i < TRIED; i++) {
+            bool near = abs(i - 2 * best) <= 2 || abs(i - 2 * second) <= 2;
+            try match[i] = near ? fmax(-1.0, dot4(low, LONGEST, low, i, SPAN / 2)) : 0.0;
+        }
+        try find(low, SPAN / 2, TRIED);
+        int top = 2 * best;
+        if (best > 0 && best < TRIED - 1) { top -= try lean(match[best - 1], match[best], match[best + 1]); }
+        return try shorten((2 * LONGEST - top) / 2);
+    }
+
+    // What repeats every t samples also does every 2t and 3t: takes the shortest that is as good.
+    int shorten(int t0) {
+        int other[] = { 0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2 };   // a second multiple that must fit as well
+        if (t0 > LONGEST - 1) { t0 = LONGEST - 1; }
+        float xx = try dot4(low, LONGEST, low, LONGEST, SPAN / 2);
+        float xy = try dot4(low, LONGEST, low, LONGEST - t0, SPAN / 2);
+        size[0] = xx;                           // how strong the sound is that starts so much earlier
+        float run = xx;
+        for (int i = 1; i <= LONGEST; i++) {
+            run += try (low[LONGEST - i] * low[LONGEST - i] - low[HALF - i] * low[HALF - i]);
+            try size[i] = fmax(0.0, run);
+        }
+        float yy = try size[t0];
+        float g0 = xy / sqrt(1.0 + xx * yy);
+        int t = t0; float g = g0;
+        for (int k = 2; k <= 15; k++) {
+            int t1 = try ((2 * t0 + k) / (2 * k));
+            if (t1 < 30) { break; }
+            int t2 = k > 2 ? try ((2 * other[k] * t0 + k) / (2 * k)) : t0 + t1 > LONGEST ? t0 : t0 + t1;
+            float xy1 = try (dot4(low, LONGEST, low, LONGEST - t1, SPAN / 2) + dot4(low, LONGEST, low, LONGEST - t2, SPAN / 2)) / 2.0;
+            float yy1 = try (size[t1] + size[t2]) / 2.0;
+            float g1 = xy1 / sqrt(1.0 + xx * yy1);
+            int off = abs(t1 - period);
+            float before = off <= 1 ? periodic : off == 2 && 5 * k * k < t0 ? periodic / 2.0 : 0.0;
+            if (g1 > (t1 < 90 ? fmax(0.4, 0.85 * g0 - before) : fmax(0.3, 0.7 * g0 - before))) { xy = xy1; yy = yy1; t = t1; g = g1; }
+        }
+        xy = fmax(0.0, xy);
+        periodic = fmin(g, yy <= xy ? 1.0 : xy / (yy + 1.0));
+        float a = try dot4(low, LONGEST, low, LONGEST - t + 1, SPAN / 2);
+        float b = try dot4(low, LONGEST, low, LONGEST - t, SPAN / 2);
+        float c = try dot4(low, LONGEST, low, LONGEST - t - 1, SPAN / 2);
+        int p = 2 * t + try lean(a, b, c);
+        if (p < 60) { p = 60; }
+        period = p / 2;
+        return p;
+    }
+
+    // ---- the spectrum ----
+
+    // The Fourier transform of re and im, in place. A pass with radix r makes transforms of n * r
+    // samples from r of n samples each.
+    void transform() {
+        int radix[] = { 4, 4, 4, 3, 5 };
+        int n = 1;
+        for (int pass = 0; pass < 5; pass++) {
+            int r = try radix[pass];
+            int m = try (SPAN / (n * r));
+            int to = 0;
+            for (int k = 0; k < m; k++) {
+                for (int i = 0; i < n * r; i++) {
+                    int src = k * n + try (i % n);
+                    int angle = 0; float a = 0.0; float b = 0.0;
+                    for (int p = 0; p < r; p++) {
+                        float c = try cosine[angle]; float s = try sine[angle]; float x = try re[src]; float y = try im[src];
+                        a += x * c - y * s;
+                        b += x * s + y * c;
+                        src += m * n;
+                        angle += i * m;
+                        if (angle >= SPAN) { angle -= SPAN; }
+                    }
+                    try re2[to] = a; try im2[to] = b;
+                    to++;
+                }
+            }
+            copy(re, re2); copy(im, im2);
+            n *= r;
+        }
+    }
+
+    // A band reaches from the middle of the one before to that of the next, louder towards its own.
+    int edge(int band) {
+        int at200[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, 78, 100 };
+        return try at200[band] * 4;
+    }
+
+    // How much two spectra have in common in each band; of one with itself, how strong it is.
+    void bands(float[] dst, const float[] ar, const float[] ai, const float[] br, const float[] bi) {
+        fill(dst, 0.0);
+        for (int b = 0; b < BANDS - 1; b++) {
+            int from = try edge(b); int n = try edge(b + 1) - from;
+            float here = 0.0; float next = 0.0;
+            for (int j = 0; j < n; j++) {
+                float both = try (ar[from + j] * br[from + j] + ai[from + j] * bi[from + j]);
+                float part = (float)j / n;
+                here += (1.0 - part) * both;
+                next += part * both;
+            }
+            try dst[b] += here; try dst[b + 1] += next;
+        }
+        try dst[0] *= 2.0; try dst[BANDS - 1] *= 2.0;
+    }
+
+    // What is said of the bands, for every frequency between them; nothing above 20000 Hz.
+    void spread(const float[] by) {
+        for (int b = 0; b < BANDS - 1; b++) {
+            int from = try edge(b); int n = try edge(b + 1) - from;
+            float here = try by[b]; float next = try by[b + 1];
+            for (int j = 0; j < n; j++) {
+                float part = (float)j / n;
+                try curve[from + j] = (1.0 - part) * here + part * next;
+            }
+        }
+    }
+
+    void louder(const float[] by) {
+        try spread(by);
+        for (int k = 0; k <= FRAME; k++) { try xr[k] *= curve[k]; try xi[k] *= curve[k]; }
+    }
+
+    // ---- what the network is told ----
+
+    void turn_bands(float[] dst, const float[] src) {
+        for (int i = 0; i < len(dst); i++) { try dst[i] = dot4(wave[i], 0, src, 0, BANDS); }
+    }
+
+    // The 42 numbers it knows a frame by, or false if there is nothing to hear.
+    bool describe(int lag) {
+        float loud[BANDS]; float beat[6];
+        float all = 0.0; float top = -2.0; float after = -2.0;
+        for (int b = 0; b < BANDS; b++) {
+            float e = try ex[b];
+            float l = fmax(fmax(log(0.01 + e) / log(10.0), top - 7.0), after - 1.5);
+            try loud[b] = l;
+            top = fmax(top, l); after = fmax(after - 1.5, l);
+            all += e;
+        }
+        if (all < 0.04) { return false; }
+        newest = (newest + 1) % PAST;
+        int before = (newest + PAST - 1) % PAST; int first = (newest + PAST - 2) % PAST;
+        try turn_bands(shape[newest], loud);
+        try shape[newest][0] -= 12.0; try shape[newest][1] -= 4.0;
+        try turn_bands(beat, alike);
+        beat[0] -= 1.3; beat[1] -= 0.9;
+        for (int i = 0; i < BANDS; i++) { try feature[i] = shape[newest][i]; }
+        for (int i = 0; i < 6; i++) {           // with how it changes, and how that changes
+            float a = try shape[newest][i]; float b = try shape[before][i]; float c = try shape[first][i];
+            try feature[i] = a + b + c;
+            try feature[22 + i] = a - c;
+            try feature[28 + i] = a - 2.0 * b + c;
+            try feature[34 + i] = beat[i];
+        }
+        feature[40] = 0.01 * (lag - 300);
+        float vary = 0.0;                       // how far each remembered frame is from the one most like it
+        for (int i = 0; i < PAST; i++) {
+            float least = 1e15;
+            for (int j = 0; j < PAST; j++) {
+                if (j == i) { continue; }
+                float far = 0.0;
+                for (int b = 0; b < BANDS; b++) { float d = try shape[i][b] - try shape[j][b]; far += d * d; }
+                least = fmin(least, far);
+            }
+            vary += least;
+        }
+        feature[41] = vary / PAST - 2.1;
+        return true;
+    }
+
+    // ---- the network ----
+
+    int give(int from, const float[] src) {
+        for (int i = 0; i < len(src); i++) { try given[from + i] = src[i]; }
+        return from + len(src);
+    }
+
+    // tanh, as near as the network was made with: it goes on from the nearest one known.
+    float squash(float x) {
+        float far = fabs(x);
+        if (far >= 8.0) { return x < 0.0 ? -1.0 : 1.0; }
+        int i = (int)(far * 25.0 + 0.5);
+        float y = try bend[i];
+        far -= i * 0.04;
+        y += far * (1.0 - y * y) * (1.0 - y * far);
+        return x < 0.0 ? -y : y;
+    }
+
+    // What the cells of one gate of a layer make of `given`.
+    void cells(float[] dst, int l, int gate, int kind) {
+        QuietLayer q = try layer[l];
+        try given[q.inputs - 1] = 1.0;
+        int row = q.at + gate * q.cells * q.inputs;
+        for (int c = 0; c < q.cells; c++) {
+            float x = try dot4(weight, row, given, 0, q.inputs);
+            try dst[c] = kind == 0 ? squash(x) : kind == 1 ? 0.5 + 0.5 * squash(x / 2.0) : fmax(0.0, x);
+            row += q.inputs;
+        }
+    }
+
+    // A layer that remembers: one gate says how much of its state it keeps, one how much of it
+    // is looked at for what is new, and the third makes that.
+    void remember(float[] state, int l) {
+        int n = len(state);
+        int own = try layer[l].inputs - 1 - n;
+        try give(own, state);
+        try cells(keep, l, 0, 1);
+        try cells(open, l, 1, 1);
+        for (int i = 0; i < n; i++) { try given[own + i] *= open[i]; }
+        try cells(fresh, l, 2, try layer[l].shape);
+        for (int i = 0; i < n; i++) { try state[i] = keep[i] * state[i] + (1.0 - keep[i]) * fresh[i]; }
+    }
+
+    // From the features to how much of each band to keep; returns how likely it is a voice.
+    float think(float[] keeps) {
+        float dense[24]; float likely[1];
+        try give(0, feature);
+        try cells(dense, 0, 0, layer[0].shape);
+        try give(0, dense);
+        try remember(voice, 1);
+        try give(0, voice);
+        try cells(likely, 5, 0, layer[5].shape);
+        try give(try give(try give(0, dense), voice), feature);
+        try remember(noise, 2);
+        try give(try give(try give(0, voice), noise), feature);
+        try remember(clean, 3);
+        try give(0, clean);
+        try cells(keeps, 4, 0, layer[4].shape);
+        return likely[0];
+    }
+
+    // ---- a frame ----
+
+    // Takes the samples in, without what is below hearing.
+    void hear(const float[] samples, int at) {
+        for (int i = 0; i < KEPT - FRAME; i++) { try heard[i] = heard[i + FRAME]; }
+        for (int i = 0; i < FRAME; i++) {
+            double x = try samples[at + i] * 32768.0;
+            double y = x + hum1;
+            hum1 = (float)(hum2 - 2.0d * x + 1.99599 * y);
+            hum2 = (float)(x - 0.996 * y);
+            try heard[KEPT - FRAME + i] = (float)y;
+        }
+    }
+
+    // The spectra of the last span and of the one `lag` samples earlier. The transform works on
+    // complex numbers, so it does both at once: one as the real part, one as the imaginary.
+    void look(int lag) {
+        for (int i = 0; i < SPAN; i++) {
+            try re[i] = heard[KEPT - SPAN + i] * slope[i];
+            try im[i] = heard[KEPT - SPAN - lag + i] * slope[i];
+        }
+        try transform();
+        float half = 0.5 / FRAME;
+        for (int k = 0; k <= FRAME; k++) {
+            int m = k == 0 ? 0 : SPAN - k;
+            float a = try re[k]; float b = try im[k]; float c = try re[m]; float d = try im[m];
+            try xr[k] = (a + c) * half; try xi[k] = (b - d) * half;
+            try pr[k] = (b + d) * half; try pi[k] = (c - a) * half;
+        }
+        try bands(ex, xr, xi, xr, xi);
+        try bands(ep, pr, pi, pr, pi);
+        try bands(alike, xr, xi, pr, pi);
+        for (int b = 0; b < BANDS; b++) { try alike[b] /= sqrt(0.001 + ex[b] * ep[b]); }
+    }
+
+    // Adds the sound of a pitch earlier where the voice is in the noise: what repeats grows, the
+    // noise between does not. Each band stays as loud as it was.
+    void comb(const float[] keeps) {
+        float by[BANDS];
+        for (int b = 0; b < BANDS; b++) {
+            float a = try alike[b]; float g = try keeps[b];
+            float part = a > g ? 1.0 : a * a * (1.0 - g * g) / (0.001 + g * g * (1.0 - a * a));
+            try by[b] = sqrt(fmin(1.0, fmax(0.0, part))) * sqrt(ex[b] / (1e-8 + ep[b]));
+        }
+        try spread(by);
+        for (int k = 0; k <= FRAME; k++) { try xr[k] += pr[k] * curve[k]; try xi[k] += pi[k] * curve[k]; }
+        try bands(by, xr, xi, xr, xi);
+        for (int b = 0; b < BANDS; b++) { try by[b] = sqrt(ex[b] / (1e-8 + by[b])); }
+        try louder(by);
+    }
+
+    // The spectrum as sound again, joined to the end of the span before.
+    void speak(float[] samples, int at) {
+        for (int k = 0; k <= FRAME; k++) {      // the transform backwards is the same with the imaginary part turned over
+            int m = k == 0 ? 0 : SPAN - k;
+            try re[m] = xr[k]; try im[m] = xi[k];
+            try re[k] = xr[k]; try im[k] = -xi[k];
+        }
+        try transform();
+        for (int i = 0; i < FRAME; i++) {
+            try samples[at + i] = (re[i] * slope[i] / 2.0 + tail[i]) / 32768.0;
+            try tail[i] = re[FRAME + i] * slope[FRAME + i] / 2.0;
+        }
+    }
+
+    pub float frame(float[] samples, int at) {
+        try hear(samples, at);
+        int lag = try pitch();
+        try look(lag);
+        float likely = 0.0;
+        if (try describe(lag)) {
+            float keeps[BANDS];
+            likely = try think(keeps);
+            try comb(keeps);
+            for (int b = 0; b < BANDS; b++) { try gain[b] = fmax(keeps[b], 0.6 * gain[b]); }    // it falls slowly
+            try louder(gain);
+        }
+        try speak(samples, at);
+        return likely;
+    }
+}

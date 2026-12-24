@@ -1,0 +1,56 @@
+// Compares with what the crate made of the same sound (see make and reference.rs).
+module Test {
+    byte heard[1000000]; byte clean[1000000]; float buf[600];
+    int good; int bad;
+
+    int sample(const byte[] src, int i) { int s = try get_short(src, i * 2); return s < 32768 ? s : s - 65536; }
+
+    void check(bool right, const byte[] what, int part, float x) {
+        if (right) { good++; } else { bad++; print("WRONG", what, "in part", part, x); }
+    }
+
+    // The frames from..to; how far they are off may be a thousandth (-60 dB) of how loud they are, or one step of 16 bits.
+    void part(int number, int from, int to) {
+        double off = 0.0d; double loud = 0.0d; float unlike = 0.0; bool kept = true; float most = 0.0;
+        for (int f = from; f < to; f++) {
+            fill(buf, 7.0);
+            for (int i = 0; i < 480; i++) { try buf[60 + i] = sample(heard, f * 480 + i) / 32768.0; }
+            float likely = try Quiet::frame(buf, 60);
+            for (int i = 0; i < 480; i++) {
+                float want = try sample(clean, f * 481 + i);
+                float x = fmin(32767.0, fmax(-32768.0, try buf[60 + i] * 32768.0));
+                off += (double)(x - want) * (x - want); loud += (double)want * want;
+            }
+            kept = kept && buf[59] == 7.0 && buf[540] == 7.0;
+            unlike = fmax(unlike, fabs(likely - try sample(clean, f * 481 + 480) / 32767.0));
+            most = fmax(most, likely);
+        }
+        double n = 480.0d * (to - from);
+        off = sqrt(off / n); loud = sqrt(loud / n);
+        print("part", number, "loud", (float)loud, "off", (float)off, "voice", most, "off", unlike);
+        try check(off < fmax(1.0d, loud / 1000.0d), "the sound", number, (float)off);      // and so false for NaN
+        try check(unlike < 0.005, "the chance of a voice", number, unlike);
+        try check(kept, "samples beside the frame", number, 0.0);
+    }
+
+    int step;
+
+    // One part a tick: a frame takes some 150 thousand steps of a tick's 20 million.
+    pub void run() {
+        int ends[] = { 0, 130, 230, 270, 300, 370, 430 };       // voice, in noise, only noise, nothing, clipped, soft
+        if (step == 0) {
+            int n = try asset_read("heard.raw", heard);
+            int m = try asset_read("clean.raw", clean);
+            try check(n == 430 * 960 && m == 430 * 962, "the size of the files", 0, n);
+            try Quiet::begin();
+        }
+        if (step < 6) { try part(step, ends[step], ends[step + 1]); step++; return; }
+        try Quiet::begin();                                     // it has forgotten everything
+        try part(0, 0, 60);
+        print("quiet:", good, "right,", bad, "wrong");
+        quit();
+    }
+}
+
+void init() {}
+void tick() { Test::run() catch (e) { print("quiet: stopped", e); quit(); } }
