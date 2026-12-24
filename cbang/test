@@ -37,6 +37,7 @@ one() {
     return 1
 }
 [ $# -gt 0 ] || set -- $(ls -d tests/*/ | cut -d/ -f2 | grep -v internet)
+export SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy PULSE_SERVER=unix:/nonexistent       # no test may use the real speakers or microphone
 for name; do [ -d "tests/$name" ] || { echo "no test $name"; exit 1; }; done
 for name; do one "$name" & pids="$pids $!"; done
 bad=0

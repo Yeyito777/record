@@ -1,0 +1,75 @@
+// An Ogg file with Opus in it (RFC 3533 and 7845), made while the sound comes: one channel, 48000 samples a second.
+//
+//     try Ogg::begin(number);                 // any number, which tells it from other streams
+//     try Ogg::packet(opus, n);               // 20 ms each
+//     try Ogg::end(samples);                  // how many there were: what the last packet has beyond them is not played
+//     try file_write("a.ogg", Ogg::file, Ogg::n);
+//
+// What is decoded comes DELAY samples late, which players leave out. So the packets must have that many more than the samples.
+module Ogg {
+    pub const int MOST = 8388608;                       // bytes: some 17 minutes
+    pub byte file[MOST]; pub int n;
+    pub const int DELAY = 312;
+    const int EACH = 50;                                // packets in a page: a second
+    byte page[65536]; int npage; byte sizes[255]; int nsizes; int packets;
+    int stream; int number; long granule;               // granule: samples until the end of the last packet
+    int table[256]; bool made;
+
+    void make() {
+        for (int i = 0; i < 256; i++) {
+            int c = i << 24;
+            for (int k = 0; k < 8; k++) { c = c < 0 ? (c << 1) ^ 0x04c11db7 : c << 1; }
+            try table[i] = c;
+        }
+        made = true;
+    }
+
+    pub void begin(int which) {
+        if (!made) { try make(); }
+        n = 0; stream = which; number = 0; granule = 0; npage = 0; nsizes = 0; packets = 0;
+        byte head[19];
+        try Bytes::put(head, 0, "OpusHead"); head[8] = 1; head[9] = 1;
+        head[10] = (byte)DELAY; head[11] = (byte)(DELAY >> 8);
+        try put_int(head, 12, 48000);
+        try add(head, 19); try close(2, 0);
+        byte tags[18];
+        try Bytes::put(tags, 0, "OpusTags"); tags[8] = 2; try Bytes::put(tags, 12, "dc");
+        try add(tags, 18); try close(0, 0);
+    }
+
+    // How many entries a packet takes in the page's list of sizes: one for each 255 bytes, and one that is less.
+    void add(const byte[] src, int m) {
+        try Bytes::move(page, npage, src, 0, m); npage += m;
+        while (m >= 255) { try sizes[nsizes] = (byte)255; nsizes++; m -= 255; }
+        try sizes[nsizes] = (byte)m; nsizes++; packets++;
+    }
+
+    // False once no more fits.
+    pub bool packet(const byte[] opus, int m) {
+        if (n + npage + m > MOST - 4096) { return false; }
+        if (packets == EACH || nsizes + m / 255 + 1 > 255) { try close(0, granule); }
+        try add(opus, m);
+        granule += 960;
+        return true;
+    }
+
+    pub void end(long samples) { long last = samples + DELAY; try close(4, last < granule ? last : granule); }
+
+    // kind: 2 for the first page, 4 for the last.
+    void close(int kind, long at) {
+        byte head[27];
+        try Bytes::put(head, 0, "OggS"); head[5] = (byte)kind;
+        try put_int(head, 6, (int)at); try put_int(head, 10, (int)(at >> 32)); try put_int(head, 14, stream); try put_int(head, 18, number); head[26] = (byte)nsizes;
+        int c = try sum(0, head, 27); c = try sum(c, sizes, nsizes); c = try sum(c, page, npage);
+        try put_int(head, 22, c);
+        try Bytes::move(file, n, head, 0, 27); n += 27;
+        try Bytes::move(file, n, sizes, 0, nsizes); n += nsizes;
+        try Bytes::move(file, n, page, 0, npage); n += npage;
+        number++; npage = 0; nsizes = 0; packets = 0;
+    }
+
+    int sum(int c, const byte[] src, int m) {
+        for (int i = 0; i < m; i++) { c = (c << 8) ^ try table[((c >> 24) ^ try src[i]) & 255]; }
+        return c;
+    }
+}

@@ -26,6 +26,11 @@ const dm = world.directMessages[3];
 const other = [...world.users.values()].find((user: any) => user.id === (dm.recipients?.[0]?.id));
 const third: any = [...world.users.values()].find((user: any) => user.id !== other.id && user.id !== world.self.id && !world.guilds.some((guild: any) => guild.voiceStates.some((v: any) => v.userId === user.id)));
 let counter = 0;
+// voice messages: allowed as on most servers, but not in the first channel of the second one
+const VOICE = 1n << 46n;
+for (const guild of world.guilds) for (const role of guild.roles) role.permissions = (BigInt(role.permissions) | VOICE).toString();
+const hushed = world.guilds[1].channels.find((channel: any) => channel.type === 0);
+hushed.permission_overwrites = [...hushed.permission_overwrites, { id: world.guilds[1].id, type: 0, allow: "0", deny: VOICE.toString() }];
 const elsewhere = 1438019511155691520n;        // a thread nobody told dc about; the one after it does not exist
 let named = 0;
 let asking = "";                // the message with the poll
@@ -60,6 +65,31 @@ const interact = (payload: any, files?: FormData) => {
     server.dispatch("APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE", { nonce: payload.nonce, choices: [{ name: `${word} in the rain`, value: `${word}-1` }, { name: `${word} at night`, value: `${word}-2` }] });
   } else if (typed(data.options).includes("nothing")) return json({ message: "This app did not answer", code: 10062 }, 404);
   else server.dispatch("MESSAGE_CREATE", message({ id: payload.channel_id }, `${data.name} ${typed(data.options)}`));
+};
+// What is wrong with a voice message, as Discord sees it and as RFC 3533 and 7845 say.
+const spoken = async (payload: any, form: FormData): Promise<string> => {
+  const [about, ...others] = payload.attachments ?? [];
+  if (!about || others.length > 0 || payload.content) return "Voice messages are one file and nothing else";
+  if (atob(about.waveform ?? "").length !== 256) return "A waveform has 256 bytes";
+  const file = form.get("files[0]") as File;
+  const bytes = Buffer.from(await file.arrayBuffer());
+  let at = 0, pages = 0, samples = 0n;
+  while (at < bytes.length) {
+    if (bytes.toString("latin1", at, at + 4) !== "OggS" || bytes.readUInt32LE(at + 18) !== pages) return `No page ${pages}`;
+    const sizes = bytes.subarray(at + 27, at + 27 + bytes[at + 26]!);
+    const end = at + 27 + sizes.length + sizes.reduce((a, b) => a + b, 0);
+    const page = Buffer.from(bytes.subarray(at, end));
+    const sum = page.readUInt32LE(22);
+    page.writeUInt32LE(0, 22);
+    let crc = 0;
+    for (const byte of page) { crc = (crc ^ (byte << 24)) >>> 0; for (let k = 0; k < 8; k++) crc = (crc & 0x80000000 ? (crc << 1) ^ 0x04c11db7 : crc << 1) >>> 0; }
+    if (crc !== sum) return `The checksum of page ${pages}`;
+    samples = page.readBigUInt64LE(6);
+    if ((page[5] === 2) !== (pages === 0) || (page[5] === 4) !== (end === bytes.length)) return `The kind of page ${pages}`;
+    at = end; pages++;
+  }
+  if (Math.abs(about.duration_secs - Number(samples - 312n) / 48000) > 0.001) return `It takes ${Number(samples - 312n) / 48000} s, not ${about.duration_secs}`;
+  return file.name === "voice-message.ogg" && file.type === "audio/ogg" ? "" : "Its name or kind";
 };
 const calls: Calls = new Calls(world.self.id, (type, data) => server.dispatch(type, data), (channel) => world.guilds.flatMap((guild: any) => guild.voiceStates).filter((v: any) => v.channelId === channel).map((v: any) => v.userId));
 let held_back: Promise<void> | undefined, let_go = () => {};         // the commands of a server's apps
@@ -258,6 +288,18 @@ const web = Bun.serve({
     }
     const form = request.headers.get("content-type")?.startsWith("multipart/form-data");
     const body = request.method === "GET" || (request.method === "DELETE" && !request.headers.has("content-type")) ? undefined : form ? await request.formData() : await request.text();
+    if (entered === "messages" && request.method === "POST" && body instanceof FormData) {
+      const payload = JSON.parse(String(body.get("payload_json")));
+      if (payload.flags === 8192) {
+        const wrong = await spoken(payload, body);
+        if (wrong) return json({ message: wrong, code: 50035 }, 400);
+        const answer = await server.fetch(`https://discord.com${path}`, { method: "POST", body, headers: { authorization: DEMO_TOKEN } });
+        const sent = (server as any).history(thread).at(-1);        // the news of it goes out in a moment
+        sent.flags = 8192;
+        Object.assign(sent.attachments[0], { duration_secs: payload.attachments[0].duration_secs, waveform: payload.attachments[0].waveform });
+        return json({ ...(await answer.json()), flags: sent.flags, attachments: sent.attachments });
+      }
+    }
     if (/\/invites$/.test(path)) return invites++ === 0 ? json({ message: "Missing Permissions", code: 50013 }, 403) : json({ code: "sides" });
     if (firm && path.endsWith("/settings")) { firm = false; return json({ message: "Missing Access", code: 50001 }, 403); }
     const [, member] = /\/guilds\/\d+\/members\/(\d+)$/.exec(path) ?? [];
@@ -336,6 +378,7 @@ writeFileSync(`${dir}/truth.txt`, Object.entries({
   elsewhere,
   text: world.guilds[0].channels.find((channel: any) => channel.type === 0).id,
   someone: other.id,
+  hushed: hushed.id,
   left: world.guilds[1].id,
   thread: unjoined[0], thread2: unjoined[1],
 }).map(([name, value]) => `${name} ${value}\n`).join(""));

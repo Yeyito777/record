@@ -171,6 +171,14 @@ module Open {
     }
 
     pub void file(const byte[] url, int at, int n, const byte[] name, int from, int m, long size, int wide, int tall) {
+        if (try Pictures::starts(url, at, n, "local:")) {             // local:NUMBER:PATH, which is being sent or could not be
+            int from_path = at + 6;
+            while (from_path < at + n && try url[from_path] != ':') { from_path++; }
+            byte full[2048]; int k = at + n - from_path - 1;
+            try Bytes::move(full, 0, url, from_path + 1, k);
+            try there(full, k, name, from, m, false);
+            return;
+        }
         if (PictureFilms::able && size <= 314572800L && try is_video(name, from, m)) { try Watch::begin(url, at, n, name, from, m, size, wide, tall); return; }
         try Downloads::fetch(url, at, n, name, from, m, size, false, false);
     }

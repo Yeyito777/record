@@ -1,0 +1,134 @@
+// Voice messages: held, Space records in an empty prompt in normal mode, and let go it is sent. Any other key ends it too.
+//
+// Not every terminal tells of a key that is let go, or it happens elsewhere. A key that is held
+// comes again and again, though: after the first second, it counts as let go once it has not come for 250 ms.
+module VoiceNote : Overlays(1) {
+    const int LEAST = 500;                              // ms: a shorter press sends nothing
+    pub bool on; bool full; int began; int again; int stepped;
+    int encoder; bool has_encoder; float said[960]; byte packet[1276];
+    pub long samples; float loud[*]; pub byte wave[345];    // loud: of each ms, the squares of its samples together
+
+    bool open() { return on; }
+    void mouse(Input e, Hit h) { }
+
+    // Whether a key in the prompt is for us.
+    pub bool takes(Input e) {
+        if (e.kind != IN_KEY || e.key != ' ' || (e.mods & ~Keys::SHIFT) != 0 || Prompt::mode != MODE_NORMAL) { return false; }
+        if (Prompt::composing || alive(Prompt::editing) || try Editor::pending() || try Complete::shown()) { return false; }
+        if (e.phase == KEY_DOWN) { try begin(); }
+        return true;
+    }
+
+    void say(const byte[] what) { try Chat::say(what, try Bytes::length(what), TONE_WARNING); }
+
+    void begin() {
+        byte why[512];
+        if (!(try allowed(why))) { try say(why); return; }
+        for (int i = 0; i < Editor::n; i++) { if (!(try Slash::blank(try Editor::words[i]))) { try say("Clear the prompt before recording a voice message."); return; } }
+        if (Uploads::count > 0) { try say(try Uploads::list[0].wave[0] != 0 ? "Send or cancel the pending voice message before recording another." : "Send or cancel pending images before recording a voice message."); return; }
+        if (has_encoder) { try opus_reset(encoder); } else { encoder = try opus_encoder(1, OPUS_VOICE, 64000); has_encoder = true; }
+        try Ogg::begin(time_ms() ^ (int)utc_ms());
+        try resize(loud, 0); samples = 0; full = false;
+        began = time_ms(); again = began; stepped = began; on = true;
+        try Sound::keep(began);
+        try App::redraw();
+    }
+
+    // Whether one may be sent here. If not, why.
+    bool allowed(byte[] why) {
+        Channel@ c = App::chat;
+        int s = alive(c) ? try Homes::service(c) : -1;
+        if (s >= 0) {
+            if (try Services::may_send(s, c, 0, 1, why)) { fill(why, 0); byte name[32]; try Services::name(s, name); int n = try Bytes::put(why, 0, "dc cannot send voice messages to "); try Bytes::put(why, try Bytes::put(why, n, name), " yet."); }
+            return false;
+        }
+        if (Hosts::token[0] == 0) { copy(why, "Login first with /login <token|username> before recording a voice message."); return false; }
+        if (!alive(c)) { copy(why, "Open a channel before recording a voice message."); return false; }
+        if (!alive(try c.guild)) { return true; }
+        long may = try Manage::rights(c.guild, c); long needs = 1L << 46 | 1L << 15 | 1L << (try c.sort == SORT_THREAD ? 38 : 11);
+        if ((may & 1024) == 0 || (may & needs) == needs) { return true; }           // without the right to see it, our rights are not known
+        int n = try Bytes::put(why, 0, "You may not send voice messages in ");
+        n = try App::title(c, why, n, 480); try Bytes::put(why, n, ".");
+        return false;
+    }
+
+    // ---- recording ----
+
+    void key(Input e) {
+        if (e.kind == IN_KEY && e.key == ' ' && e.phase != KEY_UP) { again = time_ms(); return; }
+        if (e.kind == IN_KEY && e.key != ' ' && e.phase == KEY_UP) { return; }      // one that was held before
+        try finish();
+    }
+
+    pub void step() {
+        if (!on) { return; }
+        int now = time_ms();
+        try Sound::keep(now);
+        try hear();
+        int m = try Ears::state();
+        if (m == MIC_REFUSED || m == MIC_GONE) {
+            bool some = samples > 0 && now - began >= LEAST;
+            if (some) { try pack(); try Uploads::recorded(Ogg::file, Ogg::n, (int)(samples / 48), wave, false); }        // what there is waits for Enter
+            try stop();
+            try say(m == MIC_REFUSED ? "Voice capture failed: dc may not use the microphone." : some ? "Voice capture failed: the microphone went away." : "Voice capture failed: there is no microphone.");
+            return;
+        }
+        bool slow = now - stepped > 100; stepped = now;                             // then keys may wait that we have not seen
+        if (full || (!slow && now - began >= 1000 && now - again >= 250)) { try finish(); }
+    }
+
+    void hear() {
+        int n = len(Sound::kept);
+        for (int at = 0; at + 960 <= n; at += 960) {
+            for (int i = 0; i < 960; i += 48) {
+                float sum = 0;
+                for (int k = 0; k < 48; k++) { float v = try Sound::kept[at + i + k]; sum += v * v; v *= Sound::microphone; try said[i + k] = v > 1 ? 1.0 : v < -1 ? -1.0 : v; }
+                try push(loud, sum);
+            }
+            if (!(try encode())) { full = true; break; }          // Discord takes no larger file: what there is goes
+            samples += 960;
+        }
+        try resize(Sound::kept, 0);
+    }
+    bool encode() { int n = try opus_encode(encoder, said, packet); return try Ogg::packet(packet, n); }
+
+    void stop() { on = false; try Sound::keep_no_more(); try App::redraw(); }
+
+    // The file is whole, and `wave` is how it looks: 256 bytes in base64, the loudest 255.
+    void pack() {
+        fill(said, 0); try encode();                    // what the encoder still holds comes out
+        try Ogg::end(samples);
+        int n = len(loud); float most = 0; float size[256]; byte looks[256];
+        for (int i = 0; i < 256; i++) {
+            int a = (int)((long)i * n / 256); int b = (int)((long)(i + 1) * n / 256); b = b > a ? b : a + 1;
+            float sum = 0;
+            for (int k = a; k < b; k++) { sum += try loud[k]; }
+            try size[i] = sqrt(sum / (b - a));
+            if (try size[i] > most) { most = try size[i]; }
+        }
+        for (int i = 0; i < 256; i++) { try looks[i] = (byte)(most > 0 ? (int)floor(try size[i] / most * 255 + 0.5) : 0); }
+        fill(wave, 0); try Base64::encode(looks, 0, 256, wave, 0);
+    }
+
+    void finish() {
+        try Sound::keep(time_ms()); try hear();
+        try stop();
+        if (time_ms() - began < LEAST) { return; }
+        if (samples == 0) { try say("Voice capture failed: the microphone does not answer."); return; }
+        try pack();
+        if (!alive(App::chat)) { try say("Voice message failed: the channel is gone."); return; }
+        try Uploads::recorded(Ogg::file, Ogg::n, (int)(samples / 48), wave, true);
+    }
+
+    // It stands where the prompt's text would.
+    void draw(Rect screen, Rect chat, int prompt_row) {
+        Pen p = try Theme::ink(Theme::text); int col = chat.col + 4;
+        try Screen::clip(prompt_row, chat.col, prompt_row + 1, chat.col + chat.w);
+        try App::spinner(prompt_row, col, p);
+        col = try Screen::say(prompt_row, col + 1, " Listening…", p);
+        try Screen::cursor(prompt_row, col, Screen::BLOCK);
+        try Screen::unclip();
+    }
+}
+
+module VoiceNoteWork : Works(7) { void begin() { } void step() { try VoiceNote::step(); } int due() { return VoiceNote::on ? 10 : -1; } }

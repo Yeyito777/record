@@ -1,6 +1,6 @@
 // Calls, by keyboard and mouse: with a voice server that has people in it who talk, moves, forgets us and is cut.
 module Test {
-    int turns; int spoken; float tone[960]; double phase; int began; int heard_before;
+    int turns; int spoken; float tone[960]; double phase; int began; int heard_before; bool found;
     Channel@ dm; Channel@ lounge;
 
     void type(const byte[] what) { try Prompt::focus(false); try Look::press(what, 0); try Look::tap(Keys::ENTER, 0); }
@@ -46,7 +46,7 @@ module Test {
         if (s == 15) { try Look::trick("over"); }
         if (s == 16) { try Look::trick("rings"); }
         if (s == 17) { try click("Decline"); began = time_ms(); }
-        if (s == 18) { try Look::trick("over"); try Shortcuts::to(FOCUS_SIDE); try Look::press("gg/lounge", 0); try Look::tap(Keys::ENTER, 0); try Look::tap(Keys::ENTER, 0); }
+        if (s == 18) { try Look::trick("over"); try Shortcuts::to(FOCUS_SIDE); try Look::press("gg/lounge", 0); try Look::tap(Keys::ENTER, 0); try Look::tap(Keys::ENTER, 0); found = false; }
         if (s == 19) { }
         if (s == 20) { try Look::trick("invalid"); }
         if (s == 21) { try Look::click(Screen::rows - 1, 8); }                      // the last of those in the call
@@ -104,6 +104,12 @@ module Test {
             try Look::check(n == 1 && !(try plays(TUNE_RINGING)) && !(try Look::shows("is calling")) && Phone::state == PHONE_OFF, "declined");
         }
         if (s == 18) {
+            if (!found) {                               // found by a search, it is only gone to; the next Enter joins
+                if (SideRows::nseek > 0 || try Side::typing()) { return false; }
+                try Look::check(try (try SideRows::here()).channel.sort == SORT_VOICE && Phone::state == PHONE_OFF, "a voice channel found is shown first");
+                found = true; try Look::tap(Keys::ENTER, 0);
+                return false;
+            }
             if (!(try well())) { return false; }
             lounge = Phone::channel;
             try Look::check(try lounge.sort == SORT_VOICE && len(Phone::there) >= 3 && !(try plays(TUNE_CALLING)), "in a voice channel");

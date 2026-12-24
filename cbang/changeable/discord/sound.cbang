@@ -335,6 +335,19 @@ module Sound {
         nbefore++;
     }
 
+    // What the microphone hears is kept for a voice message, as it is. A call can go on, begin and end meanwhile.
+    pub float kept[*]; bool keeps; pub bool listens; int listened_at;       // listens: a call has the microphone
+
+    void kept_too() { int n = len(kept); try resize(kept, n + 960); for (int i = 0; i < 960; i++) { try kept[n + i] = try said[i]; } }
+    // To be called again and again while it is wanted.
+    pub void keep(int now) {
+        keeps = true;
+        if (listens && now - listened_at < 200) { return; }
+        if (try Ears::state() == MIC_CLOSED) { Ears::open(device) catch { } }
+        while (try Ears::waiting() >= 960) { try Ears::read(said); try kept_too(); }
+    }
+    pub void keep_no_more() { keeps = false; try resize(kept, 0); if (!listens) { try Ears::close(); } }
+
     // Reads the microphone, and opens it again if it went away.
     pub void listen(int line, int now) {
         int m = try Ears::state();
@@ -342,7 +355,8 @@ module Sound {
             opened_at = now;
             Ears::open(device) catch { }
         }
-        while (try Ears::waiting() >= 960) { try Ears::read(said); try hear(line, said); }
+        listens = true; listened_at = now;
+        while (try Ears::waiting() >= 960) { try Ears::read(said); if (keeps) { try kept_too(); } try hear(line, said); }
     }
-    pub void unlisten() { try Ears::close(); opened_at = 0; open = false; nbefore = 0; quiet = 0; }
+    pub void unlisten() { listens = false; if (!keeps) { try Ears::close(); } opened_at = 0; open = false; nbefore = 0; quiet = 0; }
 }

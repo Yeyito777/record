@@ -51,6 +51,8 @@ module Test {
         if (s == 36) { try Config::keep_text("sidebar.arrows", "hide", 4); try Config::keep_text("sidebar.folders", "navigate", 8); try Side::changed(); try enter(); try Look::press("jvfInner", 0); try enter(); }
         if (s == 37) { try Look::press("l", 0); }
         if (s == 38) { try Look::press("h", 0); }
+        if (s == 39) { try Config::keep_text("sidebar.folders", "tree", 4); try Side::changed(); try Look::press("/lounge", 0); try enter(); }
+        if (s == 40) { try click("🔊"); }
     }
 
     void find_quiet() { try Look::press("/quiet", 0); try enter(); try enter(); try Look::press(":noh", 0); try enter(); }
@@ -137,6 +139,11 @@ module Test {
         if (s == 37) { try Look::check(try row(" Inner/") == 0 && try row("..") == 2 && len(SideRows::list) == 2, "a folder by itself"); }
         if (s == 38) {
             try Look::check(try row(" Servers") == 0 && try on("Inner/ 1"), "and out of it");
+        }
+        if (s == 39) { return SideRows::nseek > 0 && !(try Side::typing()) && try row("🔊") > 0; }
+        if (s == 40) {
+            if (SideRows::nseek > 0) { return false; }
+            try Look::check(try here().kind == ROW_CHANNEL && try here().channel.sort == SORT_VOICE && SideRows::server == try here().channel.guild.id && Phone::state == PHONE_OFF, "a click on a voice channel that was found only goes to it");
             try Look::done();
             return false;
         }

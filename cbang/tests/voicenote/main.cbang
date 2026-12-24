@@ -1,0 +1,169 @@
+// Voice messages: held Space, a made-up microphone, and what arrives. The fake Discord refuses a file that is not right.
+module Test {
+    byte raw[262144]; byte line[4096]; byte path[2048]; byte sound[4194304]; byte looks[400]; int began; int again; bool held; bool heard; bool armed; long last; int files; Running@ job; int samples;
+
+    // Space goes down, comes again, or is let go.
+    void space(int how) { byte code[32]; int n = try Bytes::put(code, 0, "\e[32;1:"); n = try Bytes::put_number(code, n, how); n = try Bytes::put(code, n, how == 3 ? "u" : ";32u"); try Keys::feed(code, n); }
+    void hold() { try resize(Ears::all, 0); held = true; heard = false; began = time_ms(); again = began; try space(1); }
+    void let_go() { held = false; try space(3); }
+    bool past(int ms) { return time_ms() - began >= ms; }
+    bool newest(const byte[] what) { Message@ m = try App::chat.newest; if (!alive(m)) { return false; } int n = try Store::get(try m.raw, raw, 0, len(raw)); return try Bytes::has(raw, n, what); }
+    // Whether another one has arrived.
+    bool sent() { Message@ m = try App::chat.newest; if (!alive(m) || try m.state != MESSAGE_SENT || try m.id == last || !(try newest("\"flags\":8192"))) { return false; } last = try m.id; return true; }
+    bool quiet() { return !VoiceNote::on && Ears::told == MIC_CLOSED; }
+
+    // What came out of the file is what went in.
+    void compare(int n) {
+        double aa = 0; double bb = 0; samples = len(Ears::all); double best = 0; int late = -1;
+        try Look::same(n / 4, samples, "as many samples as were heard");
+        for (int i = 0; i < samples && i * 4 + 4 <= n; i++) { double a = try Ears::all[i]; double b = try get_float(sound, i * 4); aa += a * a; bb += b * b; }
+        for (int by = -96; by <= 96; by += 4) {         // samples it could be off by
+            double ab = 0;
+            for (int i = 96; i + 96 < samples && i * 4 + 400 <= n; i++) { ab += (double)(try Ears::all[i]) * try get_float(sound, (i + by) * 4); }
+            if (ab > best) { best = ab; late = by; }
+        }
+        double same = best / sqrt(aa * bb + 0.000001d); if (same < 0.9d) { print("alike:", same, "at", late); }
+        try Look::check(same > 0.9d && late >= -4 && late <= 4, "and they sound the same, at the same time"); try Look::check(bb / aa > 0.8d && bb / aa < 1.2d, "as loud");
+    }
+    // The waveform by the book, from all samples; ours counts by the millisecond.
+    void compare_looks() {
+        int n = len(Ears::all); double most = 0; double size[256]; int off = 0;
+        for (int i = 0; i < 256; i++) {
+            int a = (int)((long)i * n / 256); int b = (int)((long)(i + 1) * n / 256); double sum = 0;
+            for (int k = a; k < b; k++) { double v = try Ears::all[k]; sum += v * v; }
+            try size[i] = sqrt(sum / (b - a)); if (try size[i] > most) { most = try size[i]; }
+        }
+        try Look::same(try Base64::decode(VoiceNote::wave, 0, 344, looks, 0), 256, "a waveform of 256");
+        for (int i = 0; i < 256; i++) { double d = try size[i] / most * 255 - try looks[i]; if (d > 24 || d < -24) { off++; } }
+        try Look::check(off < 6, "which looks like it"); try Look::check(try looks[20] < 90 && try looks[250] > 180, "soft first, then loud");
+    }
+
+    pub void step() {
+        int s = Look::stage;
+        if (held && !heard) { if (!VoiceNote::on) { return; } heard = true; began = time_ms(); again = began; }      // from when dc has seen it
+        if (held && time_ms() - again > 30 && try past(300)) { again = time_ms(); try space(2); }
+        if (s == 0) {
+            try App::go(try Model::channel(try Look::known("text"))); try Prompt::focus(false); try Look::tap(Keys::ESCAPE, 0);
+            try Look::next();
+        } else if (s == 1) {
+            if (Prompt::mode != MODE_NORMAL || try Api::waiting() > 0) { return; }
+            if (try Look::first()) { last = alive(try App::chat.newest) ? try App::chat.newest.id : 0L; try hold(); return; }
+            if (!(try past(2000))) { return; }
+            try Look::check(try Look::shows("N > ⠋ Listening…") || try Look::shows(" Listening…"), "it says that it listens");
+            try Look::check(VoiceNote::on && Ears::opened == 1, "and does");
+            try let_go(); try Look::next();
+        } else if (s == 2) {
+            if (!(try sent())) { return; }
+            try Look::check(try quiet() && Editor::n == 0, "over when it is let go");
+            try Look::check(try Look::shows("🎤 Voice message • 0:02"), "a voice message");
+            try Look::check(try newest("\"duration_secs\":2") && len(Ears::all) >= 95000 && len(Ears::all) < 125000, "as long as it was held");
+            try compare_looks();
+            // playing: what is configured for it gets the file
+            int n = try Bytes::put(line, 0, "[{\"extensions\":[\"ogg\"],\"command\":\"cp\",\"args\":[\"{path}\",\"");
+            int k = try Downloads::full_path("sent/heard.ogg", path); try Bytes::move(line, n, path, 0, k);
+            n = try Bytes::put(line, n + k, "\"]}]");
+            try Config::keep_json("openers.rules", line, n);
+            try file_write("sent/heard.ogg", line, 0);
+            int at = try Look::find("Voice message •"); try Look::click(at / 1000, at % 1000 + 2);
+            try Look::next();
+        } else if (s == 3) {
+            if (!alive(job)) {
+                if ((file_size("sent/heard.ogg") catch 0) != Ogg::n) { return; }
+                fill(path, 0); int n = try Downloads::full_path("sent/heard.ogg", path); int k = try Downloads::full_path("sent/heard.pcm", line);
+                try Bytes::move(path, n + 1, line, 0, k);
+                job = try Run::start("ffmpeg -nostdin -v warning -y -i \"$1\" -f f32le \"$2\" && ffprobe -v error -show_entries stream=codec_name,channels,sample_rate -of csv \"$1\"", path, n + 1 + k, "", 0, 7000);
+                return;
+            }
+            if (!(try Run::over(job))) { return; }
+            try Look::check(try job.status == 0 && try Bytes::is(job.said, 0, try job.n, "stream,opus,48000,1\n"), "the file opened is good Opus");
+            if (try job.n != 20) { fill(line, 0); try Bytes::move(line, 0, job.said, 0, try job.n); print(line); }
+            try compare(try file_read("sent/heard.pcm", sound));
+            try free job;
+            try Prompt::focus(false); try Look::tap(Keys::ESCAPE, 0);
+            try Look::next();
+        } else if (s == 4) {
+            if (try Look::first()) { try hold(); return; }              // too short
+            if (held) { if (try past(250)) { try Look::check(VoiceNote::on, "a short press"); try let_go(); } return; }
+            if (!(try past(800))) { return; }
+            try Look::check(try quiet() && try App::chat.newest.id == last && Uploads::count == 0, "sends nothing");
+            try Look::next();
+        } else if (s == 5) {
+            if (try Look::first()) { Prompt::reply_to = try App::chat.newest; try hold(); return; }
+            if (held && try past(1300)) { held = false; }                // nobody says that it was let go
+            if (!(try sent())) { return; }
+            int ms = len(Ears::all) / 48;
+            try Look::check(ms > 1400 && ms < 1900, "it ends without that too");
+            try Look::check(try quiet() && Prompt::reply_to == null && try newest("\"message_reference\""), "a voice message as a reply");
+            try Look::next();
+        } else if (s == 6) {
+            if (try Look::first()) { try Look::trick("forbid"); armed = false; return; }
+            if (!armed) { if (try Api::waiting() == 0) { armed = true; try hold(); } return; }
+            if (held && try past(900)) { held = false; try Look::press("j", 0); }        // any other key ends it as well
+            if (Uploads::count == 0) { return; }
+            try Look::check(try Look::shows("🎤 Voice message (0:01)") && try App::chat.newest.state == MESSAGE_FAILED, "one that Discord refuses waits above the prompt");
+            try space(1); try space(3);
+            try Look::next();
+        } else if (s == 7) {
+            if (!(try Look::shows("Send or cancel the pending"))) { return; }
+            try Look::check(!VoiceNote::on, "another has to wait");
+            try Look::tap(Keys::ENTER, 0);
+            try Look::next();
+        } else if (s == 8) {
+            if (!(try sent())) { return; }
+            try Look::check(Uploads::count == 0, "and goes with Enter");
+            try Look::trick("forbid"); armed = false; try Look::next();
+        } else if (s == 9) {
+            if (!armed) { if (try Api::waiting() == 0) { armed = true; try hold(); } return; }
+            if (held) { if (try past(900)) { try let_go(); try Look::press("ibusy", 0); } return; }
+            if (try App::chat.newest.state != MESSAGE_FAILED || !(try Look::shows("busy"))) { return; }
+            try Look::check(Uploads::count == 0 && try Look::shows("A voice message failed to send."), "it does not get in the way of what is written");
+            for (int i = 0; i < 4; i++) { try Look::tap(Keys::BACKSPACE, 0); }
+            try Look::next();
+        } else if (s == 10) {
+            if (!(try Look::shows("🎤 Voice message (0:01)"))) { return; }
+            try Look::check(disk_size(Uploads::list[0].path) > 1000, "but comes back"); try word_of(0);
+            try Look::tap(Keys::BACKSPACE, 0); try Look::next();
+        } else if (s == 11) {
+            if (Uploads::count > 0) { return; }
+            try Look::check((disk_size(path) catch -1L) < 0, "until it is thrown away");
+            try Look::press("words", 0); try Look::tap(Keys::ESCAPE, 0); try space(1); try space(3);
+            try Look::next();
+        } else if (s == 12) {
+            if (!(try Look::shows("Clear the prompt before"))) { return; }
+            try Look::check(!VoiceNote::on, "not with something written");
+            try Look::press("dd", 0); Ears::told = MIC_REFUSED; try space(1);
+            try Look::next();
+        } else if (s == 13) {
+            if (!(try Look::shows("dc may not use the microphone."))) { return; }
+            try Look::check(!VoiceNote::on && Ears::told == MIC_CLOSED, "without a microphone"); try space(3);
+            try hold(); try Look::next();
+        } else if (s == 14) {
+            if (VoiceNote::on && !(try past(1000))) { return; }
+            if (held) { held = false; Ears::told = MIC_GONE; return; }
+            if (Uploads::count == 0) { return; }
+            try Look::check(try Look::shows("the microphone went away") && try App::chat.newest.id != last, "what there was waits if it goes away");
+            try Look::tap(Keys::BACKSPACE, 0);
+            // with a call that has the microphone, and hangs up
+            Sound::muted = true; try hold(); try Look::next();
+        } else if (s == 15) {
+            if (began != 0 && !(try past(600))) { try Sound::listen(PHONE_LINE, time_ms()); return; }
+            if (Sound::listens) { try Look::check(VoiceNote::on && len(Ears::all) > 20000, "in a call as well"); try Sound::unlisten(); return; }
+            if (held) { if (try past(1200)) { try let_go(); } return; }
+            if (!(try sent())) { return; }
+            int ms = len(Ears::all) / 48; try Look::same(VoiceNote::samples, len(Ears::all), "nothing of it is lost");
+            try Look::check(ms > 1100 && try quiet(), "and after it");
+            Sound::muted = false;
+            try App::go(try Model::channel(try Look::known("hushed"))); try Look::next();
+        } else if (s == 16) {
+            if (try Api::waiting() > 0) { return; }
+            if (try Look::first()) { try space(1); return; }
+            if (!(try Look::shows("You may not send voice messages in #"))) { return; }
+            try Look::check(!VoiceNote::on && Ears::told == MIC_CLOSED, "where we may not");
+            try Look::done();
+        }
+    }
+    void word_of(int i) { fill(path, 0); try Bytes::move(path, 0, Uploads::list[i].path, 0, try Bytes::length(Uploads::list[i].path)); }
+}
+
+void init() { try file_write("settings.json", "{}", 2); try Look::begin("voicenote:", 120, 40); }
+void tick() { try App::step(); if (try Look::ready()) { try Test::step(); } }

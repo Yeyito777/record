@@ -1,0 +1,21 @@
+// In place of the microphone and the speakers: what is heard is a tone that rises and falls, softly for a second and then
+// loudly, by turns. Everything that was read is kept, to be compared with what was sent.
+module Ears {
+    pub int told; int since; long given; double turned; pub int opened;
+    pub float all[*];
+    const double TURN = 6.283185307179586;
+
+    pub int state() { return told; }
+    pub void open(const byte[] name) { opened++; if (told != MIC_CLOSED) { return; } told = MIC_OPEN; since = time_ms(); given = 0; turned = 0; }
+    pub void close() { told = MIC_CLOSED; }
+    pub int waiting() { if (told != MIC_OPEN) { return 0; } return (int)((long)(time_ms() - since) * 48L - given); }
+    pub void read(float[] dst) {
+        for (int i = 0; i < len(dst); i++) {
+            double t = given / 48000.0d;
+            turned += TURN * (500 + 300 * sin(TURN * t * 0.7d)) / 48000;
+            float v = (float)(sin(turned) * ((given / 48000 & 1) == 0 ? 0.1d : 0.4d));
+            try dst[i] = v; try push(all, v); given++;
+        }
+    }
+    pub void play(const float[] pairs) { }
+}

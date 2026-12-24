@@ -1,5 +1,6 @@
 // Pictures and files that go with a message. Pasted pictures wait in the row above the prompt's text for
 // the message they go with; /upload sends a file at once.
+// A voice message that could not be sent waits there too.
 //
 // A message with files is shown like any other while it is on its way, with the files as they are here
 // ("local:..." for Pictures). One is sent at a time. If that fails, the draft comes back.
@@ -8,6 +9,7 @@ struct Upload {
     byte path[1024]; byte name[256]; byte kind[64];     // kind: image/png. All end in a zero byte
     long size; int w; int h;                            // w, h: of a picture whose size we can read
     bool ours;                                          // a file in data/uploads, removed once it is sent
+    int ms; byte wave[345];                             // of a voice message: how long it is, and how it looks
 }
 
 struct Parcel {
@@ -15,7 +17,7 @@ struct Parcel {
     int draft;                                          // what was typed, or for /upload its path: a text
     int path; int json;                                 // of one that is no message: where it goes and what it says, texts
     long number; bool good; int why;                    // and its answer
-    bool command;
+    bool command; bool spoken;                          // spoken: a voice message
     Upload files[10]; int n;
     int file; long done;                                // how much of them is in Api::large
     Call@ call; bool joining;                           // joining: it is to get us into the thread
@@ -25,6 +27,7 @@ module Uploads {
     const int MOST = 10; const long LIMIT = 8388608L; const int PIECE = 1048576;
     pub Upload list[MOST]; pub int count; Upload away[MOST]; int naway;
     Parcel@ waiting[*];                                 // the first is the one being sent
+    Parcel@ unheard[*];                                 // voice messages that could not be sent, and not be put back yet
     pub Parcel@ shrinking; Running@ smaller;                // a file that is made smaller first
     int made; byte boundary[64];
     byte words[8192]; byte more[16384]; byte piece[PIECE]; byte script[8192]; byte args[4096]; byte lower[64];
@@ -93,11 +96,17 @@ module Uploads {
 
     pub void draw(int row, int col, int w) {
         int at = 0;
-        if (count == 1) {
+        bool pictures = true;
+        for (int i = 0; i < count; i++) { if (try list[i].wave[0] != 0) { pictures = false; } }
+        if (count == 1 && !pictures) {
+            int s = (list[0].ms + 500) / 1000;
+            at = try Bytes::put(words, 0, "🎤 Voice message ("); at = try Bytes::put_number(words, at, s / 60);
+            at = try Bytes::put_number(words, try Bytes::put(words, at, s % 60 < 10 ? ":0" : ":"), s % 60);
+        } else if (count == 1) {
             at = try Bytes::put(words, 0, "📎 Image pasted ("); at = try label(at, list[0].kind);
             at = try Bytes::put(words, at, ", "); at = try Sizes::exact(words, at, list[0].size);
         } else {
-            at = try Bytes::put(words, 0, "📎 "); at = try Bytes::put_number(words, at, count); at = try Bytes::put(words, at, " images (");
+            at = try Bytes::put(words, 0, "📎 "); at = try Bytes::put_number(words, at, count); at = try Bytes::put(words, at, pictures ? " images (" : " files (");
             for (int i = 0; i < count; i++) {
                 if (i > 0) { at = try Bytes::put(words, at, ", "); }
                 Upload u = try list[i];
@@ -133,14 +142,37 @@ module Uploads {
     // Whether files can be sent where we are. If not, why.
     bool taken(byte[] why) { int s = alive(App::chat) ? try Homes::service(App::chat) : -1; return s < 0 || try Services::may_send(s, App::chat, 0, 1, why); }
 
-    void remove(Upload u) {
-        if (!u.ours) { return; }
+    void remove(Upload u) { if (u.ours) { byte file[128]; try below(u, file); file_remove(file) catch { } } }
+
+    // The path of a file of ours below data/.
+    void below(Upload u, byte[] dst) {
         int n = try Bytes::length(u.path); int from = n;
         while (from > 0 && try u.path[from - 1] != '/') { from--; }
-        byte file[128];
-        int at = try Bytes::put(file, 0, "uploads/");
-        try Bytes::move(file, at, u.path, from, n - from);
-        file_remove(file) catch { }
+        try Bytes::move(dst, try Bytes::put(dst, 0, "uploads/"), u.path, from, n - from);
+    }
+
+    // A voice message, which goes at once or waits.
+    pub void recorded(const byte[] file, int n, int ms, const byte[] wave, bool now) {
+        Upload u; byte to[128];
+        try fresh(u.path, 0); try below(u, to);
+        try file_write(to, file, n);
+        copy(u.name, "voice-message.ogg"); copy(u.kind, "audio/ogg");
+        u.size = n; u.ms = ms; copy(u.wave, wave); u.ours = true;
+        list[0] = u; count = 1;
+        if (!now) { return; }
+        try send(App::chat, "", 0, Prompt::reply_to, Prompt::ping);
+        Prompt::reply_to = null;
+        try Prompt::clear();
+        try Chat::scroll(3, 1);
+    }
+
+    // Whether these files are a voice message: Discord takes no text with it, and no other files.
+    bool voice(Parcel@ p, bool alone) { return alone && try p.path == 0 && try p.n == 1 && try p.files[0].wave[0] != 0; }
+    int looks(byte[] dst, int at, Upload u) {
+        at = try Bytes::put(dst, at, ",\"duration_secs\":"); at = try Bytes::put_number(dst, at, u.ms / 1000);
+        at = try Bytes::put(dst, at, u.ms % 1000 < 10 ? ".00" : u.ms % 1000 < 100 ? ".0" : "."); at = try Bytes::put_number(dst, at, u.ms % 1000);
+        at = try Bytes::put(dst, at, ",\"waveform\":\""); at = try Bytes::put(dst, at, u.wave);
+        return try Bytes::put(dst, at, "\"");
     }
 
     pub bool drop() { if (count == 0) { return false; } count--; try remove(try list[count]); try App::redraw(); return true; }
@@ -278,7 +310,8 @@ module Uploads {
 
     // Shows the message, and puts it behind those that are on their way.
     void go(Parcel@ p, const byte[] text, int n) {
-        int at = try Bytes::put(more, 0, ",\"attachments\":[");
+        bool spoken = try voice(p, n == 0); try p.spoken = spoken;
+        int at = try Bytes::put(more, 0, spoken ? ",\"flags\":8192,\"attachments\":[" : ",\"attachments\":[");
         long id = utc_ms();
         for (int i = 0; i < try p.n; i++) {
             Upload u = try p.files[i];
@@ -287,6 +320,7 @@ module Uploads {
             at = try Bytes::put(more, at, "\",\"filename\":"); at = try Json::put(more, at, u.name, 0, try Bytes::length(u.name));
             at = try Bytes::put(more, at, ",\"size\":"); at = try Bytes::put_number(more, at, u.size);
             at = try Bytes::put(more, at, ",\"content_type\":"); at = try Json::put(more, at, u.kind, 0, try Bytes::length(u.kind));
+            if (spoken) { at = try looks(more, at, u); }
             if (u.w > 0) { at = try Bytes::put(more, at, ",\"width\":"); at = try Bytes::put_number(more, at, u.w); at = try Bytes::put(more, at, ",\"height\":"); at = try Bytes::put_number(more, at, u.h); }
             int k = try Bytes::put(words, 0, "local:"); k = try Bytes::put_number(words, k, id); k = try Bytes::put(words, k, ":"); k = try Bytes::put(words, k, u.path);
             at = try Bytes::put(more, at, ",\"url\":"); at = try Json::put(more, at, words, 0, k);
@@ -327,7 +361,9 @@ module Uploads {
             try line(",\"attachments\":[");
             for (int i = 0; i < try p.n; i++) {
                 n = try Bytes::put(words, 0, i > 0 ? ",{\"id\":\"" : "{\"id\":\""); n = try Bytes::put_number(words, n, i); n = try Bytes::put(words, n, "\",\"filename\":");
-                n = try Json::put(words, n, p.files[i].name, 0, try Bytes::length(p.files[i].name)); n = try Bytes::put(words, n, "}");
+                n = try Json::put(words, n, p.files[i].name, 0, try Bytes::length(p.files[i].name));
+                if (try p.spoken) { n = try looks(words, n, try p.files[i]); }
+                n = try Bytes::put(words, n, "}");
                 try add_text(words, n);
             }
             try line("]}");
@@ -354,6 +390,7 @@ module Uploads {
 
     pub void step() {
         if (alive(smaller) && try Run::over(smaller)) { try shrunk(); try free smaller; }
+        if (len(unheard) > 0) { try put_back(); }
         if (len(waiting) == 0) { return; }
         Parcel@ p = try waiting[0];
         if (alive(try p.call)) { return; }
@@ -407,12 +444,28 @@ module Uploads {
         } else {
             fill(args, 0);
             if (try Store::get(try p.path != 0 ? try p.why : try p.m.why, args, 0, len(args) - 1) == 0) { copy(args, "Discord did not answer."); }
-            if (App::chat == try p.c && Editor::n == 0 && count == 0 && !alive(Prompt::reply_to) && !alive(Prompt::editing) && !Prompt::composing) { try restore(p); if (try p.path == 0) { Discord::unsent = null; } }
+            if (try idle(p)) { try restore(p); if (try p.path == 0) { Discord::unsent = null; } }
+            else if (try p.spoken && alive(try p.m)) { Discord::unsent = null; try App::tell("A voice message failed to send. It comes back once the prompt is empty where it was recorded.", TONE_WARNING); try push(unheard, p); }
             if (try p.command) { Discord::unsent = null; try refused(args); }
         }
         if (try p.path != 0) { try ServerCommands::posted(sent, args); }
-        try forget(p);
+        if (len(unheard) == 0 || try unheard[len(unheard) - 1] != p) { try forget(p); }
         if (len(waiting) > 0) { try begin(try waiting[0]); }
+    }
+    // Whether nothing is being written where it was sent.
+    bool idle(Parcel@ p) { return App::chat == try p.c && Editor::n == 0 && count == 0 && !alive(Prompt::reply_to) && !alive(Prompt::editing) && !Prompt::composing && !VoiceNote::on; }
+
+    void put_back() {
+        for (int i = 0; i < len(unheard); i++) {
+            Parcel@ p = try unheard[i];
+            bool wanted = alive(try p.m);                               // its message was not thrown away
+            if (wanted && !(try idle(p))) { continue; }
+            if (wanted) { try restore(p); } else { try remove(try p.files[0]); }
+            try forget(p);
+            for (int k = i + 1; k < len(unheard); k++) { try unheard[k - 1] = try unheard[k]; }
+            try resize(unheard, len(unheard) - 1);
+            return;
+        }
     }
 
     // What could not be sent is in the prompt again.
@@ -422,7 +475,7 @@ module Uploads {
         else { for (int i = 0; i < try p.n; i++) { try list[i] = try p.files[i]; } count = try p.n; }
         if (try p.path != 0) { try App::redraw(); return; }          // the command's words are put back by ServerCommands
         n = try Store::get(try p.draft, more, n, len(more));
-        try Editor::set(more, 0, n);
+        if (n > 0) { try Editor::set(more, 0, n); }
         if (alive(try p.to)) { Prompt::reply_to = try p.to; Prompt::ping = try p.ping; }
         try App::redraw();
     }

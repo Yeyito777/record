@@ -303,6 +303,7 @@ module Discord {
         at = try Bytes::put(body, at, ",\"tts\":false,\"nonce\":\"");
         at = try Bytes::put_number(body, at, try m.id);
         at = try Bytes::put(body, at, "\"");
+        if (try Json::get(small, text, 1, "flags") != 0) { at = try Bytes::put(body, at, ",\"flags\":"); at = try copy_value(at, "flags"); }
         if (try m.plain) { return try Bytes::put(body, at, "}"); }
         if (try Json::get(small, text, 1, "message_reference") != 0) {
             at = try Bytes::put(body, at, ",\"message_reference\":");

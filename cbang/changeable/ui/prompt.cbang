@@ -92,7 +92,7 @@ module Prompt {
     pub void leave() { try Editor::leave_insert(); if (mode != MODE_NORMAL) { try Editor::leave_visual(); } }
 
     pub void key(Input e) {
-        if (e.phase == KEY_UP) { return; }
+        if (e.phase == KEY_UP || try VoiceNote::takes(e)) { return; }
         int changed = Editor::changes; int at = Editor::at; Mode before = mode;
         if (e.kind == IN_PASTE) {
             try Editor::paste(Keys::paste, Keys::npaste);

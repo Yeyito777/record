@@ -655,7 +655,9 @@ module Side {
                 try SideRows::stir();
             case ROW_CATEGORY: try SideRows::close(r.id, !(try SideRows::closed(r.id))); try SideRows::stir();
             case ROW_CHANNEL:
-                if (try r.channel.sort == SORT_VOICE) { try Calls::start(r.channel); }
+                if (try r.channel.sort == SORT_VOICE) {
+                    if (SideRows::nseek > 0) { SideRows::nseek = 0; try reveal(r.channel); } else { try Calls::start(r.channel); }        // found by a search, it is shown where it is first
+                }
                 else if (try r.channel.sort != SORT_FORUM) { try open(r.channel); }         // a forum holds threads, which are listed below it
             default: return;
         }
