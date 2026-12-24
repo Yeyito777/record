@@ -75,7 +75,8 @@ module ChatMarks {
         long id = try Lay::id(try Lay::get(1, "thread"), "id");
         if (id == 0 && try m.kind == 18) { id = try Lay::id(try Lay::get(1, "message_reference"), "channel_id"); }
         if (id == 0) { return false; }
-        try go(id, 0);
+        Channel@ c = try Model::channel(id);
+        if (alive(c)) { try go(c); } else { try Threads::find(id); }
         return true;
     }
     bool answered(Place s) {
@@ -87,13 +88,32 @@ module ChatMarks {
     bool forwarded(Place s) {
         Laid l = try Lay::laids[try Chat::lay(try Chat::find(s.id))];
         if (!l.forward || l.origin == 0) { return false; }
-        try go(l.origin_channel, l.origin);
+        Channel@ c = try Model::channel(l.origin_channel);
+        if (!alive(c) || try c.hidden) { try App::tell("You do not have access to that forwarded message's channel, or it is not loaded yet.", TONE_WARNING); return true; }
+        if (App::chat != c) { try Side::reveal(c); }
+        try Chat::jump(c, l.origin);
         return true;
     }
-    void go(long channel, long message) {
-        Channel@ c = try Model::channel(channel);
-        if (!alive(c)) { try App::tell("That channel is not one of yours.", TONE_WARNING); return; }
-        if (message != 0) { try Chat::jump(c, message); } else { try App::go(c); }
+    pub void go(Channel@ c) { try Side::reveal(c); try App::go(c); }
+}
+
+// Threads that are not in the list of channels, such as old ones, are asked for.
+module Threads : Answers {
+    long asking; byte words[512];
+    pub void find(long id) {
+        fill(words, 0);
+        try Bytes::put_number(words, try Bytes::put(words, 0, "/api/v9/channels/"), id);
+        asking = try (try Api::ask(CALL_ASKED, "GET", words, "", 0)).number;
+    }
+    bool answered(long number, int status, const Json1[] list, const byte[] src) {
+        if (number != asking) { return false; }
+        asking = 0;
+        Channel@ c = status == 200 ? try Model::channel_from(null, list, src, 1) : null;
+        if (alive(c)) { try ChatMarks::go(c); return true; }
+        fill(words, 0);
+        try Discord::reason(words, try Bytes::put(words, 0, "Could not open thread: "), status, list, src);
+        try Typed::say(words);
+        return true;
     }
 }
 
